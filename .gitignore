@@ -221,3 +221,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Model weights, checkpoints, replay caches, and raw activations (Muse-Glimmer-1.5-30B-sparse)
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.npz
+checkpoints/
+replay_cache/
+activations/
+data/raw/
+results/caches/
