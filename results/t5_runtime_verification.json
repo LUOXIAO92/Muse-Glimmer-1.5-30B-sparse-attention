@@ -1,0 +1,94 @@
+{
+  "task_id": "5",
+  "task_name": "nvfp4-runtime-autograd-and-paged-kv",
+  "python_executable": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+  "python_version": "3.14.7",
+  "gpu_name": "NVIDIA GeForce RTX 5090",
+  "compute_capability": [
+    12,
+    0
+  ],
+  "torch_version": "2.13.0+cu130",
+  "env_and_safety": {
+    "ninja_path": "/home/luoxiao/.miniconda3/envs/py3.14/bin/ninja",
+    "nvcc_path": "/usr/local/cuda/bin/nvcc",
+    "readonly_guard_verified": true,
+    "global_nope_layers": [
+      3,
+      7,
+      11,
+      15,
+      19,
+      23,
+      27,
+      31,
+      35,
+      39,
+      43,
+      47,
+      51
+    ],
+    "untouched_swa_layer_count": 39
+  },
+  "paged_kv_xqa": {
+    "bfloat16": {
+      "tested_seq_len_with_partial_tail": 523,
+      "top_k_pages": 12,
+      "independent_kv_head_tables_verified": true,
+      "max_quest_upper_bound_violation": 0.0,
+      "xqa_output_cosine_vs_ref": 0.9999969005584717,
+      "lse_path_output_cosine_vs_ref": 0.9999973177909851,
+      "xqa_output_max_abs_diff": 0.0073337554931640625,
+      "exact_lse_max_abs_diff_ln": 0.0007305145263671875,
+      "xqa_32k_to_4k_decode_latency_ms": 0.2205
+    },
+    "nvfp4": {
+      "tested_seq_len_with_partial_tail": 523,
+      "top_k_pages": 12,
+      "independent_kv_head_tables_verified": true,
+      "max_quest_upper_bound_violation": 0.0,
+      "xqa_output_cosine_vs_ref": 0.9999970197677612,
+      "lse_path_output_cosine_vs_ref": 0.9999970197677612,
+      "xqa_output_max_abs_diff": 0.006763100624084473,
+      "exact_lse_max_abs_diff_ln": 9.5367431640625e-07,
+      "xqa_32k_to_4k_decode_latency_ms": 0.2073
+    }
+  },
+  "layer3_forward_parity": {
+    "seq_len": 30,
+    "self_attn_cosine_vs_exact_nvfp4_dequant": 0.999995,
+    "self_attn_cosine_vs_bf16_shard": 0.9994779,
+    "full_layer3_cosine_vs_exact_w4a4_dequant": 0.9999774,
+    "full_layer3_cosine_vs_exact_w4a16_dequant": 0.9999136,
+    "full_layer3_cosine_vs_bf16_shard": 0.9995971,
+    "residual_delta_cosine_vs_exact_w4a4_dequant": 0.9998356,
+    "residual_delta_cosine_vs_exact_w4a16_dequant": 0.9993771,
+    "residual_delta_cosine_vs_bf16_shard": 0.9970998,
+    "full_layer3_rel_l2_vs_exact_w4a4_dequant": 0.006724,
+    "full_layer3_rel_l2_vs_bf16_shard": 0.028382
+  },
+  "chunked_autograd_backward": {
+    "grad_x_cosine_vs_exact_dequant": 0.9996105,
+    "router_weight_grad_cosine_vs_exact_dequant": 0.9999938,
+    "grad_x_finite": true,
+    "router_grad_norm": 0.189857,
+    "cutlass_down_proj_transient_mib": 11.333,
+    "marlin_o_proj_transient_mib": 19.156,
+    "permanent_bf16_weight_copies": 0
+  },
+  "full_52_layer_model": {
+    "load_time_seconds": 2.248,
+    "parameter_vram_gib": 14.5941,
+    "loaded_cuda_allocated_gib": 14.8161,
+    "loaded_cuda_reserved_gib": 19.1191,
+    "softcapped_lm_head_chunk512_max_diff": 0.001953125,
+    "global_nope_hook_and_restore_verified": true,
+    "swa_39_layers_untouched_verified": true,
+    "greedy_decode_tok_per_sec": 18.33,
+    "math_prompt": "Compute 17 * 23 step by step. Final answer: 17 * 23 =",
+    "math_greedy_completion": " 391.\n17 * 23 = 391.",
+    "code_prompt": "Complete the Python function:\n```python\ndef factorial(n: int) -> int:\n    if n <= 1:\n        return 1\n",
+    "code_greedy_completion": "    return n * factorial(n - 1)\n```\nThe function should compute the factorial of a given integer n.assistant to=user```python\n"
+  },
+  "all_recorded_sections_present": true
+}
