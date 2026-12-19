@@ -30,19 +30,33 @@ from .nvfp4_model import (
     load_text_config,
     load_tokenizer,
 )
+from .vllm_replay_plugin import (
+    DEFAULT_VLLM_GPU_MEMORY_UTILIZATION,
+    MAX_SAFE_GPU_MEMORY_UTILIZATION,
+    PyTorchNVFP4BatchGenerator,
+    ReplayGenerationOutput,
+    SelfReplayEngine,
+    register_vllm_nvfp4_replay_plugin,
+    sample_top_k_top_p,
+)
 
 __all__ = [
     "DEFAULT_BF16_CHECKPOINT",
     "DEFAULT_FINAL_LOGIT_SOFTCAPPING",
     "DEFAULT_NVFP4_CHECKPOINT",
     "DEFAULT_OUTPUT_MULTIPLIER",
+    "DEFAULT_VLLM_GPU_MEMORY_UTILIZATION",
     "FrozenNVFP4Linear",
     "GLOBAL_NOPE_LAYER_INDICES",
+    "MAX_SAFE_GPU_MEMORY_UTILIZATION",
     "MuseGlimmerNVFP4CausalLM",
     "NVFP4Mode",
     "NVFP4ModelMemoryReport",
     "NVFP4NormedEmbedding",
+    "PyTorchNVFP4BatchGenerator",
+    "ReplayGenerationOutput",
     "SLIDING_ROPE_LAYER_INDICES",
+    "SelfReplayEngine",
     "apply_logit_softcap",
     "assert_not_inside_readonly_models",
     "chunked_softcapped_kl_loss",
@@ -54,6 +68,8 @@ __all__ = [
     "load_single_nvfp4_decoder_layer",
     "load_text_config",
     "load_tokenizer",
+    "register_vllm_nvfp4_replay_plugin",
     "resolve_readonly_checkpoint_dir",
+    "sample_top_k_top_p",
     "unswizzle_cutlass_blockscale_rows",
 ]
