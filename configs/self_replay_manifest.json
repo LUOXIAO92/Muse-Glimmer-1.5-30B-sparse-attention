@@ -1,0 +1,500 @@
+{
+  "schema_version": "1.0",
+  "task_id": "6",
+  "task_name": "self-replay-trajectory-corpus-and-eval-suite",
+  "generator_model": "/mnt/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+  "generator_backend": "vllm_0.28.0_nvfp4_plugin",
+  "fallback_reason": null,
+  "data_source_policy": "100% self-replay generated directly from frozen Muse-Glimmer-1.5-30B-NVFP4 (zero external datasets)",
+  "shared_cache_dir": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache",
+  "sampling_params": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64
+  },
+  "train_seed_namespace": 20261220,
+  "eval_seed_namespace": 20269999,
+  "planned_target_tokens": 2293760,
+  "total_tokens": 2293760,
+  "total_self_generated_tokens": 2065944,
+  "self_generated_token_fraction": 0.90068,
+  "total_sequences": 95,
+  "eval_total_tokens": 1474560,
+  "grand_total_tokens_including_eval": 3768320,
+  "buckets": {
+    "8k": {
+      "seq_len": 8192,
+      "num_sequences": 44,
+      "total_tokens": 360448,
+      "self_generated_tokens": 320903
+    },
+    "16k": {
+      "seq_len": 16384,
+      "num_sequences": 24,
+      "total_tokens": 393216,
+      "self_generated_tokens": 352250
+    },
+    "32k": {
+      "seq_len": 32768,
+      "num_sequences": 15,
+      "total_tokens": 491520,
+      "self_generated_tokens": 441846
+    },
+    "64k": {
+      "seq_len": 65536,
+      "num_sequences": 8,
+      "total_tokens": 524288,
+      "self_generated_tokens": 475125
+    },
+    "128k": {
+      "seq_len": 131072,
+      "num_sequences": 4,
+      "total_tokens": 524288,
+      "self_generated_tokens": 475820
+    }
+  },
+  "families": {
+    "long_cot_math_logic": {
+      "description": "Long-CoT mathematical derivations, formal proofs, combinatorics, and algorithmic logic reasoning",
+      "target_ratio": 0.3,
+      "actual_ratio": 0.3,
+      "num_sequences": 32,
+      "total_tokens": 688128,
+      "self_generated_tokens": 618829,
+      "self_generated_fraction": 0.899293,
+      "tokens_by_bucket": {
+        "8k": 131072,
+        "16k": 131072,
+        "32k": 163840,
+        "64k": 131072,
+        "128k": 131072
+      },
+      "shard_paths": [
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_8k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_16k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_32k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_64k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_128k_shard_000.pt"
+      ]
+    },
+    "multi_file_code_synthesis_debug": {
+      "description": "Multi-file systems/compiler/kernel code synthesis and cross-function root-cause debugging",
+      "target_ratio": 0.25,
+      "actual_ratio": 0.25,
+      "num_sequences": 23,
+      "total_tokens": 573440,
+      "self_generated_tokens": 512007,
+      "self_generated_fraction": 0.892869,
+      "tokens_by_bucket": {
+        "8k": 81920,
+        "16k": 98304,
+        "32k": 131072,
+        "64k": 131072,
+        "128k": 131072
+      },
+      "shard_paths": [
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_8k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_16k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_32k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_64k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_128k_shard_000.pt"
+      ]
+    },
+    "diffuse_long_doc_summarization_aggregation": {
+      "description": "Multi-chapter technical reports, telemetry digests, and diffuse global cross-document aggregation",
+      "target_ratio": 0.25,
+      "actual_ratio": 0.25,
+      "num_sequences": 23,
+      "total_tokens": 573440,
+      "self_generated_tokens": 514290,
+      "self_generated_fraction": 0.896851,
+      "tokens_by_bucket": {
+        "8k": 81920,
+        "16k": 98304,
+        "32k": 131072,
+        "64k": 131072,
+        "128k": 131072
+      },
+      "shard_paths": [
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_8k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_16k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_32k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_64k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_128k_shard_000.pt"
+      ]
+    },
+    "multi_needle_multihop_qa": {
+      "description": "Self-generated multi-needle key-value ledgers and multi-hop variable/pointer tracking QA",
+      "target_ratio": 0.2,
+      "actual_ratio": 0.2,
+      "num_sequences": 17,
+      "total_tokens": 458752,
+      "self_generated_tokens": 420818,
+      "self_generated_fraction": 0.91731,
+      "tokens_by_bucket": {
+        "8k": 65536,
+        "16k": 65536,
+        "32k": 65536,
+        "64k": 131072,
+        "128k": 131072
+      },
+      "shard_paths": [
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_8k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_16k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_32k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_64k_shard_000.pt",
+        "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_128k_shard_000.pt"
+      ]
+    }
+  },
+  "shards": [
+    {
+      "shard_id": "long_cot_math_logic_8k_000",
+      "split": "train",
+      "family": "long_cot_math_logic",
+      "bucket": "8k",
+      "seq_len": 8192,
+      "num_sequences": 16,
+      "total_tokens": 131072,
+      "self_generated_tokens": 116820,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_8k_shard_000.pt",
+      "sha256": "8ec1027a79dd03abc0ad24501145557724a5790d7ffa675edf596637b105ac34",
+      "size_bytes": 660072
+    },
+    {
+      "shard_id": "long_cot_math_logic_16k_000",
+      "split": "train",
+      "family": "long_cot_math_logic",
+      "bucket": "16k",
+      "seq_len": 16384,
+      "num_sequences": 8,
+      "total_tokens": 131072,
+      "self_generated_tokens": 117452,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_16k_shard_000.pt",
+      "sha256": "3395b49778a08e1ae53825fd063b03573de6613cebeabf56868228afb1804e76",
+      "size_bytes": 659121
+    },
+    {
+      "shard_id": "long_cot_math_logic_32k_000",
+      "split": "train",
+      "family": "long_cot_math_logic",
+      "bucket": "32k",
+      "seq_len": 32768,
+      "num_sequences": 5,
+      "total_tokens": 163840,
+      "self_generated_tokens": 147300,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_32k_shard_000.pt",
+      "sha256": "c0ad423da2dec290fd4f35b8a4504fe1fefd217b02b9e02b68dd91765facc8fe",
+      "size_bytes": 822641
+    },
+    {
+      "shard_id": "long_cot_math_logic_64k_000",
+      "split": "train",
+      "family": "long_cot_math_logic",
+      "bucket": "64k",
+      "seq_len": 65536,
+      "num_sequences": 2,
+      "total_tokens": 131072,
+      "self_generated_tokens": 118584,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_64k_shard_000.pt",
+      "sha256": "dc6169c9d17cb29191d4f8d91e1e9f0994741070d1e61b0941df587312d8f273",
+      "size_bytes": 658545
+    },
+    {
+      "shard_id": "long_cot_math_logic_128k_000",
+      "split": "train",
+      "family": "long_cot_math_logic",
+      "bucket": "128k",
+      "seq_len": 131072,
+      "num_sequences": 1,
+      "total_tokens": 131072,
+      "self_generated_tokens": 118673,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/long_cot_math_logic/bucket_128k_shard_000.pt",
+      "sha256": "18e8431e1b9cd63afbe9d258bc39e573a9d366a0503f2107960f19f9872b7de3",
+      "size_bytes": 658426
+    },
+    {
+      "shard_id": "multi_file_code_synthesis_debug_8k_000",
+      "split": "train",
+      "family": "multi_file_code_synthesis_debug",
+      "bucket": "8k",
+      "seq_len": 8192,
+      "num_sequences": 10,
+      "total_tokens": 81920,
+      "self_generated_tokens": 72525,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_8k_shard_000.pt",
+      "sha256": "5f73a9612891d9e5ecd708cca42d14a7033efc0d86efcd0a062a53dcab350d18",
+      "size_bytes": 413736
+    },
+    {
+      "shard_id": "multi_file_code_synthesis_debug_16k_000",
+      "split": "train",
+      "family": "multi_file_code_synthesis_debug",
+      "bucket": "16k",
+      "seq_len": 16384,
+      "num_sequences": 6,
+      "total_tokens": 98304,
+      "self_generated_tokens": 87370,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_16k_shard_000.pt",
+      "sha256": "8e93bce0d254879b07c32dd140957dc7d25398a48be71bed0bbeae694e777957",
+      "size_bytes": 495153
+    },
+    {
+      "shard_id": "multi_file_code_synthesis_debug_32k_000",
+      "split": "train",
+      "family": "multi_file_code_synthesis_debug",
+      "bucket": "32k",
+      "seq_len": 32768,
+      "num_sequences": 4,
+      "total_tokens": 131072,
+      "self_generated_tokens": 116960,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_32k_shard_000.pt",
+      "sha256": "715f53191b44b8610e1a35fc9de1ed864b7f2a2ac5d0d762595aa5faae91cc3f",
+      "size_bytes": 658801
+    },
+    {
+      "shard_id": "multi_file_code_synthesis_debug_64k_000",
+      "split": "train",
+      "family": "multi_file_code_synthesis_debug",
+      "bucket": "64k",
+      "seq_len": 65536,
+      "num_sequences": 2,
+      "total_tokens": 131072,
+      "self_generated_tokens": 117512,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_64k_shard_000.pt",
+      "sha256": "685f531617b369c18f23b3a7489422f33398e48471e7b5865d6aa9a7110b3b37",
+      "size_bytes": 658545
+    },
+    {
+      "shard_id": "multi_file_code_synthesis_debug_128k_000",
+      "split": "train",
+      "family": "multi_file_code_synthesis_debug",
+      "bucket": "128k",
+      "seq_len": 131072,
+      "num_sequences": 1,
+      "total_tokens": 131072,
+      "self_generated_tokens": 117640,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_file_code_synthesis_debug/bucket_128k_shard_000.pt",
+      "sha256": "84e6fdfb02cf02d6cb8519b1bf8aedf58c8bfa5fdfbfed0fe9843bf18d97ce0d",
+      "size_bytes": 658426
+    },
+    {
+      "shard_id": "diffuse_long_doc_summarization_aggregation_8k_000",
+      "split": "train",
+      "family": "diffuse_long_doc_summarization_aggregation",
+      "bucket": "8k",
+      "seq_len": 8192,
+      "num_sequences": 10,
+      "total_tokens": 81920,
+      "self_generated_tokens": 72853,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_8k_shard_000.pt",
+      "sha256": "33be070fef1658fb6eb2656bf40a98ce980f1fe1c2e7e0bd22ceeec32738444b",
+      "size_bytes": 413864
+    },
+    {
+      "shard_id": "diffuse_long_doc_summarization_aggregation_16k_000",
+      "split": "train",
+      "family": "diffuse_long_doc_summarization_aggregation",
+      "bucket": "16k",
+      "seq_len": 16384,
+      "num_sequences": 6,
+      "total_tokens": 98304,
+      "self_generated_tokens": 87782,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_16k_shard_000.pt",
+      "sha256": "d6b1ef34fae100c8549c429c449a8dca8849c481882c14505abfae3dd738a6aa",
+      "size_bytes": 495281
+    },
+    {
+      "shard_id": "diffuse_long_doc_summarization_aggregation_32k_000",
+      "split": "train",
+      "family": "diffuse_long_doc_summarization_aggregation",
+      "bucket": "32k",
+      "seq_len": 32768,
+      "num_sequences": 4,
+      "total_tokens": 131072,
+      "self_generated_tokens": 117325,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_32k_shard_000.pt",
+      "sha256": "e32a1cb5d6a404978572387387f49630aad98fdbc48e68e84f3bc70abc1352c6",
+      "size_bytes": 658801
+    },
+    {
+      "shard_id": "diffuse_long_doc_summarization_aggregation_64k_000",
+      "split": "train",
+      "family": "diffuse_long_doc_summarization_aggregation",
+      "bucket": "64k",
+      "seq_len": 65536,
+      "num_sequences": 2,
+      "total_tokens": 131072,
+      "self_generated_tokens": 118121,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_64k_shard_000.pt",
+      "sha256": "ce9e6e457cf8d9f989823ca3dc84b1d0d1d57999258009741d570f495218b430",
+      "size_bytes": 658609
+    },
+    {
+      "shard_id": "diffuse_long_doc_summarization_aggregation_128k_000",
+      "split": "train",
+      "family": "diffuse_long_doc_summarization_aggregation",
+      "bucket": "128k",
+      "seq_len": 131072,
+      "num_sequences": 1,
+      "total_tokens": 131072,
+      "self_generated_tokens": 118209,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/diffuse_long_doc_summarization_aggregation/bucket_128k_shard_000.pt",
+      "sha256": "f5b1953ba837d33d5475cb37032b0e5acaf8eddfcb133e61051f4130106975d9",
+      "size_bytes": 658490
+    },
+    {
+      "shard_id": "multi_needle_multihop_qa_8k_000",
+      "split": "train",
+      "family": "multi_needle_multihop_qa",
+      "bucket": "8k",
+      "seq_len": 8192,
+      "num_sequences": 8,
+      "total_tokens": 65536,
+      "self_generated_tokens": 58705,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_8k_shard_000.pt",
+      "sha256": "e9dadc090e964bc12e9d9a5da1663d41a2031c948e7d3c275847b3f842cc4669",
+      "size_bytes": 332328
+    },
+    {
+      "shard_id": "multi_needle_multihop_qa_16k_000",
+      "split": "train",
+      "family": "multi_needle_multihop_qa",
+      "bucket": "16k",
+      "seq_len": 16384,
+      "num_sequences": 4,
+      "total_tokens": 65536,
+      "self_generated_tokens": 59646,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_16k_shard_000.pt",
+      "sha256": "13088b924230b22023775fdcb97909005c1e04805f48f15d30e5c4af7415db38",
+      "size_bytes": 331505
+    },
+    {
+      "shard_id": "multi_needle_multihop_qa_32k_000",
+      "split": "train",
+      "family": "multi_needle_multihop_qa",
+      "bucket": "32k",
+      "seq_len": 32768,
+      "num_sequences": 2,
+      "total_tokens": 65536,
+      "self_generated_tokens": 60261,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_32k_shard_000.pt",
+      "sha256": "0ba9ba21f94fd78250b618e8a971529d5bdfc4188b878b1068fac226c9e4e207",
+      "size_bytes": 330993
+    },
+    {
+      "shard_id": "multi_needle_multihop_qa_64k_000",
+      "split": "train",
+      "family": "multi_needle_multihop_qa",
+      "bucket": "64k",
+      "seq_len": 65536,
+      "num_sequences": 2,
+      "total_tokens": 131072,
+      "self_generated_tokens": 120908,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_64k_shard_000.pt",
+      "sha256": "d7bdfb1723a7f8a221b2740bd7d48411a7c6a992adbf8b6a1e68ec6dd99cc927",
+      "size_bytes": 658673
+    },
+    {
+      "shard_id": "multi_needle_multihop_qa_128k_000",
+      "split": "train",
+      "family": "multi_needle_multihop_qa",
+      "bucket": "128k",
+      "seq_len": 131072,
+      "num_sequences": 1,
+      "total_tokens": 131072,
+      "self_generated_tokens": 121298,
+      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/train/multi_needle_multihop_qa/bucket_128k_shard_000.pt",
+      "sha256": "22e35661ac7081ff496c0c834f40b170d95ec71367f55de9273d2884edc313d8",
+      "size_bytes": 658490
+    }
+  ],
+  "held_out_eval": {
+    "eval_cache_dir": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/eval",
+    "seed_namespace": 20269999,
+    "buckets": [
+      "16k",
+      "32k",
+      "64k",
+      "128k"
+    ],
+    "total_cases": 24,
+    "total_tokens": 1474560,
+    "train_eval_sequence_overlap": 0,
+    "shards": [
+      {
+        "bucket": "16k",
+        "seq_len": 16384,
+        "num_cases": 6,
+        "total_tokens": 98304,
+        "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/eval/long_context_eval_16k.pt",
+        "sha256": "e2c5f8ec95cf22cc95f9410f2e14af7cc2f1f2f2c403add141b1dc77e8620214",
+        "size_bytes": 10623354,
+        "has_cached_teacher_hidden": true,
+        "task_types": [
+          "needle_retrieval",
+          "needle_retrieval",
+          "needle_retrieval",
+          "multihop_retrieval",
+          "diffuse_global_aggregation",
+          "multi_file_code_reasoning"
+        ]
+      },
+      {
+        "bucket": "32k",
+        "seq_len": 32768,
+        "num_cases": 6,
+        "total_tokens": 196608,
+        "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/eval/long_context_eval_32k.pt",
+        "sha256": "cce5af28d499192234d54e57fce17b5afb1c48bd3002594caa38bc171d5ee77c",
+        "size_bytes": 11016762,
+        "has_cached_teacher_hidden": true,
+        "task_types": [
+          "needle_retrieval",
+          "needle_retrieval",
+          "needle_retrieval",
+          "multihop_retrieval",
+          "diffuse_global_aggregation",
+          "multi_file_code_reasoning"
+        ]
+      },
+      {
+        "bucket": "64k",
+        "seq_len": 65536,
+        "num_cases": 6,
+        "total_tokens": 393216,
+        "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/eval/long_context_eval_64k.pt",
+        "sha256": "08c20e520807e02412a1fccbdaeac7d2cb21af10fbdd772807e6eafce2562032",
+        "size_bytes": 11803322,
+        "has_cached_teacher_hidden": true,
+        "task_types": [
+          "needle_retrieval",
+          "needle_retrieval",
+          "needle_retrieval",
+          "multihop_retrieval",
+          "diffuse_global_aggregation",
+          "multi_file_code_reasoning"
+        ]
+      },
+      {
+        "bucket": "128k",
+        "seq_len": 131072,
+        "num_cases": 6,
+        "total_tokens": 786432,
+        "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/eval/long_context_eval_128k.pt",
+        "sha256": "eec42c9e7b72550e530306ade674083a993d21b19d89900dba9da729a5c4d421",
+        "size_bytes": 13376131,
+        "has_cached_teacher_hidden": true,
+        "task_types": [
+          "needle_retrieval",
+          "needle_retrieval",
+          "needle_retrieval",
+          "multihop_retrieval",
+          "diffuse_global_aggregation",
+          "multi_file_code_reasoning"
+        ]
+      }
+    ]
+  },
+  "generation_elapsed_seconds": 632.02
+}
