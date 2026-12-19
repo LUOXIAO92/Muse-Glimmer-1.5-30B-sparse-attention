@@ -1,0 +1,425 @@
+{
+  "schema_version": "1.0",
+  "task_id": "2",
+  "task_name": "mature-block-sparse-attention-survey",
+  "survey_timestamp": "2026-12-20T04:52:00+09:00",
+  "target_architecture_invariants": {
+    "model": "Muse-Glimmer-1.5-30B-NVFP4",
+    "source_file_inspected": "/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/transformers/models/muse_glimmer/modeling_muse_glimmer.py",
+    "total_text_layers": 52,
+    "intact_swa_layers": {
+      "count": 39,
+      "sliding_window": 2048,
+      "rope_theta": 500000.0,
+      "bf16_kv_cache_total_mib": 78.0
+    },
+    "target_global_nope_layers": {
+      "count": 13,
+      "indices": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51],
+      "rope_theta": 0,
+      "position_embeddings": null,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 2,
+      "gqa_group_size": 16,
+      "total_global_kv_heads_across_model": 26,
+      "head_dim": 128,
+      "qk_norm": "parameter-free fp32 RMSNorm (eps=1e-5, with_scale=False); query multiplied by qk_scale_factor=3.87, key unscaled unit-RMS",
+      "effective_pre_softmax_logit_formula": "(3.87 * sqrt(128)) * cos(theta) = 43.7840519 * cos(theta) in [-43.784, +43.784]",
+      "post_attention_gate": "attn_output * sigmoid(gate_proj(hidden_states)) applied outside attention_interface before o_proj ([B, S, 4096])",
+      "lm_head_logit_formula": "20.0 * tanh(lm_head(h) * 0.19611613513818404 / 20.0)",
+      "kv_cache_bytes_per_token_all_13_layers": {
+        "bf16": 13312,
+        "nvfp4_block16_fp8scale_unit_global": 3744,
+        "quest_minmax_metadata_page16_bf16_equiv_per_token": 832,
+        "quest_minmax_metadata_page16_fp8_equiv_per_token": 416
+      },
+      "kv_cache_total_gib_all_13_layers": {
+        "128k_bf16": 1.625,
+        "128k_nvfp4": 0.457,
+        "1048576_1m_bf16": 13.0,
+        "1048576_1m_nvfp4": 3.656
+      }
+    }
+  },
+  "sm120_py314_kernel_verification": {
+    "environment": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+    "gpu": "NVIDIA GeForce RTX 5090 (sm_120)",
+    "jit_path_requirement": "Prepend /home/luoxiao/.miniconda3/envs/py3.14/bin (ninja) and /usr/local/cuda/bin (nvcc 13.2) to PATH for FlashInfer JIT when flashinfer-cubin is not installed",
+    "verified_kernels": [
+      {
+        "kernel": "flashinfer.top_k_page_table_transform",
+        "version": "0.6.16.post3",
+        "status": "verified_working_sm120",
+        "notes": "Fused GPU top-k selection + page table gather; maps per-KV-head page scores directly to top-k block_tables."
+      },
+      {
+        "kernel": "flashinfer.decode.trtllm_batch_decode_with_kv_cache (auto -> xqa)",
+        "version": "0.6.16.post3",
+        "status": "verified_working_sm120",
+        "notes": "Works out-of-the-box on sm_120 with 32Q:2KV (group_size=16), head_dim=128, page_size=16, NoPE, for BOTH BF16 KV cache AND unit-scale NVFP4 (uint8 packed FP4 + float8_e4m3fn block-16 scales) paged KV cache. Independent per-KV-head top-k page tables supported by reshaping batch to 2*B with 16Q:1KV."
+      },
+      {
+        "kernel": "flashinfer.BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=True)",
+        "version": "0.6.16.post3",
+        "status": "verified_working_sm120_with_flag",
+        "notes": "MUST set use_tensor_cores=True for 32Q:2KV (group_size=16); default use_tensor_cores=False fails at runtime with 'Unsupported group_size: 16' in batch_decode.cu:63."
+      },
+      {
+        "kernel": "flashinfer.nvfp4_kv_quantize / nvfp4_kv_dequantize / nvfp4_kv_dequantize_paged",
+        "version": "0.6.16.post3",
+        "status": "verified_working_sm120",
+        "notes": "Uses hardware cvt.rn.satfinite.e2m1x2.f32 on sm_120; matches Muse-Glimmer QAT recipe (block_size=16, float8_e4m3fn block scales viewed from uint8 output, global_scale=1.0). Mean abs dequant error ~0.072 on N(0,1)."
+      },
+      {
+        "kernel": "flashinfer.BlockSparseAttentionWrapper (auto/fa2 BSR backend)",
+        "version": "0.6.16.post3",
+        "status": "verified_working_sm120",
+        "notes": "Works on sm_120 for arbitrary (R, C) e.g. 64x64 or 128x64 with 32Q:2KV, head_dim=128, causal=True, pos_encoding_mode='NONE', BF16. Note: backend='vsa_blackwell' and 'vsa_blackwell_blk64' reject sm_120 (require SM100/SM110) and reject causal=True."
+      },
+      {
+        "kernel": "torch.compile(torch.nn.attention.flex_attention.flex_attention)",
+        "version": "2.13.0+cu130 / triton 3.7.1",
+        "status": "verified_working_sm120",
+        "notes": "Works on sm_120 with enable_gqa=True, 32Q:2KV, head_dim=128, BF16, BlockMask (128x128 default or 64x64), supporting both forward prefill and backward autograd for self-replay alignment."
+      },
+      {
+        "kernel": "flash_attn.flash_attn_varlen_func",
+        "version": "2.8.3",
+        "status": "verified_working_sm120",
+        "notes": "Works on sm_120 with 32Q:2KV, head_dim=128, BF16, causal=True (powers MoBA prefill/training). Note: flash_attn_with_kvcache paged decode requires page_size % 256 == 0, which is too coarse for 4k/8k sparse page selection."
+      },
+      {
+        "kernel": "flashinfer.nvfp4_attention_sm120",
+        "version": "0.6.16.post3",
+        "status": "not_compatible_without_kv_expansion",
+        "notes": "Dense prefill FP4 QKV kernel (SageAttention3-style); enforces q.shape == k.shape == v.shape (no native 16:1 GQA without 16x repeat_kv expansion) and does not support block/page sparsity."
+      }
+    ]
+  },
+  "methods": [
+    {
+      "id": "quest",
+      "name": "Quest (Query-Aware Sparsity)",
+      "venue_year": "ICML 2024",
+      "arxiv_url": "https://arxiv.org/abs/2406.10774",
+      "repo_url": "https://github.com/mit-han-lab/Quest",
+      "category": "page_sparse_dynamic_kv_selection",
+      "training_requirement": "training_free (optional self-replay calibration of GQA head weights and sink/local anchor ratio)",
+      "granularity": {
+        "selection_unit": "kv_page_per_kv_head",
+        "recommended_block_or_page_size": 16,
+        "retains_full_recallable_kv": true
+      },
+      "phases_accelerated": {
+        "prefill": false,
+        "decode": true,
+        "notes": "Builds (min, max) page metadata on-the-fly during prefill/append; accelerates autoregressive decode and multi-turn recall without permanent KV eviction."
+      },
+      "muse_glimmer_compatibility": {
+        "nope_synergy_score": "5/5 (exact upper bound)",
+        "nope_mathematical_fit": "NoPE (rope_theta=0) eliminates RoPE intra-page phase rotation smearing across the 16 tokens in a page. Channelwise min/max over post-qk_norm keys gives a tight, position-invariant semantic upper bound U_p^(h)(q) = sum_c max(q_c * m_{p,c}, q_c * M_{p,c}) >= max_{j in p} <q, k_j>.",
+        "gqa_32q_2kv_fit": "High fit when scores from the 16 Q heads sharing 1 KV head are reduced per KV group (reshape 2*B with 16Q:1KV so KV head 0 and KV head 1 select independent top-k page tables).",
+        "recommended_gqa_aggregation": "Gate-weighted softmax-margin max (or LSE): max_{h in G_g} [ ||sigmoid(gate_proj_h(x_t))||_2 * exp(U_p^(h) - l_anchor^(h)) ], outperforming raw mean (which dilutes single-head needle retrieval 16x) and raw max (which ignores per-head softmax normalization and closed output gates).",
+        "qk_norm_3_87_interaction": "Post-qk_norm keys lie on S^127(sqrt(128)) with zero magnitude outliers and sharp inverse temperature beta=43.784, making angular bounding boxes tight and preventing outlier-norm pages from dominating every query.",
+        "gate_proj_interaction": "gate_proj executes outside the attention kernel and provides free query-time head importance weights gamma_{t,h} before reading KV pages.",
+        "nvfp4_kv_compatibility": "Directly compatible: store BF16/FP8 (m_p, M_p) metadata computed from post-NVFP4-dequantized (or post-qk_norm) keys alongside unit-scale NVFP4 paged KV cache."
+      },
+      "extreme_topk_behavior": {
+        "budget_16384_top1_2pct": "Near-lossless (<0.1% degradation expected; 1,024 pages of 16 tokens cover >99.9% softmax mass on 64k-1M contexts).",
+        "budget_8192": "Strong Pareto sweet spot (512 pages = 32 anchor pages + 480 dynamic retrieval pages per KV head; preserves multi-needle NIAH and multi-hop QA).",
+        "budget_4096": "Viable (256 pages = 32 anchor pages + 224 dynamic pages per KV head, >=14 disjoint pages per Q head worst-case, 40-70 pages per active retrieval Q head with gate/margin weighting).",
+        "budget_2048_failure_mode": "Recall cliff on >=8-needle RULER multikey/aggregation and softmax denominator under-estimation across 13 Global layers (only ~96 dynamic pages shared across 16 Q heads)."
+      },
+      "sm120_py314_kernel_mapping": {
+        "direct_reuse_ready": true,
+        "recommended_prefill_kernel": "Pair with XAttention / FlexAttention or FlashInfer BlockSparseAttentionWrapper",
+        "recommended_decode_kernel": "Triton fused NoPE min-max page scorer + flashinfer.top_k_page_table_transform + flashinfer.decode.trtllm_batch_decode_with_kv_cache (xqa, BF16 or NVFP4) or BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=True)",
+        "known_kernel_gotchas": [
+          "Official mit-han-lab/Quest C++ kernels hardcode MHA / Llama RoPE assumptions; use FlashInfer 0.6.16.post3 xqa / TensorCore wrappers on sm_120 instead.",
+          "Must pass use_tensor_cores=True if using BatchDecodeWithPagedKVCacheWrapper for group_size=16."
+        ]
+      },
+      "recommendation_tier": "tier_1_primary_reuse",
+      "adaptation_summary": "Primary decode KV-selection engine for the 13 Global NoPE layers (`page_size=16`, independent per-KV-head page tables via `2*B` reshape, gate-weighted normalized-max GQA aggregation)."
+    },
+    {
+      "id": "lserve",
+      "name": "LServe (Unified Sparse Attention + Hierarchical Quantized Paging)",
+      "venue_year": "MLSys 2025",
+      "arxiv_url": "https://arxiv.org/abs/2502.14866",
+      "repo_url": "https://github.com/mit-han-lab/omniserve",
+      "category": "unified_prefill_decode_quantized_page_sparse",
+      "training_requirement": "training_free_or_calibrated (optional offline Q-head streaming profiling via self-replay)",
+      "granularity": {
+        "selection_unit": "hierarchical_physical_page_scored_by_logical_subpages",
+        "recommended_block_or_page_size": 16,
+        "retains_full_recallable_kv": true
+      },
+      "phases_accelerated": {
+        "prefill": true,
+        "decode": true,
+        "notes": "Unifies dynamic block-sparse prefill with constant-budget (e.g., 4096-token) hierarchical page-sparse quantized-KV decode."
+      },
+      "muse_glimmer_compatibility": {
+        "nope_synergy_score": "5/5",
+        "nope_mathematical_fit": "Logical sub-page min/max bounds inherit exact NoPE position invariance; hierarchical physical=64 / logical=16 (or physical=logical=16 in FlashInfer xqa) avoids coarse-page bounding-box bloat.",
+        "gqa_32q_2kv_fit": "Critical adaptation needed: LServe converts 50% of KV heads into static streaming heads on 8-KV-head GQA models, but Muse-Glimmer only has 2 Global KV heads per layer (39/52 layers are already SWA-2048). Keep BOTH Global KV heads dynamically pageable while optionally suppressing streaming Q-heads' votes inside the 16:1 GQA reducer.",
+        "recommended_gqa_aggregation": "Logical-to-physical max reduction followed by Q-head retrieval-masked, gate-weighted normalized-max across the 16 Q heads per KV head.",
+        "qk_norm_3_87_interaction": "Post-qk_norm unit-RMS distribution matches Muse-Glimmer's unit-global-scale (1.0) NVFP4 KV QAT recipe without dynamic per-tensor recalibration.",
+        "gate_proj_interaction": "Compatible out-of-the-box post-attention; enhances dynamic Q-head weighting.",
+        "nvfp4_kv_compatibility": "Ideal match: pairs Muse-Glimmer's QAT NVFP4 KV cache (3.66x memory compression on the 13 Global layers) with constant-budget (4k-16k) top-k page reads."
+      },
+      "extreme_topk_behavior": {
+        "budget_16384_top1_2pct": "Near-lossless across prefill and decode on 64k-1M contexts.",
+        "budget_8192": "High fidelity on multi-hop reasoning and long-generation CoT workloads.",
+        "budget_4096": "Explicitly validated in LServe-4096 to preserve long-context QA and reasoning accuracy up to 256k+ tokens when logical sub-page granularity is 16 tokens.",
+        "budget_2048_failure_mode": "If physical page size is >=64, 2048 tokens yields only 32 physical pages total (severe fragmentation); even at physical=16, 16:1 GQA multiplexing saturates on multi-hop tasks."
+      },
+      "sm120_py314_kernel_mapping": {
+        "direct_reuse_ready": true,
+        "recommended_prefill_kernel": "FlashInfer BlockSparseAttentionWrapper (R=64, C=64) or torch.compile(flex_attention, enable_gqa=True)",
+        "recommended_decode_kernel": "flashinfer.nvfp4_kv_quantize + flashinfer.top_k_page_table_transform + flashinfer.decode.trtllm_batch_decode_with_kv_cache (xqa NVFP4 on sm_120)",
+        "known_kernel_gotchas": [
+          "mit-han-lab/omniserve QServe W4A8 INT4 kernels target SM80/SM90 and do not load ModelOpt NVFP4 weights; re-implement LServe's unified policy directly atop FlashInfer 0.6.16.post3 NVFP4 + BSR/FlexAttention on sm_120.",
+          "Do NOT statically convert 1 of the 2 Global KV heads to a streaming head."
+        ]
+      },
+      "recommendation_tier": "tier_1_primary_reuse",
+      "adaptation_summary": "Best end-to-end system blueprint: combine LServe's unified constant-budget (`16k -> 8k -> 4k`) hierarchical page selection + NVFP4 KV cache with FlashInfer `xqa` on `sm_120`, omitting static whole-KV-head streaming pruning."
+    },
+    {
+      "id": "xattention",
+      "name": "XAttention (Block Sparse Attention with Antidiagonal Scoring)",
+      "venue_year": "ICML 2025",
+      "arxiv_url": "https://arxiv.org/abs/2503.16428",
+      "repo_url": "https://github.com/mit-han-lab/x-attention",
+      "category": "block_sparse_prefill_selection",
+      "training_requirement": "training_free (self-replay calibration of cumulative threshold tau or top-k block budget per layer)",
+      "granularity": {
+        "selection_unit": "2d_qk_block_per_kv_or_q_head",
+        "recommended_block_or_page_size": 64,
+        "retains_full_recallable_kv": true
+      },
+      "phases_accelerated": {
+        "prefill": true,
+        "decode": false,
+        "notes": "Accelerates O(N^2) prefill (including self-replay trajectory generation and multimodal prompt prefill) via O(N^2 / S) strided antidiagonal scoring; cannot score 1xN decode steps."
+      },
+      "muse_glimmer_compatibility": {
+        "nope_synergy_score": "4.5/5",
+        "nope_mathematical_fit": "Each antidiagonal of a BxB block intersects every vertical column (global NoPE content anchors) and every forward/backward diagonal (induction copy slashes) with zero positional decay distortion.",
+        "gqa_32q_2kv_fit": "Strided antidiagonal GEMM runs across all 32 Q heads at 1/S (6.25% for S=16) FLOP cost; union or gate-weighted probability sum over each 16-Q-head group produces a clean [2, MB, NB] per-KV-head block mask.",
+        "recommended_gqa_aggregation": "Per-Q-head antidiagonal softmax followed by gate-weighted sum over the 16 Q heads in group g, selecting top-k blocks (or minimal blocks reaching cumulative mass tau).",
+        "qk_norm_3_87_interaction": "Sharp logit scale (43.784) concentrates antidiagonal softmax onto true high-alignment blocks, reducing false-positive block retention.",
+        "gate_proj_interaction": "Gate norm per Q-block [MB, 32] weights the 16 Q heads before emitting the per-KV-head block mask.",
+        "nvfp4_kv_compatibility": "Runs during BF16 prefill before or alongside NVFP4 paged KV cache population."
+      },
+      "extreme_topk_behavior": {
+        "budget_16384_top1_2pct": "Excellent prefill fidelity (256 blocks of 64 or 128 blocks of 128 tokens per query block).",
+        "budget_8192": "Good fidelity with B=64 (128 blocks); moderate block-fragmentation overhead if B=128 (64 blocks).",
+        "budget_4096": "Requires B=64 (64 blocks) rather than B=128 (32 blocks) and stride S=8 so narrow single-token needles are not missed between antidiagonal samples.",
+        "budget_2048_failure_mode": "At B=128 (only 16 blocks) or S=16, isolated <8-token needles not lying on sampled antidiagonal coordinates can be missed during prefill."
+      },
+      "sm120_py314_kernel_mapping": {
+        "direct_reuse_ready": true,
+        "recommended_prefill_kernel": "Triton/PyTorch strided-reshape antidiagonal scorer + FlashInfer BlockSparseAttentionWrapper (R=64, C=64) or torch.compile(flex_attention, enable_gqa=True)",
+        "recommended_decode_kernel": "None (hand off populated KV cache + page min/max metadata to Quest/LServe for decode)",
+        "known_kernel_gotchas": [
+          "FlashInfer's vsa_blackwell / vsa_blackwell_blk64 backends do NOT run on sm_120; use BlockSparseAttentionWrapper default auto/fa2 BSR backend or PyTorch FlexAttention."
+        ]
+      },
+      "recommendation_tier": "tier_1_prefill_partner",
+      "adaptation_summary": "Recommended training-free prefill accelerator (`B=64, S=8` or `16`) paired with Quest/LServe decode; directly accelerates long-context prefill and self-replay teacher/student data generation."
+    },
+    {
+      "id": "moba",
+      "name": "MoBA (Mixture of Block Attention)",
+      "venue_year": "arXiv Feb 2025 (Moonshot AI)",
+      "arxiv_url": "https://arxiv.org/abs/2502.13189",
+      "repo_url": "https://github.com/MoonshotAI/MoBA",
+      "category": "routed_block_sparse_attention",
+      "training_requirement": "self_replay_distillation_required (explicitly NOT training-free on frozen checkpoints)",
+      "granularity": {
+        "selection_unit": "contiguous_kv_block",
+        "recommended_block_or_page_size": 128,
+        "retains_full_recallable_kv": true
+      },
+      "phases_accelerated": {
+        "prefill": true,
+        "decode": false,
+        "notes": "moba_efficient accelerates prefill and alignment training via MoE-style token permutation + flash_attn_varlen_func; varlen token sorting gives poor batch-1 decode efficiency unless switched to paged decode."
+      },
+      "muse_glimmer_compatibility": {
+        "nope_synergy_score": "4/5 (after self-replay alignment), 2/5 (training-free)",
+        "nope_mathematical_fit": "Muse-Glimmer shares Kimi/Moonshot's NoPE + qk_norm(3.87) + gate_proj lineage, and NoPE avoids RoPE phase cancellation in mean-key pooling. However, on a frozen dense model, averaging B unit-RMS keys on S^127(sqrt(128)) still suffers semantic angular cancellation (||mean(k)||_2 << sqrt(128)), diluting isolated needles by 1/B.",
+        "gqa_32q_2kv_fit": "Must aggregate block routing scores across the 16 Q heads sharing each KV head; per-Q-head independent routing would require 16x KV expansion in flash_attn_varlen_func.",
+        "recommended_gqa_aggregation": "Gate-weighted max or logsumexp of <q_t^(h), mean_k_b^(g)> across the 16 Q heads per KV head (or lightweight learned self-replay router).",
+        "qk_norm_3_87_interaction": "Because keys are unit-RMS normalized, block mean norm ||mean_k_b||_2 varies strictly with intra-block semantic coherence, unintentionally biasing dot-product routing toward repetitive/homogeneous blocks over heterogeneous needle blocks unless re-normalized or fine-tuned.",
+        "gate_proj_interaction": "Fully compatible outside flash_attn_varlen_func.",
+        "nvfp4_kv_compatibility": "Requires dequantized BF16 blocks for flash_attn_varlen_func during prefill; can transition to paged NVFP4 KV at decode if paired with FlashInfer."
+      },
+      "extreme_topk_behavior": {
+        "budget_16384_top1_2pct": "Competitive after continued training / self-replay alignment (e.g., B=128, top-k=127 historical + 1 current causal block).",
+        "budget_8192": "Requires shrinking MoBA's default B=512/2048 down to B=64 or 128 AND self-replay alignment to avoid multi-needle recall loss.",
+        "budget_4096": "Training-free mean-key MoBA degrades severely on NIAH/RULER at 4k; requires either fine-tuning or replacing mean-key score with Quest bounding-box / learned router.",
+        "budget_2048_failure_mode": "Severe needle dilution (1/B centroid attenuation) + block fragmentation collapse."
+      },
+      "sm120_py314_kernel_mapping": {
+        "direct_reuse_ready": true,
+        "recommended_prefill_kernel": "flash_attn.flash_attn_varlen_func (2.8.3, verified working on sm_120 with 32Q:2KV BF16) + LSE merge",
+        "recommended_decode_kernel": "FlashInfer paged decode (do not use varlen sorting for single-token decode)",
+        "known_kernel_gotchas": [
+          "Cannot be deployed training-free without quality loss on needle retrieval.",
+          "flash_attn_with_kvcache paged decode requires page_size % 256 == 0."
+        ]
+      },
+      "recommendation_tier": "tier_2_self_replay_aligned",
+      "adaptation_summary": "Valuable execution pattern (`flash_attn_varlen_func` + online LSE merge) if Task 5/6 performs self-replay router/LoRA distillation, but inferior to Quest/XAttention as a training-free baseline due to mean-key angular cancellation."
+    },
+    {
+      "id": "minference",
+      "name": "MInference 1.0 / 2.0 Ecosystem (A-Shape, Vertical-Slash, Block-Sparse)",
+      "venue_year": "NeurIPS 2024 Spotlight & 2025 vLLM/KV-Compress Extensions",
+      "arxiv_url": "https://arxiv.org/abs/2407.02490",
+      "repo_url": "https://github.com/microsoft/MInference",
+      "category": "offline_calibrated_dynamic_sparse_prefill",
+      "training_requirement": "self_replay_calibrated (offline per-head pattern search on short self-replay calibration set)",
+      "granularity": {
+        "selection_unit": "hybrid_token_vertical_columns_and_diagonal_slashes_per_q_head",
+        "recommended_block_or_page_size": 64,
+        "retains_full_recallable_kv": true
+      },
+      "phases_accelerated": {
+        "prefill": true,
+        "decode": false,
+        "notes": "MInference 1.0 accelerates prefill only; repo v2 extensions wrap external methods (Quest, SnapKV, PyramidKV, XAttention) for KV compression/decode."
+      },
+      "muse_glimmer_compatibility": {
+        "nope_synergy_score": "2.5/5",
+        "nope_mathematical_fit": "Partial structural mismatch: MInference's signature 'Slash' pattern targets Toeplitz relative-distance diagonals induced by RoPE, which Muse-Glimmer already isolates in its 39 SWA-2048 layers. On the 13 Global NoPE layers, probing only the last Q_last=64 queries against K misses earlier prompt-internal semantic cross-references.",
+        "gqa_32q_2kv_fit": "Poor memory-bandwidth efficiency for 16:1 GQA: assigning independent Vertical-Slash indices to each of 32 Q heads prevents coalesced 16-Q-head shared KV tile loads.",
+        "recommended_gqa_aggregation": "Would require forcing all 16 Q heads in a KV group to share one vertical/block pattern.",
+        "qk_norm_3_87_interaction": "Compatible with post-qk_norm dot products; sharp beta=43.78 makes global vertical anchor columns easy to detect.",
+        "gate_proj_interaction": "Compatible post-attention.",
+        "nvfp4_kv_compatibility": "Prefill-only BF16 Triton kernels; no native NVFP4 KV decode integration."
+      },
+      "extreme_topk_behavior": {
+        "budget_16384_top1_2pct": "Strong prefill accuracy when vertical budget k_v >= 4096-8192.",
+        "budget_8192": "Preserves end-of-prompt QA needles queried by last_q, but degrades on mid-prompt multi-hop dependencies.",
+        "budget_4096": "Fragile on multi-hop reasoning where intermediate hops are not attended by the final 64 prompt tokens.",
+        "budget_2048_failure_mode": "Misses non-global prompt-internal needles due to last-64-query index approximation."
+      },
+      "sm120_py314_kernel_mapping": {
+        "direct_reuse_ready": false,
+        "recommended_prefill_kernel": "Use XAttention + FlexAttention / FlashInfer BSR instead of custom Vertical-Slash PIT Triton kernels",
+        "recommended_decode_kernel": "None natively (delegates to Quest/SnapKV)",
+        "known_kernel_gotchas": [
+          "minference package is not installed in py3.14.",
+          "Per-Q-head irregular gather defeats 16:1 GQA TensorCore packing on sm_120."
+        ]
+      },
+      "recommendation_tier": "tier_3_partial_component_only",
+      "adaptation_summary": "Superseded by XAttention for Global NoPE prefill: XAttention captures both vertical and slash structures across ALL query blocks (not just `last_q=64`) while preserving GQA-coalesced block masks."
+    },
+    {
+      "id": "spargeattn",
+      "name": "SpargeAttn (Two-Stage Self-Similarity + Softmax-Aware Sparse SageAttention)",
+      "venue_year": "ICML 2025 / arXiv Feb 2025",
+      "arxiv_url": "https://arxiv.org/abs/2502.18137",
+      "repo_url": "https://github.com/thu-ml/SpargeAttn",
+      "category": "threshold_filtered_quantized_block_sparse_prefill",
+      "training_requirement": "training_free (self-replay tuning of simthreshd1, cdfthreshd, pvthreshd per layer)",
+      "granularity": {
+        "selection_unit": "qk_tile_128x64_plus_online_pv_tile_skip",
+        "recommended_block_or_page_size": 64,
+        "retains_full_recallable_kv": true
+      },
+      "phases_accelerated": {
+        "prefill": true,
+        "decode": false,
+        "notes": "Targets dense/sparse prefill (and diffusion); does not provide paged KV cache top-k selection for autoregressive decode."
+      },
+      "muse_glimmer_compatibility": {
+        "nope_synergy_score": "3.5/5",
+        "nope_mathematical_fit": "NoPE improves intra-block key cosine self-similarity compared to RoPE, allowing Stage 1 to compress more homogeneous blocks safely while keeping low-similarity blocks unconditionally so needles are never mean-diluted.",
+        "gqa_32q_2kv_fit": "Supports GQA block masks in custom CUDA kernels, though Stage 2 PV-skip decisions vary per Q-head.",
+        "recommended_gqa_aggregation": "Logical OR across Q heads sharing a KV tile for HBM loads, per-Q-head PV skip inside SRAM.",
+        "qk_norm_3_87_interaction": "Unit-RMS keys simplify pairwise cosine self-similarity computation; sharp beta=43.78 increases Stage 2 online PV tile skip rate (`exp(m_tile - m_running) < pvthreshd`).",
+        "gate_proj_interaction": "Compatible post-attention.",
+        "nvfp4_kv_compatibility": "Uses INT8/FP8 SageAttention2 QK/PV quantization internally; FlashInfer's sm_120 NVFP4 port (`nvfp4_attention_sm120`) currently lacks GQA and block sparsity."
+      },
+      "extreme_topk_behavior": {
+        "budget_16384_top1_2pct": "Cannot guarantee a fixed 16k (1.5% at 1M) token cap: in discrete text/code, low intra-block self-similarity forces conservative retention (typically 30%-55% density, i.e., 40k-500k tokens).",
+        "budget_8192": "Cannot reach 8k fixed budget on >=64k text without lowering simthreshd1/cdfthreshd into unsafe mean-dilution territory.",
+        "budget_4096": "Infeasible as a strict 4k-budget selector on long text prompts.",
+        "budget_2048_failure_mode": "Threshold-driven rather than top-k budget-driven; forcing ~98% sparsity collapses accuracy on heterogeneous text blocks."
+      },
+      "sm120_py314_kernel_mapping": {
+        "direct_reuse_ready": false,
+        "recommended_prefill_kernel": "Not installed in py3.14; custom C++/CUDA kernels require compilation and lack sm_120 GQA FP4 sparse integration",
+        "recommended_decode_kernel": "None",
+        "known_kernel_gotchas": [
+          "flashinfer.nvfp4_attention_sm120 enforces q.shape == k.shape == v.shape (MHA only) and is dense-only.",
+          "Self-similarity guard yields data-dependent variable density (~40%-70% sparsity on text), missing the top 1%-2% target."
+        ]
+      },
+      "recommendation_tier": "tier_3_partial_component_only",
+      "adaptation_summary": "Do not adopt as primary top-k router (cannot enforce `16k/8k/4k` budgets on heterogeneous text); optionally borrow Stage-2 online `exp(m_tile - m_max)` PV-skip idea inside custom Triton kernels later."
+    },
+    {
+      "id": "duoattention_razorattention",
+      "name": "DuoAttention & RazorAttention (Retrieval vs. Streaming KV-Head Pruning + Compensation Token)",
+      "venue_year": "ICLR 2025",
+      "arxiv_url": "https://arxiv.org/abs/2410.10819",
+      "repo_url": "https://github.com/mit-han-lab/duo-attention",
+      "category": "static_kv_head_structural_pruning",
+      "training_requirement": "self_replay_calibrated (synthetic passkey L1 gate optimization in DuoAttention; training-free echo/induction probe in RazorAttention)",
+      "granularity": {
+        "selection_unit": "whole_kv_head",
+        "recommended_block_or_page_size": 0,
+        "retains_full_recallable_kv": false
+      },
+      "phases_accelerated": {
+        "prefill": true,
+        "decode": true,
+        "notes": "Permanently replaces non-retrieval KV heads with sink + local window (+ single mean compensation token in RazorAttention)."
+      },
+      "muse_glimmer_compatibility": {
+        "nope_synergy_score": "1.5/5 (whole-KV-head pruning), 4/5 (Q-head profiling only)",
+        "nope_mathematical_fit": "Muse-Glimmer ALREADY implements architectural 3:1 DuoAttention at the layer level (39 SWA-2048 layers vs 13 Global NoPE layers). Because only 2 KV heads exist per Global layer (26 Global KV heads total), whole-KV-head eviction has catastrophic 50% binary quantization per layer.",
+        "gqa_32q_2kv_fit": "CRITICAL RISK: Each Global KV head serves 16 Q heads. Under RazorAttention's GQA rule (keep KV head if >=1 of 16 Q heads is retrieval), P(0 retrieval Q heads) = (1 - p)^16 = 2.8% even at p=0.20, so ~100% of Global KV heads must be kept; forcing KV-head eviction blinds all retrieval Q heads sharing that KV head.",
+        "recommended_gqa_aggregation": "Repurpose DuoAttention/RazorAttention strictly at the Q-HEAD level (32 Q heads/layer): learn/profile retrieval weights w_{l,h} in [0,1] for Q heads to weight Quest/LServe GQA page scores, while keeping BOTH KV heads intact!",
+        "qk_norm_3_87_interaction": "RazorAttention's single compensation token (mean V, mean K + log(|D|) bias) fails under sharp beta=43.784 NoPE attention because mean K collapses in norm on S^127(sqrt(128)) and cannot preserve multi-needle distinctions.",
+        "gate_proj_interaction": "gate_proj already acts as a dynamic token-dependent Q-head gate, complementing static offline Q-head retrieval weights.",
+        "nvfp4_kv_compatibility": "Unnecessary for VRAM fit: all 13 Global layers in NVFP4 KV consume only 0.46 GiB at 128k and 3.66 GiB at 1M tokens on the 32 GiB RTX 5090."
+      },
+      "extreme_topk_behavior": {
+        "budget_16384_top1_2pct": "Fails budget constraint on >=32k-1M contexts: retained 'retrieval' KV heads remain 100% dense (attending to all N tokens rather than <=16,384 tokens).",
+        "budget_8192": "Cannot achieve 8,192 active token budget on long contexts without pruning 100% of Global KV heads (which destroys all >2048-token retrieval).",
+        "budget_4096": "Infeasible standalone (0, 1, or 2 KV heads per layer cannot smoothly target 4,096 tokens across arbitrary N).",
+        "budget_2048_failure_mode": "Degenerates to pure SWA-2048 across all 52 layers (0% long-range passkey/NIAH retrieval beyond token 2048)."
+      },
+      "sm120_py314_kernel_mapping": {
+        "direct_reuse_ready": true,
+        "recommended_prefill_kernel": "N/A standalone (use Q-head retrieval weights inside XAttention + Quest/LServe)",
+        "recommended_decode_kernel": "N/A standalone",
+        "known_kernel_gotchas": [
+          "Secondary arXiv reference for RazorAttention: https://arxiv.org/abs/2407.15891.",
+          "Never evict an entire Global KV head on a 2-KV-head 16:1 GQA architecture."
+        ]
+      },
+      "recommendation_tier": "not_recommended_standalone",
+      "adaptation_summary": "Reject whole-KV-head pruning (`H_kv=2` makes binary head eviction destructive and still leaves retained heads $O(N)$ dense). Reuse *only* Q-head retrieval profiling (`w_{l,h} in [0,1]` via self-replay) to mask out streaming Q-heads during 16:1 GQA Quest/LServe page scoring."
+    }
+  ],
+  "recommended_unified_architecture": {
+    "summary": "Hybrid XAttention (Prefill) + NoPE Gate-Weighted Quest/LServe (Decode) over BF16 or Unit-Scale NVFP4 Paged KV Cache",
+    "prefill_path": "XAttention strided antidiagonal scoring (B=64, S=8 or 16, gate-weighted 16-Q-head group reduction) -> FlashInfer BlockSparseAttentionWrapper (R=64, C=64, auto/fa2) or torch.compile(flex_attention, enable_gqa=True), populating paged KV cache + 16-token page (min, max) post-qk_norm key bounds.",
+    "decode_path": "Quest/LServe exact NoPE 16-token page min/max upper-bound scoring -> gate-weighted & anchor-LSE-normalized max reduction over 16 Q heads (with DuoAttention-calibrated streaming Q-head suppression) -> flashinfer.top_k_page_table_transform (independent top-k per KV head via 2*B reshape) -> FlashInfer xqa paged decode (BF16 or QAT unit-scale NVFP4 KV).",
+    "target_budgets_pages_of_16": {
+      "16384_tokens": {"total_pages": 1024, "anchor_sink_plus_local_pages": 32, "dynamic_topk_pages": 992},
+      "8192_tokens": {"total_pages": 512, "anchor_sink_plus_local_pages": 32, "dynamic_topk_pages": 480},
+      "4096_tokens": {"total_pages": 256, "anchor_sink_plus_local_pages": 32, "dynamic_topk_pages": 224}
+    }
+  }
+}
