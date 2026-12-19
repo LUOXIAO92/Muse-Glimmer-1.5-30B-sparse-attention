@@ -1,0 +1,352 @@
+{
+  "schema_version": "1.0",
+  "task_id": "3",
+  "task_name": "trainable-sparse-and-nvfp4-runtime-survey",
+  "timestamp": "2026-12-20T04:52:00+09:00",
+  "target_model": {
+    "checkpoint_path": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "reference_bf16_path": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B",
+    "target_layers": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51],
+    "num_global_nope_layers": 13,
+    "num_local_swa_layers": 39,
+    "local_swa_window": 2048,
+    "gqa_geometry": {
+      "num_q_heads": 32,
+      "num_kv_heads": 2,
+      "q_per_kv_group": 16,
+      "head_dim": 128
+    },
+    "qk_norm": {
+      "parameter_free": true,
+      "qk_scale_factor": 3.87
+    },
+    "gated_attention": {
+      "module": "self_attn.gate_proj",
+      "activation": "sigmoid",
+      "placement": "elementwise multiply before o_proj"
+    },
+    "logit_scaling": {
+      "output_multiplier": 0.19611613513818404,
+      "final_logit_softcapping": 20.0
+    },
+    "nvfp4_byte_breakdown_gib": {
+      "text_only_total": 14.594,
+      "text_mlp_w4a4": 10.862,
+      "text_attn_w4a16": 2.321,
+      "embed_and_lm_head_w4a16": 1.409,
+      "text_rmsnorms_bf16": 0.003,
+      "vision_tower_mixed": 1.612,
+      "full_checkpoint_total": 16.206
+    },
+    "nvfp4_vs_bf16_dequant_verification": {
+      "layer3_q_proj_cosine_sim": 0.995473,
+      "layer3_mlp_gate_proj_cosine_sim": 0.995494,
+      "embed_tokens_cosine_sim": 0.995468,
+      "nibble_packing": "uint8 low nibble (w & 0x0F) -> col 2j, high nibble ((w >> 4) & 0x0F) -> col 2j+1; E2M1 * fp8_e4m3_group16 * fp32_weight_scale_2"
+    }
+  },
+  "sparse_methods": [
+    {
+      "id": "seer_attention_r",
+      "name": "SeerAttention-R (Block-Level Self-Distilled AttnGate)",
+      "family": "Post-training block-gate self-distillation",
+      "papers": [
+        {
+          "title": "SeerAttention: Learning Intrinsic Sparse Attention in Your LLMs",
+          "arxiv": "2410.13276"
+        },
+        {
+          "title": "SeerAttention-R: Sparse Attention Adaptation for Long Reasoning",
+          "arxiv": "2506.08889"
+        }
+      ],
+      "official_repo": "https://github.com/microsoft/SeerAttention",
+      "routing_granularity": "KV block (block_size = 64 or 128), GQA group-shared (16 Q heads per KV head)",
+      "mechanism_summary": "Applies post-qk_norm [MaxPool, MinPool, AvgPool] across 64-token K blocks into a K Compression Cache (<1.6% KV memory overhead), paired with unpooled per-token Q linear projections for autoregressive decode + block-pooled Q for prefill. Group-max aggregates 16 Q-head gate scores per KV head.",
+      "nope_32q2kv_adaptation": "Ideal fit for NoPE + parameter-free qk_norm: stationary K representations have zero RoPE phase cancellation under block Max/Min/Avg pooling, and group-max across 16 Q heads aligns 1:1 with the 2 KV heads.",
+      "trainable_params_13_global_layers": "0.90M (gate_dim=64) to 1.80M (gate_dim=128) (~1.8-3.6 MiB BF16)",
+      "auxiliary_kv_memory_128k": "~26 MiB across 13 Global layers (block_size=64, gate_dim=64, BF16)",
+      "self_replay_tokens_required": "10M-50M self-replay tokens for 13-layer frozen-backbone KL warmup (vs 0.4B in full-model paper)",
+      "distillation_losses": [
+        "1D/2D GQA-group-max block-attention KL divergence (Stage 1, zero NVFP4 backward)",
+        "Optional post-gate_proj / post-o_proj MSE refinement"
+      ],
+      "budget_viability": {
+        "top_16384": "excellent (near-lossless)",
+        "top_8192": "strong (high recall on needle/reasoning tasks; slight drop on diffuse aggregation)",
+        "top_4096": "moderate (lacks coarse summary branch for dropped 96.9% tokens at 128k)"
+      },
+      "blackwell_kernel_fit": "High — contiguous 64-token GQA blocks execute directly in FlashInfer / TileLang / PyTorch FlexAttention block-sparse kernels.",
+      "recommendation_tier": "Tier 1 Primary Component (use as the Stage-1 block-selection router)"
+    },
+    {
+      "id": "nsa_infllmv2_hybrid",
+      "name": "Retrofitted 2-Branch DeepSeek NSA + InfLLM-v2 Warm-Start",
+      "family": "Multi-branch GQA-shared compression + fine block selection",
+      "papers": [
+        {
+          "title": "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention",
+          "arxiv": "2502.11089"
+        },
+        {
+          "title": "InfLLM-V2: Dense-Sparse Switchable Attention for Seamless Short-to-Long Adaptation",
+          "arxiv": "2509.24663"
+        }
+      ],
+      "official_repo": "https://github.com/fla-org/native-sparse-attention",
+      "secondary_repo": "https://github.com/OpenBMB/infllmv2_cuda_impl",
+      "routing_granularity": "Coarse compressed blocks (l=64, stride d=32 or 64) + Fine selected GQA-shared KV blocks (l'=64)",
+      "mechanism_summary": "Combines (1) a coarse Compressed KV branch (initialized with InfLLM-v2 parameter-free mean-pooling + learnable intra-block position embedding E_intra + zero-init residual MLP) and (2) a GQA-shared Fine Block Selection branch (scored from compression attention or AttnGate, pinning sink + local causal tail blocks), fused via learned per-head sigmoid gates before Muse-Glimmer's gate_proj.",
+      "nope_32q2kv_adaptation": "Omits NSA's redundant 3rd SWA branch because Muse-Glimmer's 39 interleaved RoPE SWA-2048 layers already handle local context; adds learnable intra-block embedding E_intra [64, 128] to restore intra-block token order inside NoPE compressed blocks.",
+      "trainable_params_13_global_layers": "2.1M-4.8M (~4.2-9.6 MiB BF16)",
+      "auxiliary_kv_memory_128k": "~26-52 MiB compressed KV cache across 13 Global layers (at stride=64 or 32)",
+      "self_replay_tokens_required": "30M-100M self-replay tokens across Stage 1 (KL) + Stage 2 (layerwise post-o_proj MSE) + Stage 3 (end-to-end softcapped logit KL)",
+      "distillation_losses": [
+        "Stage 1: GQA-group block-attention KL on router/compression scores",
+        "Stage 2: Layerwise post-gate_proj / post-o_proj normalized MSE + Cosine",
+        "Stage 3: End-to-end softcapped logit KL (T_cap=20.0) with GKD on-policy self-replay"
+      ],
+      "budget_viability": {
+        "top_16384": "excellent (lossless)",
+        "top_8192": "excellent (e.g., 2,048 compressed summary tokens + 6,144 fine selected tokens covers 100% global gist + exact details)",
+        "top_4096": "very strong — primary enabler for 4k total active budget (e.g., 1,024-2,048 compressed tokens + 2,048-3,072 fine selected tokens)"
+      },
+      "blackwell_kernel_fit": "High — fla-org Triton NSA kernels + FlashInfer GQA paged block-sparse attention; 16:1 GQA sharing matches NSA's native design.",
+      "recommendation_tier": "Tier 1 Recommended Target Architecture (SeerAttention-R AttnGate + NSA/InfLLM-v2 Coarse Compression Branch)"
+    },
+    {
+      "id": "deepseek_dsa_fp4_lightning_indexer",
+      "name": "DeepSeek-V3.2 DSA FP4 Lightning Indexer (Page-Pooled)",
+      "family": "Low-precision multi-head ReLU dot-product indexer",
+      "papers": [
+        {
+          "title": "DeepSeek-V3.2 / DeepSeek Sparse Attention (Lightning Indexer)",
+          "arxiv": "2512.02556"
+        }
+      ],
+      "official_repo": "https://github.com/deepseek-ai/DeepGEMM",
+      "local_kernel_path": "/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh",
+      "routing_granularity": "Token-level FP4 MQA ReLU scores pooled to 64-token KV pages per KV head",
+      "mechanism_summary": "Computes I_{t,s} = sum_{j=1}^{H_I} w_{t,j} ReLU(q_{t,j}^I . k_s^I) in NVFP4 using Blackwell mma.sync m16n8k64 Tensor Cores (head_dim=128), trained via frozen-backbone dense attention L1-normalized KL warmup before activating top-k page selection.",
+      "nope_32q2kv_adaptation": "Directly matches Muse-Glimmer's head_dim=128 and 2 KV heads (one MQA indexer per KV group of 16 Q heads); NoPE removes need for partial-RoPE indexer splitting.",
+      "trainable_params_13_global_layers": "3.6M-7.1M (H_I=4 or 8 per KV head, d_I=128)",
+      "auxiliary_kv_memory_128k": "~24 MiB across 13 Global layers in NVFP4 (64B data + 8B FP8 scale per token per KV head)",
+      "self_replay_tokens_required": "25M-80M self-replay tokens (dense frozen-backbone KL warmup + sparse fine-tuning)",
+      "distillation_losses": [
+        "Dense L1-normalized attention score KL divergence",
+        "End-to-end softcapped logit KL"
+      ],
+      "budget_viability": {
+        "top_16384": "excellent",
+        "top_8192": "very strong (finer sub-block token discrimination than pooled-K gates)",
+        "top_4096": "strong on retrieval, benefits from pairing with coarse compressed KV branch"
+      },
+      "blackwell_kernel_fit": "Native sm_120 C++/CuTe kernel (`sm120_fp4_mqa_logits.cuh`) is already shipped inside local vLLM 0.28.0!",
+      "recommendation_tier": "Tier 2 High-Throughput Token/Page Indexer Upgrade (when sub-block retrieval precision is needed at 4k-8k)"
+    },
+    {
+      "id": "dma_dynamic_mask",
+      "name": "DMA (Trainable Dynamic Mask Sparse Attention)",
+      "family": "Value-driven content-aware differentiable block masking",
+      "papers": [
+        {
+          "title": "DMA: Trainable Dynamic Mask Sparse Attention",
+          "arxiv": "2508.02124"
+        }
+      ],
+      "official_repo": "https://github.com/SmallDoges/flash-dmattn",
+      "routing_granularity": "KV block with GQA union coordination",
+      "mechanism_summary": "Generates continuous content-aware dynamic masks M = f(V) from value representations and adds log(M) bias to attention logits with hardware block-skipping on zeroed blocks.",
+      "nope_32q2kv_adaptation": "Supports GQA union block loading, though query-independent V-salience alone underperforms Q-K bilinear gates on multi-needle query-dependent retrieval in NoPE layers.",
+      "trainable_params_13_global_layers": "0.5M-1.5M",
+      "auxiliary_kv_memory_128k": "~6.5 MiB scalar/block masks",
+      "self_replay_tokens_required": "50M-150M tokens (requires end-to-end gradient flow through log M)",
+      "distillation_losses": [
+        "Layerwise post-o_proj MSE",
+        "End-to-end softcapped logit KL"
+      ],
+      "budget_viability": {
+        "top_16384": "good",
+        "top_8192": "moderate (query-agnostic salience misses query-specific low-norm needles)",
+        "top_4096": "weak on multi-query needle retrieval"
+      },
+      "blackwell_kernel_fit": "Moderate — CUDA kernel targets Hopper/Ampere; requires rebuild/tuning for sm_120.",
+      "recommendation_tier": "Tier 3 Useful Auxiliary Signal (V-norm weighting inside block pooling, not standalone router)"
+    },
+    {
+      "id": "hash_attention_usanet",
+      "name": "HashAttention (USA-Net Learned 32-bit Hamming Scorer)",
+      "family": "Learned auxiliary binary hash top-k scorer",
+      "papers": [
+        {
+          "title": "HashAttention: Semantic Sparsity for Faster Inference",
+          "arxiv": "2412.14468"
+        }
+      ],
+      "official_repo": "https://github.com/xAlg-ai/HashAttention-1.0",
+      "routing_granularity": "Token-level exact top-k (requires GQA group-union or 16/64-token page pooling on GPU)",
+      "mechanism_summary": "Trains lightweight 2-layer auxiliary MLPs (phi_q, phi_k) per head to project Q and K into 32-bit binary codes (4 bytes/token), scoring all historical keys via bitwise XOR + popcount and training via auxiliary top-k multi-label cross-entropy.",
+      "nope_32q2kv_adaptation": "NoPE makes position-invariant semantic hashing clean, but per-Q-head token-level top-k across 16 Q heads per KV group causes up to 16x uncoalesced KV gathers unless aggregated at KV-head page granularity.",
+      "trainable_params_13_global_layers": "2.7M-5.4M (2-layer auxiliary MLPs across 13 Global layers)",
+      "auxiliary_kv_memory_128k": "13.0 MiB across 13 Global layers (32 bits * 2 KV heads * 13 layers * 131,072 tokens)",
+      "self_replay_tokens_required": "20M-60M tokens (decoupled layerwise top-k classification loss)",
+      "distillation_losses": [
+        "Multi-label binary/softmax cross-entropy against exact dense top-k token set"
+      ],
+      "budget_viability": {
+        "top_16384": "strong",
+        "top_8192": "strong recall, but lower GPU Tensor Core efficiency if unblocked",
+        "top_4096": "moderate-strong on exact needle lookup; lacks summary branch for global aggregation"
+      },
+      "blackwell_kernel_fit": "Low-Moderate — bitwise popcount runs on INT32 ALU rather than Blackwell 1.49-PFLOPS FP4 Tensor Cores (`sm120_fp4_mqa_logits` dominates bitwise hashing on RTX 5090).",
+      "recommendation_tier": "Tier 2 Alternative (superseded on Blackwell sm_120 by FP4 Lightning Indexer or Block-64 AttnGate)"
+    },
+    {
+      "id": "loki_magicpig_subspace_lsh",
+      "name": "Loki (PCA Low-Rank Keys) & MagicPIG (SimHash LSH Sampling)",
+      "family": "Calibration-only / training-free low-dim & LSH baselines",
+      "papers": [
+        {
+          "title": "Loki: Low-Rank Keys for Efficient Sparse Attention",
+          "arxiv": "2406.02542"
+        },
+        {
+          "title": "MagicPIG: LSH Sampling for Efficient LLM Generation",
+          "arxiv": "2410.16179"
+        }
+      ],
+      "official_repo": "https://github.com/Infini-AI-Lab/MagicPIG",
+      "routing_granularity": "Token-level PCA top-k (Loki) or CPU-offloaded LSH importance sampling (MagicPIG)",
+      "mechanism_summary": "Loki calibrates per-head PCA eigenvectors on K to score top-k in d=32 subspace; MagicPIG uses random hyperplane LSH tables on CPU with importance-weighted softmax estimation to avoid top-k bias on non-sparse distributions.",
+      "nope_32q2kv_adaptation": "Loki benefits strongly from NoPE (stationary covariance matrix without RoPE rotation drift across positions) as a zero-SGD baseline; MagicPIG's CPU offload creates severe PCIe bottlenecks against RTX 5090 GDDR7.",
+      "trainable_params_13_global_layers": "0 trainable (Loki stores 0.42M frozen PCA basis floats)",
+      "auxiliary_kv_memory_128k": "Loki: ~130 MiB (d=32 FP16) or 0 extra if K stored in PCA basis; MagicPIG: CPU RAM hash tables",
+      "self_replay_tokens_required": "0.5M-2M calibration tokens (SVD/PCA only, no gradient training)",
+      "distillation_losses": [
+        "Closed-form empirical key covariance SVD (Loki); none (MagicPIG)"
+      ],
+      "budget_viability": {
+        "top_16384": "good zero-training diagnostic baseline (Loki)",
+        "top_8192": "degrades vs learned AttnGate / NSA",
+        "top_4096": "insufficient without learned compression + self-replay output alignment"
+      },
+      "blackwell_kernel_fit": "Low for MagicPIG (CPU-GPU sync); Moderate for Loki (page-pooled PCA or Quest min-max serves as Task 4/5 zero-shot baseline).",
+      "recommendation_tier": "Tier 3 Diagnostic Baseline Only (use Loki/Quest as training-free control against self-distilled NSA/SeerAttention-R)"
+    }
+  ],
+  "nvfp4_backends": [
+    {
+      "id": "pytorch_vllm_ops_hybrid_recommended",
+      "name": "Direct PyTorch MuseGlimmerTextModel + vLLM Precompiled CUTLASS W4A4 / Marlin W4A16 Kernels (`py3.14`)",
+      "environment": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+      "installed_and_verified": true,
+      "extra_installs_required": "None (requires PATH to include /home/luoxiao/.miniconda3/envs/py3.14/bin and /usr/local/cuda/bin only if JIT-compiling FlashInfer kernels; CutlassNvFp4LinearKernel and MarlinNvFp4LinearKernel are precompiled)",
+      "kernel_dispatch": {
+        "embed_tokens": "Custom NVFP4NormedEmbedding (F.embedding on uint8 [202048, 3328] + fp8 [202048, 416], row-only LUT dequant -> weightless RMSNorm; 721.4 MiB VRAM, 1.68 ms at 1x4096)",
+        "text_attn_and_lm_head_w4a16": "MarlinNvFp4LinearKernel (W4A16, cos=0.999998 vs exact dequant, 242.5 TFLOPS prefill at M=2048, 0.0254 ms decode at M=1)",
+        "text_mlp_w4a4_prefill": "CutlassNvFp4LinearKernel (native sm_120 W4A4 FP4 Tensor Cores, cos=0.99547, 1,441.3 TFLOPS at M=2048 / 0.378 ms, 1,489.0 TFLOPS at M=8192 / 1.463 ms)",
+        "text_mlp_small_batch_decode_option": "CutlassNvFp4LinearKernel (0.103 ms at M=1) or MarlinNvFp4LinearKernel W4A16 fast-path (0.0252 ms at M=1, 0.0272 ms at M=16)"
+      },
+      "vram_footprint_rtx5090": {
+        "text_backbone_weights_gib": 14.594,
+        "free_vram_for_kv_and_training_gib": 17.5,
+        "bf16_kv_cache_32k_total_gib": 0.483,
+        "bf16_kv_cache_128k_total_gib": 1.701,
+        "nvfp4_global_kv_cache_128k_total_gib": 0.533
+      },
+      "self_replay_generation_support": "Yes — supports CUDA-graphed decode + 1.49-PFLOPS prefill directly in PyTorch without cross-engine serialization.",
+      "global_nope_hooking_and_autograd": "Native — replace `model.language_model.layers[l].self_attn` for l in [3,7,...,51] in-place; verified `torch.autograd.Function` chunked-dequant backward (`1.646 ms` for `o_proj` at M=2048, zero permanent BF16 weight copy) cleanly populates router/gate gradients and `x.grad`.",
+      "recommendation": "PRIMARY RECOMMENDED PATHWAY for both attention profiling/hooking and Stage 1-3 self-replay router distillation (and standalone trajectory generation)."
+    },
+    {
+      "id": "vllm_0_28_0_inprocess_patched",
+      "name": "vLLM 0.28.0 Engine with In-Process Text-Only W4A16_NVFP4 Embedding Plugin (`py3.14`)",
+      "environment": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+      "installed_and_verified": true,
+      "extra_installs_required": "None for BF16 KV cache (requires PATH with py3.14/bin for ninja JIT); optional `flashinfer-cubin` only if enabling `--kv-cache-dtype nvfp4_swa_fp8`",
+      "stock_gaps_identified": [
+        "`MuseGlimmerModel.embed_tokens` in `vllm/model_executor/models/muse_glimmer.py:L1338` omits `quant_config` and `ModelOptMixedPrecisionConfig.get_quant_method` lacks a `VocabParallelEmbedding` branch for `W4A16_NVFP4` (upstream PR #75696 delta)",
+        "`MuseGlimmerVisionEncoder` uses unquantized `nn.Linear` instead of quantized `LinearBase` for `MXFP8`/`W4A16_NVFP4` vision weights (bypassed cleanly by setting `has_vision=False` for text-only self-replay)"
+      ],
+      "self_replay_generation_support": "Excellent — ~35-line in-process Python patch registers `ModelOptNvFp4EmbeddingMethod` and sets `has_vision=False`, unlocking vLLM continuous batching, hybrid SWA/Global PagedAttention, and CUDA graphs for bulk offline self-replay generation.",
+      "global_nope_hooking_and_autograd": "No — vLLM executes under `torch.inference_mode()` with flattened PagedAttention metadata; unsuitable for gradient-based router distillation.",
+      "recommendation": "SECONDARY / HIGH-THROUGHPUT BATCH GENERATOR for Stage-0 offline self-replay trajectory generation (paired with Pathway 1 for training and online rollouts)."
+    },
+    {
+      "id": "transformers_5_16_1_stock_nvfp4",
+      "name": "Stock HuggingFace Transformers 5.16.1 (`NVFP4HfQuantizer`)",
+      "environment": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+      "installed_and_verified": false,
+      "blocking_reasons": [
+        "`quantizer_nvfp4.py:L50` raises `ValueError('Loading pre-quantized NVFP4 checkpoints is not supported yet.')`",
+        "`is_trainable` is hardcoded to `False` and requires uninstalled `kernels` Hub package",
+        "Does not parse ModelOpt `MIXED_PRECISION` (`hf_quant_config.json`)"
+      ],
+      "self_replay_generation_support": "Blocked in stock quantizer (must bypass `NVFP4HfQuantizer` and swap linear modules as in Pathway 1).",
+      "global_nope_hooking_and_autograd": "Modeling classes (`MuseGlimmerTextModel`, `MuseGlimmerTextAttention`) are clean and reusable once backed by Pathway 1's `FrozenNVFP4Linear`.",
+      "recommendation": "DO NOT USE stock `from_pretrained` quantizer; DO REUSE `transformers.models.muse_glimmer.modeling_muse_glimmer` module skeleton in Pathway 1."
+    },
+    {
+      "id": "sglang_pr_59492",
+      "name": "SGLang (Draft PR #59492 + `flashinfer-cubin` + DFlash-2 Drafter)",
+      "environment": "Not installed locally",
+      "installed_and_verified": false,
+      "blocking_reasons": [
+        "`sglang` and `flashinfer-cubin` are not installed in any local environment",
+        "Requires external git fork PR #59492 build",
+        "Inference-only serving engine without autograd support for sparse router training"
+      ],
+      "self_replay_generation_support": "High potential if installed later (supports DFlash-2 NVFP4 16-token speculative decoding), but adds unnecessary external build risk vs local `py3.14` stack.",
+      "global_nope_hooking_and_autograd": "No (inference-only).",
+      "recommendation": "SKIP unless multi-session HTTP serving with DFlash-2 speculative decoding is explicitly requested later."
+    },
+    {
+      "id": "nvidia_modelopt_bf16_fakequant",
+      "name": "NVIDIA ModelOpt (`nvidia-modelopt >= 0.39.0`) Fake-Quant / BF16 Dequantized PyTorch",
+      "environment": "Not installed locally",
+      "installed_and_verified": false,
+      "blocking_reasons": [
+        "Full BF16 text weights require ~56.0 GiB VRAM (59.6 GB full multimodal), exceeding RTX 5090's 32.6 GB VRAM by >23 GiB",
+        "`nvidia-modelopt` is not installed locally"
+      ],
+      "self_replay_generation_support": "No (CPU/PCIe offloading reduces throughput by >20x).",
+      "global_nope_hooking_and_autograd": "Unusable at full-model scale on 32.6 GB VRAM.",
+      "recommendation": "REJECT — keep weights packed in NVFP4 (14.59 GiB text-only) on GPU at all times."
+    },
+    {
+      "id": "muse_inference_executorch",
+      "name": "`muse-inference` (ExecuTorch + Helion Runtime)",
+      "environment": "Not installed locally",
+      "installed_and_verified": false,
+      "blocking_reasons": [
+        "Requires separate `Muse-Glimmer-1.5-30B-ExecuTorch` export package (not present on local disk)",
+        "AOT-compiled ExecuTorch runtime lacks dynamic PyTorch module replacement and autograd"
+      ],
+      "self_replay_generation_support": "Not available locally without downloading ~17 GB ExecuTorch artifact.",
+      "global_nope_hooking_and_autograd": "No.",
+      "recommendation": "REJECT for research, hooking, and distillation."
+    }
+  ],
+  "recommended_self_replay_alignment_pipeline": {
+    "stage_0_trajectory_generation": {
+      "runner": "vLLM 0.28.0 (with 35-line W4A16_NVFP4 embedding plugin, text-only 14.59 GiB) or PyTorch NVFP4 runner",
+      "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "reasoning_effort": ["high", "xhigh"]},
+      "volume": "20M-50M tokens spanning 8k, 32k, 64k, and 128k self-generated agentic/coding/reasoning/synthesis trajectories"
+    },
+    "stage_1_router_kl_warmup": {
+      "objective": "Layerwise GQA-group-pooled 1D/2D block-attention KL divergence (SeerAttention-R / DSA warmup)",
+      "nvfp4_backward_required": false,
+      "estimated_rtx5090_walltime_minutes": 25
+    },
+    "stage_2_layerwise_gated_output_alignment": {
+      "objective": "Normalized MSE + Cosine loss post-gate_proj and post-o_proj on each of the 13 Global NoPE layers with hard top-k (16k -> 8k -> 4k) + NSA/InfLLM-v2 coarse compression branch",
+      "nvfp4_backward_required": "Only through layer o_proj (1.65 ms at M=2048 via chunked NVFP4 dequant) or zero NVFP4 backward if matching post-gate_proj",
+      "estimated_rtx5090_walltime_minutes": 45
+    },
+    "stage_3_end_to_end_softcapped_logit_kl": {
+      "objective": "Softcapped logit KL (output_multiplier=0.196116, final_logit_softcapping=20.0) + GKD on-policy student rollouts across all 13 Global routers/gates simultaneously with gradient checkpointing",
+      "nvfp4_backward_required": "Yes (chunked row-dequant autograd wrapper across frozen NVFP4 layers; zero permanent BF16 weight expansion, fits in <24 GiB peak VRAM at 32k-64k chunked prefill)",
+      "estimated_rtx5090_walltime_minutes": 90
+    }
+  }
+}
