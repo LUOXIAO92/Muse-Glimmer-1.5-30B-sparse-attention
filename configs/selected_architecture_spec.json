@@ -1,0 +1,369 @@
+{
+  "schema_version": "1.0",
+  "task_id": "4",
+  "task_name": "phase1-sparse-design-synthesis",
+  "decision_timestamp": "2026-12-20T05:10:00+09:00",
+  "target_model_invariants": {
+    "primary_checkpoint_readonly": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "reference_bf16_checkpoint_readonly": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B",
+    "model_type": "muse_glimmer",
+    "total_text_layers": 52,
+    "layer_pattern": "[sliding_attention, sliding_attention, sliding_attention, full_attention] x 13",
+    "untouched_swa_layers": {
+      "count": 39,
+      "sliding_window": 2048,
+      "rope_theta": 500000.0,
+      "bf16_kv_cache_total_mib": 78.0
+    },
+    "target_global_nope_layers": {
+      "count": 13,
+      "indices": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51],
+      "rope_theta": 0,
+      "position_embeddings": null,
+      "hidden_size": 6656,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 2,
+      "gqa_group_size": 16,
+      "total_global_kv_heads": 26,
+      "head_dim": 128,
+      "qk_norm": {
+        "parameter_free": true,
+        "dtype_internal": "float32",
+        "eps": 1e-05,
+        "qk_scale_factor": 3.87,
+        "effective_logit_bound": 43.78405189107102
+      },
+      "post_attention_gate": {
+        "module": "self_attn.gate_proj",
+        "activation": "sigmoid",
+        "shape": [4096, 6656],
+        "placement": "elementwise multiply on attn_output before o_proj"
+      },
+      "post_attention_layernorm": {
+        "module": "MuseGlimmerTextCenteredRMSNorm",
+        "eps": 1e-08,
+        "placement": "after self_attn.o_proj, before residual addition"
+      },
+      "lm_head_softcapping": {
+        "vocab_size": 202048,
+        "output_multiplier": 0.19611613513818404,
+        "final_logit_softcapping": 20.0,
+        "formula": "20.0 * tanh(0.19611613513818404 * lm_head(h_final) / 20.0)"
+      }
+    },
+    "hardware_target": {
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "sm_arch": "sm_120",
+      "vram_total_mib": 32607,
+      "vram_free_mib": 32187,
+      "cuda_nvcc": "/usr/local/cuda/bin/nvcc (13.2)"
+    }
+  },
+  "runtime_backend": {
+    "conda_env": "py3.14",
+    "python_executable": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+    "required_path_prefix": "/home/luoxiao/.miniconda3/envs/py3.14/bin:/usr/local/cuda/bin",
+    "primary_engine": {
+      "name": "Direct PyTorch MuseGlimmerTextModel + vllm._custom_ops NVFP4 Kernels",
+      "extra_packages_required": false,
+      "text_only_vram_gib": 14.594,
+      "omits_vision_tower_gib": 1.612,
+      "free_vram_for_kv_and_training_gib": 17.59,
+      "linear_dispatch": {
+        "embed_tokens": "NVFP4NormedEmbedding (row-gather LUT dequant + weightless RMSNorm, 721.4 MiB)",
+        "self_attn_and_lm_head_w4a16": "MarlinNvFp4LinearKernel (242.5 TFLOPS prefill, 0.0254 ms M=1 decode, cos=0.999998)",
+        "mlp_w4a4_prefill": "CutlassNvFp4LinearKernel (sm_120 FP4 Tensor Cores, 1,489.0 TFLOPS at M=8192)",
+        "mlp_small_batch_decode_fastpath": "MarlinNvFp4LinearKernel W4A16 optional switch for M<=16 (0.0252 ms vs 0.1031 ms)"
+      },
+      "autograd_backward": {
+        "mechanism": "torch.autograd.Function with 4096-row chunked on-the-fly NVFP4 dequantization",
+        "transient_buffer_mib": 25.0,
+        "permanent_bf16_weight_copies": 0,
+        "zero_overhead_when_frozen": true
+      },
+      "hook_point": "Replace model.layers[l].self_attn ONLY for l in [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]"
+    },
+    "secondary_trajectory_generator": {
+      "name": "vLLM 0.28.0 with ~35-line in-process text-only W4A16_NVFP4 embedding plugin",
+      "patch_summary": "Register ModelOptNvFp4EmbeddingMethod on ModelOptMixedPrecisionConfig + MuseGlimmerModel.embed_tokens and pass hf_overrides={'has_vision': False}",
+      "fallback": "Standalone CUDA-graphed PyTorch NVFP4 runner"
+    },
+    "verified_sm120_attention_kernels": {
+      "prefill_block_sparse": "flashinfer.BlockSparseAttentionWrapper (auto/fa2 BSR, R=64, C=64, causal=True, pos_encoding_mode='NONE') OR torch.compile(flex_attention, enable_gqa=True)",
+      "decode_paged_sparse": "flashinfer.top_k_page_table_transform + flashinfer.decode.trtllm_batch_decode_with_kv_cache (auto -> xqa, page_size=16, BF16 & unit-scale NVFP4 KV, 2*B independent KV-head view)",
+      "decode_paged_fallback": "flashinfer.BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=True) [CRITICAL: use_tensor_cores=False fails on group_size=16]",
+      "nvfp4_kv_quantizer": "flashinfer.nvfp4_kv_quantize (global_scale=1.0, block_size=16, float8_e4m3fn scales viewed from uint8)",
+      "incompatible_kernels_avoided": [
+        "flashinfer.BlockSparseAttentionWrapper(backend='vsa_blackwell') [rejects sm_120 and causal=True]",
+        "flashinfer.BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=False) [Unsupported group_size: 16]",
+        "flash_attn_with_kvcache paged decode [requires page_size % 256 == 0]",
+        "flashinfer.nvfp4_attention_sm120 [dense MHA-only, no 16:1 GQA or block sparsity]",
+        "transformers NVFP4HfQuantizer [blocks pre-quantized NVFP4 checkpoints]"
+      ]
+    }
+  },
+  "block_and_page_geometry": {
+    "physical_page_size": 16,
+    "coarse_block_size": 64,
+    "pages_per_coarse_block": 4,
+    "base_cmp_block_size": 64,
+    "dyadic_cmp_pyramid_block_sizes": [64, 128, 256, 512, 1024],
+    "independent_kv_head_routing": true,
+    "independent_kv_head_xqa_batch_reshape": "Reshape [B, 32, 128] -> [2*B, 16, 128] with 1 KV head per row (preserves group_size=16 while giving KV head 0 and KV head 1 distinct top-k page tables)",
+    "kv_cache_modes": [
+      {
+        "mode": "bfloat16",
+        "purpose": "Primary alignment, dense-vs-sparse exact parity, and <=256k evaluation",
+        "global_13_layers_128k_gib": 1.625,
+        "global_13_layers_1m_gib": 13.0
+      },
+      {
+        "mode": "nvfp4_unit_scale",
+        "purpose": "QAT-aligned serving and 256k-1M single-RTX-5090 long-context execution",
+        "global_scale": 1.0,
+        "block_size": 16,
+        "scale_dtype": "float8_e4m3fn",
+        "placement": "post qk_norm for K; post v_proj for V (Global NoPE layers only)",
+        "global_13_layers_128k_gib": 0.457,
+        "global_13_layers_1m_gib": 3.656,
+        "quest_bounds_from_dequantized_nvfp4_k": true
+      }
+    ]
+  },
+  "baseline_method": {
+    "id": "nope_quest_lserve_xattention",
+    "name": "NoPE Gate-Weighted Quest/LServe (P=16 Decode) + XAttention (B=64 Prefill)",
+    "tier": "Tier-1 Diagnostic Training-Free & Lightweight-Calibrated Baseline",
+    "prefill_router": {
+      "algorithm": "XAttention strided antidiagonal scoring",
+      "block_size": 64,
+      "stride": {"budget_16384": 16, "budget_8192": 8, "budget_4096": 8, "budget_2048": 8},
+      "gqa_reduction": "Gate-weighted probability sum over 16 Q heads per KV group -> [2, MB, NB] mask",
+      "execution_kernel": "FlashInfer BlockSparseAttentionWrapper (64x64) or FlexAttention"
+    },
+    "decode_router": {
+      "algorithm": "Quest/LServe exact NoPE channelwise min-max page upper bound",
+      "page_size": 16,
+      "metadata_dtype": "bfloat16 (or fp8_e4m3fn for >256k)",
+      "gqa_reduction": "Gate-Weighted Anchor-Normalized Softmax-Margin Max: max_{h in G_g} [U_p^(h)(q_tilde) - l_{t,anchor}^(h) + log(w_{l,h} * gamma_{t,h} + eps)]",
+      "execution_kernel": "flashinfer.top_k_page_table_transform + FlashInfer xqa (2*B independent KV-head page tables)"
+    },
+    "optional_lightweight_self_replay_calibration": {
+      "q_head_retrieval_weights_w_lh": 416,
+      "softmax_remainder_offsets_delta_lh": 416,
+      "total_calibrated_scalars": 832,
+      "whole_kv_head_eviction": false
+    },
+    "diagnostic_control": "Loki closed-form NoPE Key PCA (d=32, 0 SGD) for zero-training ablation"
+  },
+  "primary_method": {
+    "id": "h_nsar_2branch_hybrid",
+    "name": "H-NSAR (Hierarchical NoPE SeerAttention-R AttnGate + 2-Branch NSA/InfLLM-v2 Coarse Compression + Online-LSE Partition Merge)",
+    "tier": "Tier-2 Primary Self-Replay-Aligned Architecture",
+    "design_rationale": "Unifies SeerAttention-R's GQA-grouped [Max,Min,Avg] AttnGate with a retrofitted 2-branch NSA/InfLLM-v2 coarse compression branch (omitting NSA's redundant SWA branch since 39/52 layers are already RoPE SWA-2048) over a shared page_size=16 KV cache, fused via exact convex Online-LSE Partition Merge to preserve both sharp single-token needles and diffuse global gist across 16k -> 8k -> 4k -> 2k.",
+    "branches": {
+      "slc_fine_branch": {
+        "prefill_granularity": 64,
+        "decode_granularity": {
+          "budget_16384_and_8192": "block64_as_4x16_pages",
+          "budget_4096_and_2048": "page16_within_cand64 (H-NSAR-Fine16: AttnGate selects top 2*K_blk candidate 64-token blocks; Quest NoPE P=16 bounds pick exact top-K_page 16-token pages)"
+        },
+        "router_module": "SeerAttention-R AttnGate post-qk_norm (K_blk=[Max64, Min64, Avg64], d_g=64; unpooled q_t in decode, AvgPool64(Q) in prefill; gate-weighted max over 16 Q heads per KV group)",
+        "anchor_pinning": "Always pin initial sink (64 tok = 4 pages) + recent local causal tail (448 tok for B>=4096, 192 tok for B=2048)",
+        "params_13_layers": 4047264,
+        "aux_cache_128k_mib": 6.5
+      },
+      "cmp_coarse_branch": {
+        "base_block_size": 64,
+        "adaptive_pyramid": "Dyadic 2^m pooling (m = max(0, ceil(log2(N / (64 * B_cmp_cap))))) so B_cmp_active <= B_cmp_cap for all N <= 1M",
+        "warm_start": "InfLLM-v2 identity mean-pooling on unnormalized post-qk_norm keys (exact Jensen logit mean) and V, plus learnable intra-block NoPE position embeddings E_intra_K/V [2, 64, 128], DMA-inspired V-salience intra-block weights, and zero-init residual 2-layer SiLU MLP (128->128->128)",
+        "double_counting_prevention": "Mask out fully selected blocks (n_rem == 0 -> -inf logit); apply exact log(n_rem) multiplicity bias for all unselected and partially selected summary blocks",
+        "params_13_layers": 2133248,
+        "aux_cache_128k_mib": 26.0
+      },
+      "branch_fusion": {
+        "primary_law": "Convex Online-LSE Partition Merge (pre-gate_proj)",
+        "formula": "u_t^(h) = lambda_slc^(h) * u_slc^(h) + lambda_cmp^(h) * u_cmp^(h), where lambda_cmp^(h) = sigmoid(L_cmp^(h) + psi_{l,h}(q_tilde^(h), g^(h)) - L_slc^(h))",
+        "cmp_logit_formula": "s_{t,b}^{cmp,(h)} = (alpha_{l,h}^{cmp} / sqrt(128)) * <q_tilde_t^(h), k_b^{cmp,(g)}> + log(n_b^{rem})",
+        "init_values": {"alpha_cmp": 1.0, "w_psi": 0.0, "delta_lh": -2.0},
+        "params_13_layers": 107328,
+        "ablation_alternative": "NSA independent per-head sigmoid branch gate (g_slc * u_slc + g_cmp * u_cmp, init g_slc~0.98, g_cmp~0.02) benchmarked in Task 8"
+      }
+    },
+    "total_trainable_params_13_layers": 6287840,
+    "trainable_param_fraction_of_30b": 0.00021,
+    "total_trainable_bf16_mib": 12.58,
+    "total_aux_cache_128k_fp8_quest_mib": 110.5
+  },
+  "secondary_upgrade_method": {
+    "id": "deepseek_v32_dsa_fp4_lightning_indexer",
+    "name": "DeepSeek-V3.2 DSA NVFP4 MQA Lightning Indexer (sm120_fp4_mqa_logits.cuh)",
+    "trigger_condition": "Activate in Task 9b ONLY if H-NSAR-Fine16 + Stage-3 trails Dense by >2.0% on single-token multi-needle retrieval at B=4096",
+    "local_kernel_path": "/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh",
+    "params_13_layers": "3.6M-7.1M (H_I=4 or 8 per KV head, d_I=128)",
+    "aux_cache_128k_mib": 24.4
+  },
+  "budget_ladder": [16384, 8192, 4096, 2048],
+  "fractional_budget_target": {
+    "min_ratio": 0.01,
+    "max_ratio": 0.02,
+    "hard_cap_tokens": 16384,
+    "effective_budget_rule": "B_eff(N) = min(N, B_cap) in fixed-ladder sweeps; B_eff(N) = min(N, 16384, max(B_min, 16 * floor(rho * N / 16))) in fractional top 1%-2% sweeps",
+    "strict_invariant": "B_anchor + B_slc_dyn + B_cmp_active <= B_eff(N) for every Global layer and KV head"
+  },
+  "budget_allocations_exact": {
+    "tier1_baseline_quest_lserve_p16": {
+      "16384": {"anchor_tokens": 512, "anchor_pages": 32, "slc_dyn_tokens": 15872, "slc_dyn_pages": 992, "cmp_active_tokens": 0, "total_active_tokens": 16384},
+      "8192": {"anchor_tokens": 512, "anchor_pages": 32, "slc_dyn_tokens": 7680, "slc_dyn_pages": 480, "cmp_active_tokens": 0, "total_active_tokens": 8192},
+      "4096": {"anchor_tokens": 512, "anchor_pages": 32, "slc_dyn_tokens": 3584, "slc_dyn_pages": 224, "cmp_active_tokens": 0, "total_active_tokens": 4096},
+      "2048": {"anchor_tokens": 256, "anchor_pages": 16, "slc_dyn_tokens": 1792, "slc_dyn_pages": 112, "cmp_active_tokens": 0, "total_active_tokens": 2048}
+    },
+    "tier2_primary_h_nsar_at_128k": {
+      "16384": {"cmp_block_size": 64, "cmp_max_tokens": 2048, "anchor_tokens": 512, "slc_dyn_tokens": 13824, "slc_dyn_blocks64": 216, "slc_dyn_pages16": 864, "total_cap_tokens": 16384},
+      "8192": {"cmp_block_size": 64, "cmp_max_tokens": 2048, "anchor_tokens": 512, "slc_dyn_tokens": 5632, "slc_dyn_blocks64": 88, "slc_dyn_pages16": 352, "total_cap_tokens": 8192},
+      "4096": {"cmp_block_size": 128, "cmp_max_tokens": 1024, "anchor_tokens": 512, "slc_dyn_tokens": 2560, "slc_dyn_blocks64": 40, "slc_dyn_pages16": 160, "total_cap_tokens": 4096},
+      "2048": {"cmp_block_size": 256, "cmp_max_tokens": 512, "anchor_tokens": 256, "slc_dyn_tokens": 1280, "slc_dyn_blocks64": 20, "slc_dyn_pages16": 80, "total_cap_tokens": 2048}
+    },
+    "tier2_primary_h_nsar_at_1m": {
+      "16384": {"cmp_block_size": 256, "cmp_max_tokens": 4096, "anchor_tokens": 512, "slc_dyn_tokens": 11776, "slc_dyn_blocks64": 184, "slc_dyn_pages16": 736, "total_cap_tokens": 16384},
+      "8192": {"cmp_block_size": 512, "cmp_max_tokens": 2048, "anchor_tokens": 512, "slc_dyn_tokens": 5632, "slc_dyn_blocks64": 88, "slc_dyn_pages16": 352, "total_cap_tokens": 8192},
+      "4096": {"cmp_block_size": 1024, "cmp_max_tokens": 1024, "anchor_tokens": 512, "slc_dyn_tokens": 2560, "slc_dyn_blocks64": 40, "slc_dyn_pages16": 160, "total_cap_tokens": 4096},
+      "2048": {"cmp_block_size": 2048, "cmp_max_tokens": 512, "anchor_tokens": 256, "slc_dyn_tokens": 1280, "slc_dyn_blocks64": 20, "slc_dyn_pages16": 80, "total_cap_tokens": 2048}
+    }
+  },
+  "self_replay_alignment_config": {
+    "data_source_policy": "100% self-replay trajectories generated by Muse-Glimmer-1.5-30B-NVFP4 (zero external corpus priority)",
+    "stage_0_trajectory_generation": {
+      "generator": "vLLM 0.28.0 in-process NVFP4 embedding plugin (fallback: PyTorch NVFP4 runner)",
+      "context_buckets": [8192, 32768, 65536, 131072],
+      "target_token_volume": "20M-50M tokens",
+      "trajectory_mix": {
+        "long_cot_reasoning_math_logic": 0.30,
+        "multi_file_code_synthesis_and_debug": 0.25,
+        "long_document_diffuse_summarization_aggregation": 0.25,
+        "self_generated_multi_needle_and_multihop_qa": 0.20
+      },
+      "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+      "storage": "git-ignored replay_cache/ directory (commit manifest & scripts only)"
+    },
+    "stage_1_router_block_kl_warmup": {
+      "trainable_modules": ["AttnGate (W_Q^g, W_K^g, w_{l,h})"],
+      "loss": "GQA-group-max block-64 attention KL: sum_{g=0}^1 D_KL(P_dense^(l,g) || softmax(S_gate^(l,g))), weighted by post-gate_proj head norms gamma_{t,h}",
+      "nvfp4_backbone_backward": false,
+      "tokens": "15M-25M",
+      "estimated_rtx5090_minutes": 25
+    },
+    "stage_2_layerwise_residual_alignment": {
+      "trainable_modules": ["cmp residual MLP (W_cmp_K, W_cmp_V)", "E_intra_K/V", "V-salience weights", "Online-LSE calibration (alpha_cmp, w_psi, delta_lh)"],
+      "loss": "Normalized MSE + 0.5*(1 - cos) evaluated on post-o_proj AND post_attention_layernorm residual delta Delta_h^(l) across mixed training budgets [16384, 8192, 4096] (budget-conditioned curriculum)",
+      "nvfp4_backbone_backward": "o_proj only (1.65 ms at M=2048 via chunked dequant) + BF16 post_attention_layernorm",
+      "tokens": "20M-30M",
+      "estimated_rtx5090_minutes": 45
+    },
+    "stage_3_end_to_end_softcapped_logit_kl": {
+      "trainable_modules": ["All H-NSAR modules across 13 Global layers (6.29M params; 30B NVFP4 backbone strictly frozen)"],
+      "loss": "Chunked-vocabulary softcapped logit KL using z_cap = 20.0 * tanh(0.19611613513818404 * lm_head(h_final) / 20.0), mixing 70% off-policy forward KL + 30% on-policy GKD reverse/JSD KL across budgets [8192, 4096, 2048]",
+      "vocab_chunk_size_tokens": 512,
+      "nvfp4_backbone_backward": true,
+      "gradient_checkpointing": true,
+      "peak_vram_estimate_gib": 24.0,
+      "tokens": "20M-50M",
+      "estimated_rtx5090_minutes": 90
+    }
+  },
+  "unified_method_ranking": [
+    {"rank": 1, "method": "H-NSAR Primary Hybrid (SeerAttention-R AttnGate + 2-Branch NSA/InfLLM-v2 cmp + Hierarchical P=16/B=64)", "category": "self_replay_aligned_hybrid", "composite_score_10": 9.5, "verdict": "Primary Target Architecture"},
+    {"rank": 2, "method": "LServe (Unified Constant-Budget Hierarchical Paging + NVFP4 KV, adapted without KV-head eviction)", "category": "training_free_or_calibrated_unified", "composite_score_10": 8.9, "verdict": "Tier-1 Unified Blueprint & Serving Runtime"},
+    {"rank": 3, "method": "Quest (NoPE P=16 Channelwise Min-Max Page Selection + Gate-Weighted Softmax-Margin GQA Max)", "category": "training_free_or_calibrated_decode", "composite_score_10": 8.7, "verdict": "Tier-1 Primary Decode Baseline & Fine-16 Refiner"},
+    {"rank": 4, "method": "SeerAttention / SeerAttention-R (GQA-Grouped [Max,Min,Avg] AttnGate)", "category": "self_distilled_block_router", "composite_score_10": 8.6, "verdict": "Tier-1 Router Core inside H-NSAR"},
+    {"rank": 5, "method": "DeepSeek NSA + InfLLM-v2 (2-Branch Compression + Selection, Identity Warm-Start)", "category": "self_distilled_multi_branch", "composite_score_10": 8.5, "verdict": "Tier-1 Coarse Summary Core inside H-NSAR"},
+    {"rank": 6, "method": "XAttention (Strided Antidiagonal Block-64 Prefill)", "category": "training_free_prefill", "composite_score_10": 8.3, "verdict": "Tier-1 Prefill Partner for Baseline"},
+    {"rank": 7, "method": "DeepSeek-V3.2 DSA FP4 Lightning Indexer (sm120_fp4_mqa_logits.cuh)", "category": "self_distilled_fp4_indexer", "composite_score_10": 8.1, "verdict": "Tier-2B Blackwell Sub-Block Escalation"},
+    {"rank": 8, "method": "MoBA (Mixture of Block Attention, varlen + LSE)", "category": "self_replay_block_routing", "composite_score_10": 6.4, "verdict": "Tier-2 Secondary Execution Alternative (not training-free)"},
+    {"rank": 9, "method": "Loki (NoPE Key PCA Subspace Scorer)", "category": "zero_sgd_calibration", "composite_score_10": 5.8, "verdict": "Tier-3 Zero-SGD Diagnostic Control"},
+    {"rank": 10, "method": "HashAttention (USA-Net 32-bit Hamming Scorer)", "category": "self_distilled_hash_scorer", "composite_score_10": 5.5, "verdict": "Tier-3 Superseded on Blackwell sm_120"},
+    {"rank": 11, "method": "DMA (Value-Driven Dynamic Mask Attention)", "category": "trainable_value_mask", "composite_score_10": 5.1, "verdict": "Tier-3 Borrow V-Salience Weighting Only"},
+    {"rank": 12, "method": "MInference 1.0 / 2.0 (A-Shape / Vertical-Slash)", "category": "calibrated_prefill", "composite_score_10": 4.6, "verdict": "Tier-3 Superseded by XAttention"},
+    {"rank": 13, "method": "SpargeAttn (Self-Similarity + Online PV-Skip)", "category": "threshold_quantized_prefill", "composite_score_10": 4.3, "verdict": "Tier-3 Cannot Enforce Fixed 1%-2% / 4k-16k Cap"},
+    {"rank": 14, "method": "DuoAttention / RazorAttention (Whole-KV-Head Eviction)", "category": "static_kv_head_pruning", "composite_score_10": 3.0, "verdict": "Reject Standalone; Reuse Q-Head Weights w_{l,h} Only"},
+    {"rank": 15, "method": "MagicPIG (CPU-Offloaded SimHash LSH Sampling)", "category": "cpu_lsh_sampling", "composite_score_10": 2.4, "verdict": "Reject (PCIe Bottleneck & No Alignment Path)"}
+  ],
+  "phase2_task_dag": [
+    {
+      "proposed_task_id": "5",
+      "name": "phase2-nvfp4-runtime-and-paged-kv",
+      "role": "experimenter",
+      "dependencies": ["4"],
+      "deliverables": [
+        "src/muse_sparse/runtime/nvfp4_linear.py",
+        "src/muse_sparse/runtime/nvfp4_model.py",
+        "src/muse_sparse/kv_cache/hierarchical_paged_kv.py",
+        "tests/test_nvfp4_runtime_and_kv.py"
+      ],
+      "verification_gate": "Text-only load <=15.0 GiB VRAM; Layer-3 dense parity cos >=0.9999 vs Marlin/CUTLASS reference; finite chunked-dequant autograd grad_x; FlashInfer xqa BF16 & NVFP4 unit-scale paged decode pass with 2*B independent KV-head tables."
+    },
+    {
+      "proposed_task_id": "6",
+      "name": "phase2-self-replay-trajectory-corpus",
+      "role": "experimenter",
+      "dependencies": ["4"],
+      "deliverables": [
+        "src/muse_sparse/runtime/vllm_replay_plugin.py",
+        "src/muse_sparse/replay/generate_trajectories.py",
+        "configs/self_replay_manifest.json",
+        "reports/t6_self_replay_corpus_stats.md"
+      ],
+      "verification_gate": ">=20M self-generated tokens spanning 8k/32k/64k/128k across 4 trajectory families stored in git-ignored replay_cache/ with deterministic seed manifest and zero external corpus reliance."
+    },
+    {
+      "proposed_task_id": "7",
+      "name": "phase2-nope-profiling-and-tier1-baseline",
+      "role": "researcher",
+      "dependencies": ["5", "6"],
+      "deliverables": [
+        "src/muse_sparse/attention/baseline_quest_xattention.py",
+        "src/muse_sparse/eval/profile_global_nope.py",
+        "results/t7_tier1_baseline_pareto.json",
+        "reports/t7_nope_profiling_and_baseline_pareto.md"
+      ],
+      "verification_gate": "Quantitative 13-layer Global NoPE profile + head-to-head dense vs Tier-1 training-free vs Tier-1 calibrated (w_{l,h}, delta_{l,h}) vs Loki across [16384, 8192, 4096, 2048] measuring softcapped KL, needle recall, diffuse fidelity, and sm_120 TTFT/TPOT."
+    },
+    {
+      "proposed_task_id": "8",
+      "name": "phase2-hnsar-impl-and-stage12-alignment",
+      "role": "experimenter",
+      "dependencies": ["5", "6"],
+      "deliverables": [
+        "src/muse_sparse/attention/hnsar_attention.py",
+        "src/muse_sparse/replay/train_stage12_hnsar.py",
+        "results/t8_stage12_ablation_metrics.json",
+        "tests/test_hnsar_budget_and_fusion.py"
+      ],
+      "verification_gate": "Unit tests prove strict budget invariant (anchor+slc+cmp <= B) across 64k/128k/1M and zero double-counting; Stage-1+2 convergence on RTX 5090; ablation comparing Online-LSE Partition Merge vs NSA Sigmoid Gate at 8k and 4k."
+    },
+    {
+      "proposed_task_id": "9",
+      "name": "phase2-stage3-softcapped-kl-and-gkd",
+      "role": "experimenter",
+      "dependencies": ["7", "8"],
+      "deliverables": [
+        "src/muse_sparse/replay/train_stage3_e2e_gkd.py",
+        "results/t9_stage3_alignment_curves.json",
+        "reports/t9_stage3_alignment_and_escalation_check.md"
+      ],
+      "verification_gate": "End-to-end Stage-3 training converges <26 GiB VRAM with exact softcapped logit KL (T=20.0) + 30% on-policy GKD rollouts; reduces 4k softcapped KL by >=50% vs Tier-1 training-free baseline; evaluates conditional DSA sm120_fp4_mqa_logits trigger."
+    },
+    {
+      "proposed_task_id": "10",
+      "name": "phase2-final-pareto-eval-and-diagnosis",
+      "role": "researcher",
+      "dependencies": ["7", "9"],
+      "deliverables": [
+        "src/muse_sparse/eval/benchmark_pareto_suite.py",
+        "results/t10_final_pareto_metrics.json",
+        "reports/t10_final_pareto_and_root_cause_report.md"
+      ],
+      "verification_gate": "Full head-to-head Dense vs Tier-1 vs Tier-2 H-NSAR matrix across [16384, 8192, 4096, 2048] and top 1%-2% (BF16 & NVFP4 unit-scale Global KV, 32k-1M VRAM/latency stress tests) with Pareto plots and Architect root-cause review."
+    }
+  ]
+}
