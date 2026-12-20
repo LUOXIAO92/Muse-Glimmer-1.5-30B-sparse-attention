@@ -188,6 +188,7 @@ class HNSARConfig:
     fusion_mode: FusionMode = "online_lse"
     prefill_backend: PrefillBackend = "flex"
     decode_granularity: DecodeGranularity = "auto"
+    fine16_budget_threshold: int = 4096
     fine16_candidate_multiplier: int = 2
 
     # Zero-forward-bias Straight-Through Estimator coupling AttnGate to end-to-end Stage-2/3 loss:
@@ -250,6 +251,7 @@ def compute_hnsar_budget_plan(
     fractional_hard_cap: int = 16384,
     decode_granularity: DecodeGranularity = "auto",
     fine16_candidate_multiplier: int = 2,
+    fine16_budget_threshold: int = 4096,
 ) -> HNSARBudgetPlan:
     """Compute exact ``H-NSAR`` budget allocation for context length ``N = seq_len``.
 
@@ -353,7 +355,9 @@ def compute_hnsar_budget_plan(
 
     if decode_granularity == "auto":
         resolved_gran: ResolvedDecodeGranularity = (
-            "block64_as_4x16" if b_eff > 4096 else "fine16"
+            "block64_as_4x16"
+            if b_eff > int(fine16_budget_threshold)
+            else "fine16"
         )
     else:
         resolved_gran = decode_granularity
@@ -1717,8 +1721,8 @@ class HNSARKVSession:
     def truncate_to(
         self,
         target_len: int,
-        k_prefix_bhsd: torch.Tensor,
-        v_prefix_bhsd: torch.Tensor,
+        k_prefix_bhsd: torch.Tensor | None = None,
+        v_prefix_bhsd: torch.Tensor | None = None,
     ) -> None:
         """O(1) exact rollback of ``kv_cache`` and 64-token summaries to ``target_len <= seq_len``."""
         tgt = int(target_len)
@@ -1728,6 +1732,14 @@ class HNSARKVSession:
             return
         if tgt >= cur:
             return
+
+        blk = self.base_block_size
+        rem64 = tgt % blk
+        need_tail_restore = (tgt > (tgt // 16) * 16) or (rem64 > 0)
+        if need_tail_restore and (k_prefix_bhsd is None or v_prefix_bhsd is None):
+            k_log, v_log = self.kv_cache.dequantize_logical_kv(0)
+            k_prefix_bhsd = k_log[:tgt].permute(1, 0, 2).unsqueeze(0).contiguous()
+            v_prefix_bhsd = v_log[:tgt].permute(1, 0, 2).unsqueeze(0).contiguous()
 
         old_pages = (cur + 15) // 16
         full_pages = tgt // 16
@@ -1739,17 +1751,17 @@ class HNSARKVSession:
 
         self.kv_cache.seq_lens.fill_(full_pages * 16)
         if tgt > full_pages * 16:
+            assert k_prefix_bhsd is not None and v_prefix_bhsd is not None
             self.kv_cache.append(
                 k_prefix_bhsd[:, :, full_pages * 16 : tgt, :],
                 v_prefix_bhsd[:, :, full_pages * 16 : tgt, :],
                 kv_input_layout="BHSD",
             )
 
-        blk = self.base_block_size
         self.num_committed_blocks64 = tgt // blk
-        rem64 = tgt % blk
         self.tail_len = rem64
         if rem64 > 0:
+            assert k_prefix_bhsd is not None and v_prefix_bhsd is not None
             self.tail_k_buf[:, :, :rem64, :] = k_prefix_bhsd[
                 :, :, tgt - rem64 : tgt, :
             ].to(torch.bfloat16)
@@ -1843,6 +1855,14 @@ class _SharedHNSARKernelWorkspaces:
     def release_all(cls) -> None:
         cls._bsr_by_dev.clear()
         cls._decode_ws_by_dev.clear()
+        try:
+            from muse_sparse.attention.baseline_quest_xattention import (
+                _SharedTier1KernelWorkspaces,
+            )
+
+            _SharedTier1KernelWorkspaces.release_all()
+        except Exception:
+            pass
 
     @classmethod
     def mint_session_token(cls) -> int:
@@ -2465,13 +2485,13 @@ class HNSARCore(nn.Module):
             q_block_chunk=self.config.router_q_block_chunk,
             q_offset=q_off,
         )
-        # Tight-budget (`B_eff <= 4096`) inference hybrid scoring: combine learned semantic AttnGate
-        # scores with exact strided-antidiagonal XAttention (`stride=8`) inner-product scores so
-        # random verbatim hex needles and multi-file code symbols are never dropped by `d_g=64` pooling.
+        # Tight-budget (`B_eff <= fine16_budget_threshold`) inference hybrid scoring: combine learned
+        # semantic AttnGate scores with exact strided-antidiagonal XAttention (`stride=8`) inner-product
+        # scores so random verbatim hex needles and multi-file code symbols are never dropped by `d_g=64` pooling.
         if (
             not torch.is_grad_enabled()
             and not plan.is_dense_passthrough
-            and plan.effective_budget <= 4096
+            and plan.effective_budget <= int(self.config.fine16_budget_threshold)
         ):
             from .baseline_quest_xattention import score_xattention_blocks
 
@@ -2952,6 +2972,7 @@ class HNSARCore(nn.Module):
             fractional_hard_cap=self.config.fractional_hard_cap,
             decode_granularity=gran_cfg,
             fine16_candidate_multiplier=self.config.fine16_candidate_multiplier,
+            fine16_budget_threshold=self.config.fine16_budget_threshold,
         )
 
         k_gate, k_cmp64, v_cmp64, valid_counts64 = kv_session.active_block64_summaries(
@@ -3379,6 +3400,53 @@ class HNSARGlobalAttention(nn.Module):
         session.append(k_full_bhsd, v_full_bhsd, self.hnsar)
         return session
 
+    @torch.no_grad()
+    def _sync_paged_only_dynamic_cache(
+        self,
+        past_key_values: Any,
+        k_new_bhsd: torch.Tensor,
+        v_new_bhsd: torch.Tensor,
+    ) -> tuple[HNSARKVSession, int, int]:
+        """Zero-duplicate-BF16 sync storing Global KV exclusively inside ``HNSARKVSession``."""
+        bsz, _, seq_add, _ = k_new_bhsd.shape
+        token_map = getattr(past_key_values, "_hnsar_layer_tokens", None)
+        if token_map is None:
+            token_map = {}
+            setattr(past_key_values, "_hnsar_layer_tokens", token_map)
+
+        sess_map = getattr(past_key_values, "_hnsar_sessions", None)
+        if sess_map is None:
+            sess_map = {}
+            setattr(past_key_values, "_hnsar_sessions", sess_map)
+
+        trunc_map = getattr(past_key_values, "_paged_global_truncate_len", None)
+        cached_tok = token_map.get(self.layer_idx, None)
+
+        if (
+            cached_tok is not None
+            and cached_tok == self._active_session_token
+            and self._kv_session is not None
+        ):
+            if isinstance(trunc_map, dict) and self.layer_idx in trunc_map:
+                tgt_len = int(trunc_map.pop(self.layer_idx))
+                self._kv_session.truncate_to(target_len=tgt_len)
+            prev_len = self._kv_session.seq_len
+            session = self._ensure_kv_session(
+                bsz, prev_len + seq_add, k_new_bhsd.device
+            )
+            sess_map[self.layer_idx] = session
+            session.append(k_new_bhsd, v_new_bhsd, self.hnsar)
+            return session, prev_len, session.seq_len
+
+        session = self._ensure_kv_session(bsz, seq_add, k_new_bhsd.device)
+        new_tok = _SharedHNSARKernelWorkspaces.mint_session_token()
+        token_map[self.layer_idx] = new_tok
+        self._active_session_token = new_tok
+        sess_map[self.layer_idx] = session
+        session.reset()
+        session.append(k_new_bhsd, v_new_bhsd, self.hnsar)
+        return session, 0, session.seq_len
+
     def _resolve_session(
         self,
         past_key_values: Any,
@@ -3460,18 +3528,28 @@ class HNSARGlobalAttention(nn.Module):
 
         # Branch A: HuggingFace `DynamicCache` chunked prefill (`seq_len > 1`) & greedy decode (`seq_len == 1`):
         if past_key_values is not None and hasattr(past_key_values, "update"):
-            k_full, v_full = past_key_values.update(k_tilde, v, self.layer_idx)
-            dyn_session = self._sync_dynamic_cache_to_session(
-                past_key_values=past_key_values,
-                k_new_bhsd=k_tilde.detach(),
-                v_new_bhsd=v.detach(),
-                k_full_bhsd=k_full.detach(),
-                v_full_bhsd=v_full.detach(),
-            )
-            k_len = k_full.shape[2]
-            q_offset = k_len - seq_len
+            paged_only = bool(getattr(past_key_values, "_paged_global_only", False))
+            if paged_only:
+                dyn_session, q_offset, k_len = self._sync_paged_only_dynamic_cache(
+                    past_key_values=past_key_values,
+                    k_new_bhsd=k_tilde.detach(),
+                    v_new_bhsd=v.detach(),
+                )
+                k_full = None
+                v_full = None
+            else:
+                k_full, v_full = past_key_values.update(k_tilde, v, self.layer_idx)
+                dyn_session = self._sync_dynamic_cache_to_session(
+                    past_key_values=past_key_values,
+                    k_new_bhsd=k_tilde.detach(),
+                    v_new_bhsd=v.detach(),
+                    k_full_bhsd=k_full.detach(),
+                    v_full_bhsd=v_full.detach(),
+                )
+                k_len = k_full.shape[2]
+                q_offset = k_len - seq_len
 
-            if seq_len == 1 and dyn_session.seq_len > 0 and not torch.is_grad_enabled():
+            if seq_len == 1 and dyn_session.seq_len > 0 and (paged_only or not torch.is_grad_enabled()):
                 res = self.hnsar.forward_decode_paged(
                     q_tilde_bhd=q_tilde.squeeze(2),
                     gate_bhd=gate_bhsd.squeeze(2),
@@ -3484,6 +3562,10 @@ class HNSARGlobalAttention(nn.Module):
                 )
                 u_flat = res.u_fused.reshape(bsz, 1, -1)
             else:
+                if k_full is None or v_full is None:
+                    k_log, v_log = dyn_session.kv_cache.dequantize_logical_kv(0)
+                    k_full = k_log.permute(1, 0, 2).unsqueeze(0).contiguous()
+                    v_full = v_log.permute(1, 0, 2).unsqueeze(0).contiguous()
                 chunk_backend = kwargs.get("prefill_backend", None)
                 if chunk_backend is None and not torch.is_grad_enabled():
                     chunk_backend = "flashinfer_bsr"

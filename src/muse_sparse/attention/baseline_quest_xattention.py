@@ -808,6 +808,11 @@ class _SharedTier1KernelWorkspaces:
         return pair[1]
 
     @classmethod
+    def release_all(cls) -> None:
+        cls._bsr_by_dev.clear()
+        cls._decode_ws_by_dev.clear()
+
+    @classmethod
     def mint_session_token(cls) -> int:
         cls._session_counter += 1
         return cls._session_counter
@@ -1030,6 +1035,88 @@ class Tier1QuestXAttentionGlobalAttention(nn.Module):
         self._append_loki_pca_keys(paged_kv, k_full_bhsd, prev_len=0)
         paged_kv.append(k_full_bhsd, v_full_bhsd, kv_input_layout="BHSD")
         return paged_kv
+
+    def release_dynamic_cache_session(self) -> None:
+        """Release lazy ``HierarchicalPagedKVCache`` and Loki scratch buffers."""
+        self._paged_kv = None
+        self._loki_k_pages = None
+        self._active_session_token = -1
+
+    @torch.no_grad()
+    def _truncate_paged_kv_to(self, target_len: int) -> None:
+        if self._paged_kv is None:
+            return
+        tgt = int(target_len)
+        cur = self._paged_kv.get_seq_length(0)
+        if tgt <= 0:
+            self._paged_kv.reset()
+            return
+        if tgt >= cur:
+            return
+        old_pages = (cur + 15) // 16
+        full_pages = tgt // 16
+        rem16 = tgt % 16
+        k_tail_bhsd: torch.Tensor | None = None
+        v_tail_bhsd: torch.Tensor | None = None
+        if rem16 > 0:
+            k_log, v_log = self._paged_kv.dequantize_logical_kv(0)
+            k_tail_bhsd = (
+                k_log[full_pages * 16 : tgt].permute(1, 0, 2).unsqueeze(0).contiguous()
+            )
+            v_tail_bhsd = (
+                v_log[full_pages * 16 : tgt].permute(1, 0, 2).unsqueeze(0).contiguous()
+            )
+        max_clear_p = min(old_pages + 1, self._paged_kv.max_pages_per_seq)
+        if full_pages < max_clear_p:
+            clear_phys = (
+                self._paged_kv.page_table[:, full_pages:max_clear_p]
+                .reshape(-1)
+                .long()
+            )
+            self._paged_kv.k_min[clear_phys] = float("inf")
+            self._paged_kv.k_max[clear_phys] = float("-inf")
+        self._paged_kv.seq_lens.fill_(full_pages * 16)
+        if rem16 > 0 and k_tail_bhsd is not None and v_tail_bhsd is not None:
+            self._paged_kv.append(k_tail_bhsd, v_tail_bhsd, kv_input_layout="BHSD")
+
+    @torch.no_grad()
+    def _sync_paged_only_dynamic_cache(
+        self,
+        past_key_values: Any,
+        k_new_bhsd: torch.Tensor,
+        v_new_bhsd: torch.Tensor,
+    ) -> tuple[HierarchicalPagedKVCache, int, int]:
+        """Zero-duplicate-BF16 sync storing Global KV exclusively in ``HierarchicalPagedKVCache``."""
+        bsz, _, seq_add, _ = k_new_bhsd.shape
+        token_map = getattr(past_key_values, "_tier1_layer_tokens", None)
+        if token_map is None:
+            token_map = {}
+            setattr(past_key_values, "_tier1_layer_tokens", token_map)
+
+        trunc_map = getattr(past_key_values, "_paged_global_truncate_len", None)
+        cached_tok = token_map.get(self.layer_idx, None)
+        if (
+            cached_tok is not None
+            and cached_tok == self._active_session_token
+            and self._paged_kv is not None
+        ):
+            if isinstance(trunc_map, dict) and self.layer_idx in trunc_map:
+                tgt_len = int(trunc_map.pop(self.layer_idx))
+                self._truncate_paged_kv_to(tgt_len)
+            prev_len = self._paged_kv.get_seq_length(0)
+            paged_kv = self._ensure_paged_kv(bsz, prev_len + seq_add, k_new_bhsd.device)
+            self._append_loki_pca_keys(paged_kv, k_new_bhsd, prev_len=prev_len)
+            paged_kv.append(k_new_bhsd, v_new_bhsd, kv_input_layout="BHSD")
+            return paged_kv, prev_len, paged_kv.get_seq_length(0)
+
+        paged_kv = self._ensure_paged_kv(bsz, seq_add, k_new_bhsd.device)
+        new_tok = _SharedTier1KernelWorkspaces.mint_session_token()
+        token_map[self.layer_idx] = new_tok
+        self._active_session_token = new_tok
+        paged_kv.reset()
+        self._append_loki_pca_keys(paged_kv, k_new_bhsd, prev_len=0)
+        paged_kv.append(k_new_bhsd, v_new_bhsd, kv_input_layout="BHSD")
+        return paged_kv, 0, paged_kv.get_seq_length(0)
 
     @torch.no_grad()
     def _score_pages_loki(
@@ -1449,7 +1536,24 @@ class Tier1QuestXAttentionGlobalAttention(nn.Module):
         w_q = self.q_head_weights if use_calibrated else None
 
         paged_kv: HierarchicalPagedKVCache | None = None
-        if past_key_values is not None and hasattr(past_key_values, "update"):
+        paged_only = bool(
+            past_key_values is not None
+            and hasattr(past_key_values, "update")
+            and getattr(past_key_values, "_paged_global_only", False)
+        )
+        q_offset_override: int | None = None
+        k_len_override: int | None = None
+
+        if paged_only:
+            paged_kv, q_offset_override, k_len_override = (
+                self._sync_paged_only_dynamic_cache(
+                    past_key_values=past_key_values,
+                    k_new_bhsd=k_tilde,
+                    v_new_bhsd=v,
+                )
+            )
+            k_full, v_full = None, None
+        elif past_key_values is not None and hasattr(past_key_values, "update"):
             k_full, v_full = past_key_values.update(k_tilde, v, self.layer_idx)
             paged_kv = self._sync_dynamic_cache_to_paged_kv(
                 past_key_values=past_key_values,
@@ -1560,8 +1664,15 @@ class Tier1QuestXAttentionGlobalAttention(nn.Module):
         # ====================================================================
         # Branch 2: Full-Sequence or Chunked KV-Cached Prefill (`XAttention` / `Loki`)
         # ====================================================================
-        k_len = k_full.shape[2]
-        q_offset = k_len - q_len
+        if k_full is None or v_full is None:
+            assert paged_kv is not None
+            k_log, v_log = paged_kv.dequantize_logical_kv(0)
+            k_full = k_log.permute(1, 0, 2).unsqueeze(0).contiguous()
+            v_full = v_log.permute(1, 0, 2).unsqueeze(0).contiguous()
+        k_len = k_full.shape[2] if k_len_override is None else int(k_len_override)
+        q_offset = (
+            (k_len - q_len) if q_offset_override is None else int(q_offset_override)
+        )
         plan = compute_tier1_budget_plan(
             seq_len=k_len,
             budget_cap=b_cap,
@@ -1609,7 +1720,7 @@ class Tier1QuestXAttentionGlobalAttention(nn.Module):
                 n_rem_per_kv=n_rem,
             )
             self.last_result = res
-            u_flat = u_bshd.transpose(1, 2).reshape(bsz, q_len, -1).contiguous()
+            u_flat = u_bshd.reshape(bsz, q_len, -1).contiguous()
             attn_out = self.base_attn.o_proj(u_flat * gate_flat)
             return attn_out, (res if return_result else None)
 
