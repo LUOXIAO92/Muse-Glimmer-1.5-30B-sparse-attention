@@ -1,5 +1,25 @@
-"""Tier-2 H-NSAR sparse attention package for Muse-Glimmer-1.5-30B-NVFP4 Global NoPE layers."""
+"""Tier-1 (`Quest/LServe + XAttention + Loki`) & Tier-2 (`H-NSAR`) sparse attention modules."""
 
+from .baseline_quest_xattention import (
+    EXPECTED_TIER1_CALIBRATED_DELTA_SCALARS,
+    EXPECTED_TIER1_CALIBRATED_W_SCALARS,
+    EXPECTED_TIER1_TOTAL_CALIBRATED_SCALARS,
+    CalibratedQHeadParameters,
+    Tier1BaselineConfig,
+    Tier1BudgetPlan,
+    Tier1ForwardResult,
+    Tier1MethodMode,
+    Tier1PrefillBackend,
+    Tier1QuestXAttentionGlobalAttention,
+    apply_remainder_offset_scaling,
+    build_tier1_prefill_block_mask,
+    compute_tier1_budget_plan,
+    fit_loki_pca_basis_from_covariance,
+    make_orthonormal_fallback_pca_basis,
+    make_tier1_adapter_factory,
+    score_loki_prefill_blocks,
+    score_xattention_blocks,
+)
 from .hnsar_attention import (
     EXPECTED_ATTNGATE_PARAMS_13_LAYERS,
     EXPECTED_CMP_PARAMS_13_LAYERS,
@@ -26,10 +46,14 @@ from .hnsar_attention import (
 )
 
 __all__ = [
+    "CalibratedQHeadParameters",
     "DecodeGranularity",
     "EXPECTED_ATTNGATE_PARAMS_13_LAYERS",
     "EXPECTED_CMP_PARAMS_13_LAYERS",
     "EXPECTED_FUSION_PARAMS_13_LAYERS",
+    "EXPECTED_TIER1_CALIBRATED_DELTA_SCALARS",
+    "EXPECTED_TIER1_CALIBRATED_W_SCALARS",
+    "EXPECTED_TIER1_TOTAL_CALIBRATED_SCALARS",
     "EXPECTED_TOTAL_PARAMS_13_LAYERS",
     "EXPECTED_TOTAL_PARAMS_PER_LAYER",
     "FusionMode",
@@ -43,9 +67,23 @@ __all__ = [
     "HNSARKVSession",
     "PrefillBackend",
     "SeerAttentionRAttnGate",
+    "Tier1BaselineConfig",
+    "Tier1BudgetPlan",
+    "Tier1ForwardResult",
+    "Tier1MethodMode",
+    "Tier1PrefillBackend",
+    "Tier1QuestXAttentionGlobalAttention",
+    "apply_remainder_offset_scaling",
     "build_13_layer_hnsar_cores",
     "build_flex_block_mask_from_2kv",
+    "build_tier1_prefill_block_mask",
     "compute_hnsar_budget_plan",
+    "compute_tier1_budget_plan",
     "count_trainable_parameters",
+    "fit_loki_pca_basis_from_covariance",
     "make_hnsar_adapter_factory",
+    "make_orthonormal_fallback_pca_basis",
+    "make_tier1_adapter_factory",
+    "score_loki_prefill_blocks",
+    "score_xattention_blocks",
 ]
