@@ -18,8 +18,8 @@ Architecture & vLLM V1 Integration Invariants:
    - Zero-overhead native ``self.attn`` passthrough during dummy profiling (`attn_metadata is None`)
      and whenever ``max_seq_len <= effective_budget``;
    - Exact ``O(N / 16)`` paged sparse decode & block-gathered BF16 TensorCore sparse prefill
-     whenever ``seq_len > effective_budget`` across ``Stage-3 H-NSAR`` (`hnsar`),
-     ``Tier-1 Calibrated`` (`tier1_calibrated`), and ``Tier-1 Training-Free`` (`tier1_free`).
+     whenever ``seq_len > effective_budget`` across ``H-NSAR`` (`hnsar`),
+     ``Quest-Calibrated`` (`quest_calibrated`), and ``Quest-Free`` (`quest_free`).
 """
 
 from __future__ import annotations
@@ -63,11 +63,11 @@ from ..runtime.nvfp4_linear import dequantize_nvfp4_weight
 
 logger = logging.getLogger("vllm.muse_sparse")
 
-SparseServingMode = Literal["hnsar", "tier1_calibrated", "tier1_free"]
+SparseServingMode = Literal["hnsar", "quest_calibrated", "quest_free"]
 SUPPORTED_SPARSE_MODES: tuple[SparseServingMode, ...] = (
     "hnsar",
-    "tier1_calibrated",
-    "tier1_free",
+    "quest_calibrated",
+    "quest_free",
 )
 GLOBAL_NOPE_LAYER_SET: frozenset[int] = frozenset(GLOBAL_NOPE_LAYER_INDICES)
 
@@ -75,12 +75,17 @@ _MODE_ALIASES: dict[str, SparseServingMode] = {
     "hnsar": "hnsar",
     "stage3_hnsar": "hnsar",
     "tier2_hnsar": "hnsar",
-    "tier1_calibrated": "tier1_calibrated",
-    "tier1_calib": "tier1_calibrated",
-    "calibrated": "tier1_calibrated",
-    "tier1_free": "tier1_free",
-    "tier1_training_free": "tier1_free",
-    "training_free": "tier1_free",
+    "quest_calibrated": "quest_calibrated",
+    "quest_calib": "quest_calibrated",
+    "calibrated": "quest_calibrated",
+    "tier1_calibrated": "quest_calibrated",
+    "tier1_calib": "quest_calibrated",
+    "quest_free": "quest_free",
+    "quest_training_free": "quest_free",
+    "training_free": "quest_free",
+    "free": "quest_free",
+    "tier1_free": "quest_free",
+    "tier1_training_free": "quest_free",
 }
 
 _VISION_SKIP_PREFIXES: tuple[str, ...] = (
@@ -165,6 +170,15 @@ class SparseServingConfig:
     weights_path: Path = DEFAULT_BUNDLED_HNSAR_SAFETENSORS
     calibrated_json_path: Path = DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON
     log_every: int = 64
+
+    def __post_init__(self) -> None:
+        raw_mode = str(self.mode).strip().lower()
+        if raw_mode not in _MODE_ALIASES:
+            raise ValueError(
+                f"Unsupported MUSE_SPARSE_MODE={self.mode!r}; expected one of "
+                f"{SUPPORTED_SPARSE_MODES}."
+            )
+        object.__setattr__(self, "mode", _MODE_ALIASES[raw_mode])
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "SparseServingConfig":
@@ -662,7 +676,7 @@ class VLLMPagedGlobalSparseRunner:
                 p.requires_grad_(False)
             self.hnsar_cores = cores
         else:
-            is_calib = self.config.mode == "tier1_calibrated"
+            is_calib = self.config.mode == "quest_calibrated"
             if is_calib:
                 if not self.config.calibrated_json_path.is_file():
                     raise FileNotFoundError(
@@ -1057,7 +1071,7 @@ class VLLMPagedGlobalSparseRunner:
         req_blocks: torch.Tensor,
         seq_len: int,
     ) -> tuple[torch.Tensor, int]:
-        """Execute Stage-3 `H-NSAR` (`Fine16` / `Block64` + `cmp` + Online-LSE merge) paged decode."""
+        """Execute `H-NSAR` (`P=16` sub-page / `B=64` block routing + `cmp` + Online-LSE merge) paged decode."""
         assert self.hnsar_cores is not None
         core: HNSARCore = self.hnsar_cores[str(layer_idx)]  # type: ignore[assignment]
         k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
@@ -1245,7 +1259,7 @@ class VLLMPagedGlobalSparseRunner:
         req_blocks: torch.Tensor,
         seq_len: int,
     ) -> tuple[torch.Tensor, int]:
-        """Execute Stage-3 `H-NSAR` chunked or full prefill directly over `vLLM` paged KV blocks."""
+        """Execute `H-NSAR` chunked or full prefill directly over `vLLM` paged KV blocks."""
         assert self.hnsar_cores is not None
         core: HNSARCore = self.hnsar_cores[str(layer_idx)]  # type: ignore[assignment]
         k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
@@ -1397,7 +1411,7 @@ class VLLMPagedGlobalSparseRunner:
         req_blocks: torch.Tensor,
         seq_len: int,
     ) -> tuple[torch.Tensor, int]:
-        """Execute Tier-1 (`Quest P=16` + optional `832`-scalar calibration) paged decode."""
+        """Execute `Quest-Calibrated` / `Quest-Free` (`Quest P=16` + optional `832` static head weights) paged decode."""
         assert self.tier1_cfg is not None
         k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
             kv_cache, head_dim=self.head_dim
@@ -1519,7 +1533,7 @@ class VLLMPagedGlobalSparseRunner:
         req_blocks: torch.Tensor,
         seq_len: int,
     ) -> tuple[torch.Tensor, int]:
-        """Execute Tier-1 (`XAttention B=64` + optional calibrated remainder offset) prefill."""
+        """Execute `Quest-Calibrated` / `Quest-Free` (`XAttention B=64` + optional calibrated remainder offset) prefill."""
         assert self.tier1_cfg is not None
         k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
             kv_cache, head_dim=self.head_dim

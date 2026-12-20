@@ -22,7 +22,9 @@ Environment overrides:
   MODEL_PATH              Host path to read-only Muse-Glimmer-1.5-30B-NVFP4 directory
   PORT                    Host/container HTTP port (default: 8000)
   MUSE_SPARSE_ENABLE      1 (sparse Global NoPE active) | 0 (dense vLLM baseline)
-  MUSE_SPARSE_MODE        hnsar (default) | tier1_calibrated | tier1_free
+  MUSE_SPARSE_MODE        hnsar (default, 6.29M-param sparse router + coarse-summary merge)
+                        | quest_calibrated (router-free head-calibrated Quest + XAttention, 832 static head weights)
+                        | quest_free (training-free Quest + XAttention baseline, 0 parameters)
   MUSE_SPARSE_BUDGET      8192 (default) | 16384 | 4096 | 2048 | top_2pct | top_1pct
   MAX_MODEL_LEN           Maximum context length (default: 65536)
   GPU_MEMORY_UTILIZATION  vLLM GPU memory fraction (default: 0.88)

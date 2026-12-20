@@ -1,7 +1,7 @@
 FROM vllm/vllm-openai:nightly
 
 LABEL org.opencontainers.image.title="muse-glimmer-sparse-vllm" \
-      org.opencontainers.image.description="One-click vLLM OpenAI-compatible sparse-attention server (Stage-3 H-NSAR & Tier-1 Calibrated) for Muse-Glimmer-1.5-30B-NVFP4"
+      org.opencontainers.image.description="One-click vLLM OpenAI-compatible sparse-attention server (H-NSAR, Quest-Calibrated, & Quest-Free) for Muse-Glimmer-1.5-30B-NVFP4"
 
 WORKDIR /opt/muse-sparse
 
@@ -15,6 +15,10 @@ COPY scripts ./scripts
 RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && chmod +x /opt/muse-sparse/docker/entrypoint.sh /opt/muse-sparse/scripts/run_vllm_docker.sh
 
+# MUSE_SPARSE_MODE options:
+# - hnsar (default — self-replay-aligned 6.29M-param sparse router + coarse-summary merge)
+# - quest_calibrated (router-free head-calibrated Quest + XAttention, 832 static head weights)
+# - quest_free (training-free Quest + XAttention baseline, 0 parameters)
 ENV MUSE_SPARSE_HOME=/opt/muse-sparse \
     MUSE_SPARSE_ENABLE=1 \
     MUSE_SPARSE_MODE=hnsar \

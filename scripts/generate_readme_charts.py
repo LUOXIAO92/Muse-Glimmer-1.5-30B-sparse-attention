@@ -37,9 +37,9 @@ TEXT_MUTED = "#475569"
 
 C_HNSAR_BF16 = "#1D4ED8"   # Deep Indigo / Royal Blue
 C_HNSAR_FP4 = "#0D9488"    # Teal
-C_TIER1_FP4 = "#D97706"    # Amber
-C_TIER1_BF16 = "#EA580C"   # Burnt Orange
-C_TIER1_FREE = "#64748B"   # Slate
+C_QUEST_FP4 = "#D97706"    # Amber
+C_QUEST_BF16 = "#EA580C"   # Burnt Orange
+C_QUEST_FREE = "#64748B"   # Slate
 C_DENSE_REF = "#059669"    # Emerald Reference
 C_DENSE_BAR = "#475569"    # Dark Slate for Dense Latency/VRAM
 C_LIMIT_RED = "#DC2626"    # Crimson Limit / OOM
@@ -314,11 +314,11 @@ def generate_architecture_overview(out_path: Path) -> None:
         h=0.305,
         title="O(1) Slot-Mapped Summaries",
         badge="INCREMENTAL",
-        accent=C_TIER1_FP4,
+        accent=C_QUEST_FP4,
         lines=[
             "• Updated in-place on new 16-token page slots:",
             "• Post-dequant Quest (k_min, k_max) bounds",
-            "• Block-64 AttnGate K_gate features (d_g = 64)",
+            "• B=64 block AttnGate K_gate features (d_g = 64)",
             "• Dyadic 2^m cmp coarse summary pyramid",
         ],
     )
@@ -344,13 +344,14 @@ def generate_architecture_overview(out_path: Path) -> None:
         y=0.345,
         w=0.300,
         h=0.265,
-        title="Stage-3 H-NSAR (Default Mode)",
+        title="H-NSAR (Default Learned Mode)",
         badge="6.29M PARAMS",
         accent=C_HNSAR_BF16,
         fill="#EFF6FF",
+        title_size=9.7,
         lines=[
             "• SeerAttention-R AttnGate + XAttention B=64 prefill",
-            "• gate_proj-weighted Quest P=16 Fine16 sub-page vote",
+            "• gate_proj-weighted Quest P=16 sub-page vote",
             "• Retrofitted 2-branch NSA / InfLLM-v2 dyadic cmp",
             "• Convex Online-LSE Disjoint Merge (0 double-count)",
         ],
@@ -361,11 +362,12 @@ def generate_architecture_overview(out_path: Path) -> None:
         y=0.155,
         w=0.300,
         h=0.160,
-        title="Tier-1 Calibrated / Free Mode",
-        badge="832 SCALARS",
-        accent=C_TIER1_FP4,
+        title="Quest-Calibrated / Quest-Free (Router-Free)",
+        badge=None,
+        accent=C_QUEST_FP4,
+        title_size=9.3,
         lines=[
-            "• Gate-Weighted Quest/LServe P=16 + XAttention B=64",
+            "• Gate-Weighted Quest P=16 + XAttention B=64 (832 / 0 weights)",
             "• 2.43 ms 13-layer 1M-token CUDAGraph decode",
         ],
     )
@@ -373,13 +375,13 @@ def generate_architecture_overview(out_path: Path) -> None:
     # Connecting Arrows
     _draw_arrow(ax, (0.162, 0.530), (0.162, 0.495), color=C_DENSE_REF, lw=1.8)
     _draw_arrow(ax, (0.295, 0.365), (0.350, 0.610), color=C_HNSAR_FP4, lw=2.1, rad=0.12)
-    _draw_arrow(ax, (0.295, 0.310), (0.350, 0.310), color=C_TIER1_FP4, lw=2.1)
+    _draw_arrow(ax, (0.295, 0.310), (0.350, 0.310), color=C_QUEST_FP4, lw=2.1)
     _draw_arrow(ax, (0.477, 0.505), (0.477, 0.470), color=C_HNSAR_FP4, lw=1.7)
 
     _draw_arrow(ax, (0.605, 0.660), (0.660, 0.715), color=C_DENSE_REF, lw=1.9, rad=-0.06)
     _draw_arrow(ax, (0.605, 0.575), (0.660, 0.485), color=C_HNSAR_BF16, lw=2.2, rad=0.06)
     _draw_arrow(ax, (0.605, 0.340), (0.660, 0.455), color=C_HNSAR_BF16, lw=2.2, rad=-0.08)
-    _draw_arrow(ax, (0.605, 0.255), (0.660, 0.235), color=C_TIER1_FP4, lw=1.9)
+    _draw_arrow(ax, (0.605, 0.255), (0.660, 0.235), color=C_QUEST_FP4, lw=1.9)
 
     # Bottom Design Lineage Strip
     footer = mpatches.FancyBboxPatch(
@@ -397,7 +399,7 @@ def generate_architecture_overview(out_path: Path) -> None:
         0.50,
         0.058,
         "H-NSAR Design Lineage  —  Reused Foundations: Quest / LServe (P=16 min/max bounds) · XAttention (B=64 antidiagonal prefill) · SeerAttention-R (AttnGate) · NSA / InfLLM-v2 (slc + cmp)\n"
-        "Frozen-Backbone Adaptations: Convex Online-LSE Disjoint Partition Merge (scale_rem length stabilization, 0 double-counting) · output_gate_proj-Weighted 16:1 GQA Fine16 Sub-Page Routing",
+        "Frozen-Backbone Adaptations: Convex Online-LSE Disjoint Partition Merge (scale_rem length stabilization, 0 double-counting) · output_gate_proj-Weighted 16:1 GQA P=16 Sub-Page Routing",
         fontsize=8.3,
         color=TEXT_MUTED,
         ha="center",
@@ -473,7 +475,7 @@ def generate_pareto_quality_vs_budget(metrics: dict[str, Any], out_path: Path) -
         linewidth=2.6,
         marker="o",
         markersize=7.5,
-        label="Stage-3 H-NSAR (BF16 KV)",
+        label="H-NSAR (BF16 KV)",
         zorder=5,
     )
     ax1.plot(
@@ -483,39 +485,39 @@ def generate_pareto_quality_vs_budget(metrics: dict[str, Any], out_path: Path) -
         linewidth=2.4,
         marker="s",
         markersize=7.0,
-        label="Stage-3 H-NSAR (NVFP4 KV)",
+        label="H-NSAR (NVFP4 KV)",
         zorder=5,
     )
     ax1.plot(
         x,
         t1_cal_fp4_kl,
-        color=C_TIER1_FP4,
+        color=C_QUEST_FP4,
         linewidth=2.2,
         marker="^",
         markersize=7.2,
-        label="Tier-1 Calibrated (NVFP4 KV)",
+        label="Quest-Calibrated (NVFP4 KV)",
         zorder=4,
     )
     ax1.plot(
         x,
         t1_cal_bf16_kl,
-        color=C_TIER1_BF16,
+        color=C_QUEST_BF16,
         linewidth=1.8,
         linestyle="-.",
         marker="D",
         markersize=5.8,
-        label="Tier-1 Calibrated (BF16 KV)",
+        label="Quest-Calibrated (BF16 KV)",
         zorder=3,
     )
     ax1.plot(
         x,
         t1_free_bf16_kl,
-        color=C_TIER1_FREE,
+        color=C_QUEST_FREE,
         linewidth=1.9,
         linestyle="--",
         marker="v",
         markersize=6.2,
-        label="Tier-1 Training-Free (BF16 KV)",
+        label="Quest-Free (Training-Free BF16 KV)",
         zorder=3,
     )
 
@@ -529,21 +531,21 @@ def generate_pareto_quality_vs_budget(metrics: dict[str, Any], out_path: Path) -
     ax1.set_xticklabels(x_labels, fontsize=9.0)
     ax1.set_xlabel("Active Global Token Budget per Layer (128k KV Compression)", fontsize=9.8, labelpad=8)
     ax1.set_ylabel("Forward Softcapped KL (nats) ↓", fontsize=10.0)
-    ax1.set_xlim(-0.46, 3.52)
+    ax1.set_xlim(-0.46, 3.68)
     ax1.set_ylim(0.0, 0.115)
 
     # Non-overlapping direct labels on Panel A
     ax1.text(-0.38, dense_kl - 0.0048, f"Dense BF16: {dense_kl:.4f}", fontsize=8.3, fontweight="bold", color=C_DENSE_REF, ha="left")
     ax1.text(-0.08, hnsar_bf16_kl[0] + 0.0008, f"{hnsar_bf16_kl[0]:.4f}", fontsize=8.4, fontweight="bold", color=C_HNSAR_BF16, ha="right", va="center")
-    ax1.text(0.0, t1_free_bf16_kl[0] + 0.0042, f"{t1_free_bf16_kl[0]:.4f}", fontsize=8.1, color=C_TIER1_FREE, ha="center")
-    ax1.text(1.0, t1_free_bf16_kl[1] - 0.0065, f"Free: {t1_free_bf16_kl[1]:.4f}", fontsize=8.1, color=C_TIER1_FREE, ha="center")
-    ax1.text(2.0, t1_cal_bf16_kl[2] + 0.0040, f"{t1_cal_bf16_kl[2]:.4f}", fontsize=8.1, color=C_TIER1_BF16, ha="center")
-    ax1.text(3.08, t1_cal_fp4_kl[3] - 0.0015, f"Tier-1 FP4:\n{t1_cal_fp4_kl[3]:.4f}", fontsize=8.2, fontweight="bold", color=C_TIER1_FP4, ha="left", va="top")
+    ax1.text(0.0, t1_free_bf16_kl[0] + 0.0042, f"{t1_free_bf16_kl[0]:.4f}", fontsize=8.1, color=C_QUEST_FREE, ha="center")
+    ax1.text(1.0, t1_free_bf16_kl[1] - 0.0068, f"Quest-Free: {t1_free_bf16_kl[1]:.4f}", fontsize=8.0, color=C_QUEST_FREE, ha="center")
+    ax1.text(2.0, t1_cal_bf16_kl[2] + 0.0040, f"{t1_cal_bf16_kl[2]:.4f}", fontsize=8.1, color=C_QUEST_BF16, ha="center")
+    ax1.text(3.06, t1_cal_fp4_kl[3] - 0.0015, f"Quest-Calib FP4:\n{t1_cal_fp4_kl[3]:.4f}", fontsize=8.0, fontweight="bold", color=C_QUEST_FP4, ha="left", va="top")
     ax1.text(2.94, hnsar_fp4_kl[3] + 0.0038, f"H-NSAR FP4: {hnsar_fp4_kl[3]:.4f}", fontsize=8.2, fontweight="bold", color=C_HNSAR_FP4, ha="right")
 
     # Callout badges on Panel A
     ax1.annotate(
-        f"8k Default: {hnsar_bf16_kl[1]:.4f} KL\n(-{kl_red_8k:.0f}% KL vs. Training-Free)",
+        f"8k Default: {hnsar_bf16_kl[1]:.4f} KL\n(-{kl_red_8k:.0f}% KL vs. Quest-Free)",
         xy=(1.0, hnsar_bf16_kl[1]),
         xytext=(0.88, 0.0038),
         fontsize=8.4,
@@ -581,7 +583,7 @@ def generate_pareto_quality_vs_budget(metrics: dict[str, Any], out_path: Path) -
 
     ax1.legend(
         loc="upper left",
-        fontsize=8.3,
+        fontsize=8.2,
         frameon=True,
         facecolor="#FFFFFF",
         edgecolor=SPINE_COLOR,
@@ -604,7 +606,7 @@ def generate_pareto_quality_vs_budget(metrics: dict[str, Any], out_path: Path) -
         linewidth=2.6,
         marker="o",
         markersize=7.5,
-        label="Stage-3 H-NSAR (BF16 KV)",
+        label="H-NSAR (BF16 KV)",
         zorder=5,
     )
     ax2.plot(
@@ -614,28 +616,28 @@ def generate_pareto_quality_vs_budget(metrics: dict[str, Any], out_path: Path) -
         linewidth=2.4,
         marker="s",
         markersize=7.0,
-        label="Stage-3 H-NSAR (NVFP4 KV)",
+        label="H-NSAR (NVFP4 KV)",
         zorder=5,
     )
     ax2.plot(
         x,
         t1_cal_fp4_t1,
-        color=C_TIER1_FP4,
+        color=C_QUEST_FP4,
         linewidth=2.2,
         marker="^",
         markersize=7.2,
-        label="Tier-1 Calibrated (NVFP4 KV)",
+        label="Quest-Calibrated (NVFP4 KV)",
         zorder=4,
     )
     ax2.plot(
         x,
         t1_free_bf16_t1,
-        color=C_TIER1_FREE,
+        color=C_QUEST_FREE,
         linewidth=1.9,
         linestyle="--",
         marker="v",
         markersize=6.2,
-        label="Tier-1 Training-Free (BF16 KV)",
+        label="Quest-Free (Training-Free BF16 KV)",
         zorder=3,
     )
 
@@ -649,21 +651,21 @@ def generate_pareto_quality_vs_budget(metrics: dict[str, Any], out_path: Path) -
     ax2.set_xticklabels(x_labels, fontsize=9.0)
     ax2.set_xlabel("Active Global Token Budget per Layer (128k KV Compression)", fontsize=9.8, labelpad=8)
     ax2.set_ylabel("Next-Token Top-1 Agreement with Dense (%) ↑", fontsize=10.0)
-    ax2.set_xlim(-0.46, 3.55)
+    ax2.set_xlim(-0.46, 3.72)
     ax2.set_ylim(92.4, 97.75)
 
     # Non-overlapping direct value callouts on Panel B
-    ax2.text(3.48, dense_top1 + 0.11, f"Dense: {dense_top1:.2f}%", fontsize=8.3, fontweight="bold", color=C_DENSE_REF, ha="right")
+    ax2.text(3.64, dense_top1 + 0.11, f"Dense: {dense_top1:.2f}%", fontsize=8.3, fontweight="bold", color=C_DENSE_REF, ha="right")
     ax2.text(-0.06, hnsar_bf16_t1[0] + 0.18, f"{hnsar_bf16_t1[0]:.2f}%", fontsize=8.4, fontweight="bold", color=C_HNSAR_BF16, ha="right")
     ax2.text(1.0, hnsar_fp4_t1[1] - 0.34, f"H-NSAR: {hnsar_bf16_t1[1]:.2f}%", fontsize=8.4, fontweight="bold", color=C_HNSAR_BF16, ha="center")
-    ax2.text(1.0, t1_cal_fp4_t1[1] + 0.22, f"{t1_cal_fp4_t1[1]:.2f}%", fontsize=8.2, fontweight="bold", color=C_TIER1_FP4, ha="center")
+    ax2.text(1.0, t1_cal_fp4_t1[1] + 0.22, f"{t1_cal_fp4_t1[1]:.2f}%", fontsize=8.2, fontweight="bold", color=C_QUEST_FP4, ha="center")
     ax2.text(2.0, hnsar_bf16_t1[2] + 0.22, f"{hnsar_bf16_t1[2]:.2f}%", fontsize=8.5, fontweight="bold", color=C_HNSAR_BF16, ha="center")
-    ax2.text(3.08, hnsar_bf16_t1[3] + 0.04, f"H-NSAR:\n{hnsar_bf16_t1[3]:.2f}%", fontsize=8.2, fontweight="bold", color=C_HNSAR_BF16, ha="left", va="center")
+    ax2.text(3.07, hnsar_bf16_t1[3] + 0.04, f"H-NSAR:\n{hnsar_bf16_t1[3]:.2f}%", fontsize=8.1, fontweight="bold", color=C_HNSAR_BF16, ha="left", va="center")
 
-    ax2.text(0.0, t1_free_bf16_t1[0] - 0.33, f"Free: {t1_free_bf16_t1[0]:.2f}%", fontsize=8.1, color=C_TIER1_FREE, ha="center")
-    ax2.text(1.0, t1_free_bf16_t1[1] - 0.33, f"{t1_free_bf16_t1[1]:.2f}%", fontsize=8.1, color=C_TIER1_FREE, ha="center")
-    ax2.text(2.0, t1_free_bf16_t1[2] - 0.33, f"{t1_free_bf16_t1[2]:.2f}%", fontsize=8.1, color=C_TIER1_FREE, ha="center")
-    ax2.text(3.08, t1_cal_fp4_t1[3] + 0.05, f"Tier-1 FP4:\n{t1_cal_fp4_t1[3]:.2f}%", fontsize=8.3, fontweight="bold", color=C_TIER1_FP4, ha="left", va="center")
+    ax2.text(-0.40, t1_free_bf16_t1[0] - 0.35, f"Quest-Free: {t1_free_bf16_t1[0]:.2f}%", fontsize=8.0, color=C_QUEST_FREE, ha="left")
+    ax2.text(1.0, t1_free_bf16_t1[1] - 0.33, f"{t1_free_bf16_t1[1]:.2f}%", fontsize=8.1, color=C_QUEST_FREE, ha="center")
+    ax2.text(2.0, t1_free_bf16_t1[2] - 0.33, f"{t1_free_bf16_t1[2]:.2f}%", fontsize=8.1, color=C_QUEST_FREE, ha="center")
+    ax2.text(3.07, t1_cal_fp4_t1[3] + 0.05, f"Quest-Calib FP4:\n{t1_cal_fp4_t1[3]:.2f}%", fontsize=8.0, fontweight="bold", color=C_QUEST_FP4, ha="left", va="center")
 
     # Retrieval callout badges on Panel B
     ax2.annotate(
@@ -685,27 +687,27 @@ def generate_pareto_quality_vs_budget(metrics: dict[str, Any], out_path: Path) -
         zorder=7,
     )
     ax2.annotate(
-        f"2k Extreme Knee (Tier-1 FP4):\n100% 8-Needle & 3-Hop @ {comp_2k_fp4:.0f}×",
+        f"2k Extreme Knee (Quest-Calib FP4):\n100% 8-Needle & 3-Hop @ {comp_2k_fp4:.0f}×",
         xy=(3.0, t1_cal_fp4_t1[3]),
-        xytext=(1.60, 93.15),
-        fontsize=8.3,
+        xytext=(1.34, 93.02),
+        fontsize=8.2,
         fontweight="bold",
-        color=C_TIER1_FP4,
+        color=C_QUEST_FP4,
         ha="left",
         va="center",
         bbox={
             "boxstyle": "round,pad=0.30,rounding_size=0.18",
             "facecolor": "#FFFBEB",
-            "edgecolor": C_TIER1_FP4,
+            "edgecolor": C_QUEST_FP4,
             "linewidth": 1.2,
         },
-        arrowprops={"arrowstyle": "->", "color": C_TIER1_FP4, "lw": 1.35, "connectionstyle": "arc3,rad=0.15"},
+        arrowprops={"arrowstyle": "->", "color": C_QUEST_FP4, "lw": 1.35, "connectionstyle": "arc3,rad=0.15"},
         zorder=7,
     )
 
     ax2.legend(
         loc="lower left",
-        fontsize=8.3,
+        fontsize=8.1,
         frameon=True,
         facecolor="#FFFFFF",
         edgecolor=SPINE_COLOR,

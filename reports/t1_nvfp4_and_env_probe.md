@@ -1,10 +1,10 @@
-# Task 1 Report: NVFP4 Checkpoint, Tensor Layout & Blackwell Runtime Environment Probe
+# Technical Report: NVFP4 Checkpoint, Tensor Layout & Blackwell Runtime Environment Probe
 
 ## 1. Executive Summary
 
 - **Hardware**: `NVIDIA GeForce RTX 5090` (`32,607 MiB` VRAM, `32,187 MiB` free, Compute Capability `12.0` / `sm_120`, driver `621.40`), `110 GiB` system RAM (`106 GiB` available), CUDA toolkit `13.2` (`V13.2.51`) at `/usr/local/cuda/bin/nvcc`.
 - **Primary Checkpoint (`Muse-Glimmer-1.5-30B-NVFP4`)**: `17.4 GB` (`17,401,429,896` bytes across 5 safetensor shards, `2,778` weight keys), exported via `modelopt 0.39.0` (`MIXED_PRECISION`). All 52 text attention layers use `W4A16_NVFP4` (`group_size=16`, BF16 activations); all 52 text MLP blocks use `NVFP4` (`W4A4` with static `input_scale`).
-- **Best Local Runtime (`<PYTHON_ENV>`)**: `python3` (Python `3.14.7`) has PyTorch `2.13.0+cu130` (`sm_120` supported, `flex_attention` available), Triton `3.7.1`, FlashInfer `0.6.16.post3`, FlashAttention `2.8.3`, vLLM `0.28.0`, Safetensors `0.8.0`, and `transformers 5.16.1` with native `muse_glimmer` support.
+- **Primary Local Runtime (`Python 3.14 / PyTorch + CUDA 13.2`)**: `python3` (Python `3.14.7`) has PyTorch `2.13.0+cu130` (`sm_120` supported, `flex_attention` available), Triton `3.7.1`, FlashInfer `0.6.16.post3`, FlashAttention `2.8.3`, vLLM `0.28.0`, Safetensors `0.8.0`, and `transformers 5.16.1` with native `muse_glimmer` support.
 - **Gaps Identified**: `nvidia-modelopt` (`modelopt`), `sglang`, `muse-inference`, and `flashinfer-cubin` are not installed in any local environment.
 
 ---
@@ -56,7 +56,7 @@ All environments with PyTorch CUDA report `device_capability = [12, 0]` (`sm_120
 
 | Env | Python | PyTorch / CUDA | Triton | FlashInfer | FlashAttn | vLLM | Transformers (`muse_glimmer`) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **`<PYTHON_ENV>`** *(recommended)* | `3.14.7` | `2.13.0+cu130` | `3.7.1` | `0.6.16.post3` | `2.8.3` | `0.28.0` | `5.16.1` (**Yes**) |
+| **`Python 3.14 / PyTorch + CUDA 13.2`** *(recommended)* | `3.14.7` | `2.13.0+cu130` | `3.7.1` | `0.6.16.post3` | `2.8.3` | `0.28.0` | `5.16.1` (**Yes**) |
 | `alt-env-1` | `3.12.15` | `2.14.0+cu130` | `3.8.0` | — | — | — | `5.20.1` (**Yes**) |
 | `alt-env-2` | `3.13.14` | `2.11.0+cu130` | `3.6.0` | `0.6.13` | — | `0.25.0` | `5.12.1` (No) |
 | `alt-env-3` | `3.12.13` | `2.12.0+cu130` | `3.7.0` | — | `2.8.3` | — | `5.9.0` (No) |
@@ -66,13 +66,13 @@ All environments with PyTorch CUDA report `device_capability = [12, 0]` (`sm_120
 | `alt-env-7` | `3.12.13` | `2.7.0+cu128` | `3.3.0` | — | `2.6.3` | — | `4.54.1` (No) |
 
 - **Missing across all environments**: `nvidia-modelopt` (`modelopt`), `sglang`, `muse-inference`, `flashinfer-cubin`, `flashinfer-jit-cache`.
-- **Implications for downstream tasks**:
-  - `<PYTHON_ENV>` is the only local environment combining `transformers` with `muse_glimmer`, `flashinfer`, `flash_attn`, `vllm`, and `triton` + `flex_attention`.
-  - Because `nvidia-modelopt` and `sglang` are absent locally, loading `Muse-Glimmer-1.5-30B-NVFP4` in PyTorch/Transformers or vLLM will either require installing `nvidia-modelopt` / `flashinfer-cubin` in a dedicated env or using `vllm 0.28.0` / custom Triton W4A16_NVFP4 dequantization kernels.
+- **Implications for sparse-attention runtime implementation**:
+  - The `Python 3.14 / PyTorch + CUDA 13.2` runtime combines `transformers` (`muse_glimmer`), `flashinfer`, `flash_attn`, `vllm`, and `triton` + `flex_attention`.
+  - Because `nvidia-modelopt` and `sglang` are absent locally, loading `Muse-Glimmer-1.5-30B-NVFP4` in PyTorch/Transformers or vLLM uses `vllm 0.28.0` custom ops and Triton/LUT `W4A16_NVFP4` dequantization kernels.
 
 ---
 
 ## 4. Git Hygiene Hardening
 
-Updated `.gitignore` in the Task Worktree to ignore:
+Updated `.gitignore` in the repository to ignore:
 `*.safetensors`, `*.pt`, `*.pth`, `*.bin`, `*.gguf`, `*.npz`, `checkpoints/`, `replay_cache/`, `activations/`, `data/raw/`, `results/caches/`.

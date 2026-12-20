@@ -5,8 +5,8 @@ Operational invariants:
 2. Peak CUDA VRAM stays strictly `<= 2.0 GiB` (never loads the 30B base checkpoint).
 3. Verifies both vLLM V1 `[num_blocks, 2, 16, 256]` and legacy `[2, num_blocks, 16, 2, 128]`
    paged KV layouts, scrambled physical `block_table` + `slot_mapping`, dummy warmup safety,
-   short-context dense passthrough, exact `H-NSAR` (`cos > 0.9999`) & `Tier-1` execution,
-   13-Global-vs-39-SWA layer gating, Docker asset validity, and `README.md` completeness.
+   short-context dense passthrough, exact `H-NSAR` (`cos > 0.9999`) & `Quest-Calibrated` / `Quest-Free` execution,
+   13-Global-vs-39-SWA layer gating, Docker asset validity, jargon-free public documentation, and `README.md` completeness.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import gc
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -36,6 +37,7 @@ from muse_sparse.runtime.env import (  # noqa: E402
     SLIDING_ROPE_LAYER_INDICES,
 )
 from muse_sparse.serving import (  # noqa: E402
+    SUPPORTED_SPARSE_MODES,
     PagedGlobalBlockSummaryCache,
     SparseServingConfig,
     VLLMPagedGlobalSparseRunner,
@@ -187,7 +189,8 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             "MUSE_SPARSE_MODE",
             "MUSE_SPARSE_BUDGET",
             "hnsar_stage3_routers_bf16.safetensors",
-            "tier1_calibrated",
+            "quest_calibrated",
+            "quest_free",
             "8,192",
             "4,096",
             "2,048",
@@ -200,6 +203,50 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             "assets/scaling_speed_and_vram.png",
         ):
             self.assertIn(expected_section, readme_txt)
+
+        # Guarantee zero internal research jargon across public-facing docs, reports, and serving configs:
+        forbidden_jargon_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
+            ("Tier-1/2", re.compile(r"\bTier-[12]\b", re.IGNORECASE)),
+            (
+                "legacy_tier1_mode",
+                re.compile(
+                    r"\btier1_(?:calibrated|free|training_free|calib)\b",
+                    re.IGNORECASE,
+                ),
+            ),
+            ("Stage-3", re.compile(r"\bStage-3\b", re.IGNORECASE)),
+            ("Two-Tier", re.compile(r"\bTwo-Tier\b", re.IGNORECASE)),
+            ("Fine16", re.compile(r"\bFine16\b", re.IGNORECASE)),
+        )
+        public_doc_targets = [
+            "README.md",
+            "reports/benchmarks_and_configuration.md",
+            "reports/final_sparse_attention_report.md",
+            ".env.example",
+            "Dockerfile",
+            "scripts/run_vllm_docker.sh",
+        ]
+        for extra_report in sorted((REPO_ROOT / "reports").glob("*.md")):
+            rel_rep = str(extra_report.relative_to(REPO_ROOT))
+            if rel_rep not in public_doc_targets:
+                public_doc_targets.append(rel_rep)
+
+        jargon_hits: list[str] = []
+        for rel_doc in public_doc_targets:
+            doc_text = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
+            for label, rx in forbidden_jargon_patterns:
+                for line_no, line in enumerate(doc_text.splitlines(), 1):
+                    m = rx.search(line)
+                    if m is not None:
+                        jargon_hits.append(
+                            f"{rel_doc}:{line_no} [{label}]: {m.group(0)!r}"
+                        )
+        self.assertEqual(
+            jargon_hits,
+            [],
+            "Internal jargon detected in public docs/configs:\n"
+            + "\n".join(jargon_hits),
+        )
 
         # Guarantee visual-first README.md contains zero Markdown data tables:
         for line_no, line in enumerate(readme_txt.splitlines(), 1):
@@ -242,11 +289,25 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             self.assertEqual(min_b, 2048)
             self.assertEqual(hard_c, 16384)
 
+        self.assertEqual(
+            SUPPORTED_SPARSE_MODES,
+            ("hnsar", "quest_calibrated", "quest_free"),
+        )
         for mode_in, exp_mode in (
             ("hnsar", "hnsar"),
             ("stage3_hnsar", "hnsar"),
-            ("tier1_calibrated", "tier1_calibrated"),
-            ("tier1_free", "tier1_free"),
+            ("tier2_hnsar", "hnsar"),
+            ("quest_calibrated", "quest_calibrated"),
+            ("quest_calib", "quest_calibrated"),
+            ("calibrated", "quest_calibrated"),
+            ("tier1_calibrated", "quest_calibrated"),
+            ("tier1_calib", "quest_calibrated"),
+            ("quest_free", "quest_free"),
+            ("quest_training_free", "quest_free"),
+            ("training_free", "quest_free"),
+            ("free", "quest_free"),
+            ("tier1_free", "quest_free"),
+            ("tier1_training_free", "quest_free"),
         ):
             cfg = SparseServingConfig.from_env(
                 {
@@ -260,6 +321,8 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             self.assertEqual(cfg.budget_cap, 4096)
             self.assertTrue(cfg.is_dense_passthrough_for_len(4096))
             self.assertFalse(cfg.is_dense_passthrough_for_len(4097))
+            direct_cfg = SparseServingConfig(mode=mode_in)  # type: ignore[arg-type]
+            self.assertEqual(direct_cfg.mode, exp_mode)
 
     def test_04_scrambled_vllm_paged_kv_parity_and_telemetry(self) -> None:
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -453,19 +516,20 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         self.assertGreaterEqual(runner.telemetry.sparse_prefill_calls, 2)
         self.assertLess(runner.telemetry.avg_active_kv_ratio, 0.75)
 
-        # 4. Also verify Tier-1 Calibrated & Tier-1 Free runners execute cleanly:
-        for t1_mode in ("tier1_calibrated", "tier1_free"):
-            t1_runner = VLLMPagedGlobalSparseRunner(
+        # 4. Verify Quest-Calibrated & Quest-Free runners (plus legacy aliases) execute cleanly:
+        for q_mode in ("quest_calibrated", "quest_free", "tier1_calibrated", "tier1_free"):
+            q_runner = VLLMPagedGlobalSparseRunner(
                 SparseServingConfig(
                     enabled=True,
-                    mode=t1_mode,  # type: ignore[arg-type]
+                    mode=q_mode,  # type: ignore[arg-type]
                     budget_label="512",
                     budget_cap=512,
                 ),
                 device=dev,
             )
-            out_t1 = torch.zeros((seq_len, 32, 128), dtype=torch.bfloat16, device=dev)
-            t1_runner.forward_global_layer(
+            self.assertIn(q_runner.config.mode, ("quest_calibrated", "quest_free"))
+            out_q = torch.zeros((seq_len, 32, 128), dtype=torch.bfloat16, device=dev)
+            q_runner.forward_global_layer(
                 layer_idx=51,
                 attn_layer=mock_layer,
                 query=q[0].transpose(0, 1).contiguous(),
@@ -475,11 +539,11 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
                 kv_cache=kv_cache,
                 attn_metadata=pf_meta,
                 layer_slot_mapping=slot_mapping,
-                output=out_t1,
+                output=out_q,
             )
-            self.assertTrue(bool(torch.isfinite(out_t1).all().item()))
-            self.assertEqual(t1_runner.telemetry.layer51_sparse_steps, 1)
-            self.assertLess(t1_runner.telemetry.avg_active_kv_ratio, 0.75)
+            self.assertTrue(bool(torch.isfinite(out_q).all().item()))
+            self.assertEqual(q_runner.telemetry.layer51_sparse_steps, 1)
+            self.assertLess(q_runner.telemetry.avg_active_kv_ratio, 0.75)
 
     def test_05_vllm_plugin_registration_and_13_global_vs_39_swa_layer_gating(self) -> None:
         self.assertEqual(len(GLOBAL_NOPE_LAYER_INDICES), 13)

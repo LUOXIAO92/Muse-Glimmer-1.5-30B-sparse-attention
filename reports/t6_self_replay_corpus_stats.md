@@ -1,10 +1,10 @@
-# Task 6 Report: NVFP4 Self-Replay Long-Context Trajectory Corpus & Deterministic Evaluation Suite
+# Technical Report: NVFP4 Self-Replay Long-Context Trajectory Corpus & Deterministic Evaluation Suite
 
 ## 1. Executive Summary
 
-- **100% Self-Replay Alignment & Diagnostic Corpus (`Zero External Datasets`)**: Generated directly from frozen `Muse-Glimmer-1.5-30B-NVFP4` (`temperature=1.0, top_p=0.95, top_k=64`) on RTX 5090 (`sm_120`, `<PYTHON_ENV>`), producing **`2,293,760` training tokens** across **`95` complete long-context trajectories** (`8k`, `16k`, `32k`, `64k`, `128k`) plus **`1,474,560` strictly disjoint held-out evaluation tokens** (`16k`, `32k`, `64k`, `128k`) — **`3,768,320` (`3.77M`) total persisted tokens** in `<SPARSE_CACHE_DIR>/replay_cache/`.
+- **100% Self-Replay Alignment & Diagnostic Corpus (`Zero External Datasets`)**: Generated directly from frozen `Muse-Glimmer-1.5-30B-NVFP4` (`temperature=1.0, top_p=0.95, top_k=64`) on RTX 5090 (`sm_120`, `Python 3.14 / PyTorch + CUDA 13.2`), producing **`2,293,760` training tokens** across **`95` complete long-context trajectories** (`8k`, `16k`, `32k`, `64k`, `128k`) plus **`1,474,560` strictly disjoint held-out evaluation tokens** (`16k`, `32k`, `64k`, `128k`) — **`3,768,320` (`3.77M`) total persisted tokens** in `./shared_cache/replay_cache/` (`MUSE_SPARSE_CACHE_DIR`).
 - **High-Signal Model-Generated Content**: **`2,065,944` / `2,293,760` (`90.07%`)** of training corpus tokens are pure `Muse-Glimmer-1.5-30B-NVFP4` assistant reasoning (`to=self`) and synthesis (`to=user`) completions (`loss_mask == 1`), with every `8k`–`128k` sequence ending in a **true full-context cross-episode synthesis / debugging / multi-hop resolution turn** conditioned on the entire preceding context.
-- **In-Process `vllm 0.28.0` `W4A16_NVFP4` Embedding Plugin (`src/muse_sparse/runtime/vllm_replay_plugin.py`)**: Resolves stock `vllm 0.28.0`'s missing `VocabParallelEmbedding` `W4A16_NVFP4` dispatch (`721.4 MiB` row-gather dequantizer vs `2.57 GiB` BF16), bypasses unquantized vision layers cleanly via `hf_overrides={"has_vision": False}` + `skip_prefixes`, auto-disables `GPUModelRunnerV2` on non-UVA hosts (`VLLM_USE_V2_MODEL_RUNNER=0`), enforces `gpu_memory_utilization <= 0.72` (**`21.93 GiB` measured VRAM at `0.68`**, leaving **`9.89 GiB` free** for concurrent sibling tasks, **`1,054.2 tok/s`** at 16 sequences), and includes an automatic fallback to Task 5's `MuseGlimmerNVFP4CausalLM` (`PyTorchNVFP4BatchGenerator` with Marlin W4A16 MLP small-batch fastpath).
+- **In-Process `vllm 0.28.0` `W4A16_NVFP4` Embedding Plugin (`src/muse_sparse/runtime/vllm_replay_plugin.py`)**: Resolves stock `vllm 0.28.0`'s missing `VocabParallelEmbedding` `W4A16_NVFP4` dispatch (`721.4 MiB` row-gather dequantizer vs `2.57 GiB` BF16), bypasses unquantized vision layers cleanly via `hf_overrides={"has_vision": False}` + `skip_prefixes`, auto-disables `GPUModelRunnerV2` on non-UVA hosts (`VLLM_USE_V2_MODEL_RUNNER=0`), enforces `gpu_memory_utilization <= 0.72` (**`21.93 GiB` measured VRAM at `0.68`**, leaving **`9.89 GiB` free**, **`1,054.2 tok/s`** at 16 sequences), and includes an automatic fallback to `MuseGlimmerNVFP4CausalLM` (`PyTorchNVFP4BatchGenerator` with Marlin W4A16 MLP small-batch fastpath).
 - **Deterministic Held-Out Evaluation Suite (`src/muse_sparse/eval/long_context_suite.py`)**: Covers `16k`, `32k`, `64k`, and `128k` contexts (`24` held-out benchmark cases, `0` sequence overlap with training shards) with precomputed dense PyTorch NVFP4 teacher hidden windows (`128` tokens/case) measuring exact softcapped logit KL (`20.0 * tanh(0.19611613513818404 * z / 20.0)`), `1/4/8`-needle & `3-hop` exact-match retrieval accuracy, diffuse global aggregation & multi-file code continuation NLL drift, CUDA-event TTFT/TPOT, and Global NoPE KV bandwidth.
 
 ---
@@ -44,7 +44,7 @@
 
 ## 3. Persistent Shared-Cache Shard Inventory & Checksums
 
-All raw `.pt` tensor shards use pure primitive + `torch.Tensor` payloads (`torch.load(..., weights_only=True)` compatible in PyTorch `2.13.0`) and reside strictly outside Git in `<SPARSE_CACHE_DIR>/replay_cache/`:
+All raw `.pt` tensor shards use pure primitive + `torch.Tensor` payloads (`torch.load(..., weights_only=True)` compatible in PyTorch `2.13.0`) and reside strictly outside Git in `./shared_cache/replay_cache/` (`MUSE_SPARSE_CACHE_DIR`):
 
 | Shard ID | Split | Family / Benchmark | Bucket | Shape (`[N, L]`) | Size (KiB) | SHA256 Prefix |
 | --- | :---: | --- | :---: | :---: | :---: | --- |
@@ -83,7 +83,7 @@ All raw `.pt` tensor shards use pure primitive + `torch.Tensor` payloads (`torch
 Each held-out evaluation bucket (`16k`, `32k`, `64k`, `128k`) contains 6 deterministic cases:
 1. **`1-needle` exact retrieval** (`depth = 0.47` deep middle of context — probes NoPE position-free middle retrieval).
 2. **`4-needle` exact retrieval** (`depths = [0.12, 0.37, 0.63, 0.86]`).
-3. **`8-needle` exact retrieval** (`depths = [0.07, 0.19, 0.31, 0.43, 0.56, 0.68, 0.79, 0.90]` — directly differentiates `H-NSAR-Fine16` `P=16` vs coarse `B=64` block selection at `4k`/`2k` budgets).
+3. **`8-needle` exact retrieval** (`depths = [0.07, 0.19, 0.31, 0.43, 0.56, 0.68, 0.79, 0.90]` — directly differentiates `16-token sub-page routing` (`P=16`) vs coarse `64-token block routing` (`B=64`) at `4k`/`2k` budgets).
 4. **`3-hop` non-monotonic pointer-chain retrieval** (`depths = [0.24, 0.53, 0.78]` permuted so hop resolution traverses both backward and forward across the context).
 5. **`diffuse_global_aggregation`** (multi-chapter audit tag & anomaly count synthesis spanning `0%..100%` of context — specifically tests the `cmp` summary branch against hard top-$k$ dropping).
 6. **`multi_file_code_reasoning`** (cross-module invariant & bug-fix synthesis continuation).
@@ -100,13 +100,13 @@ Each held-out evaluation bucket (`16k`, `32k`, `64k`, `128k`) contains 6 determi
 
 ---
 
-## 5. Downstream API Usage for Tasks 7, 8, 9, and 10
+## 5. Python API Usage for Alignment & Evaluation
 
 ```python
 from muse_sparse.replay import SelfReplayShardDataset, load_replay_manifest
 from muse_sparse.eval import LongContextEvalSuite
 
-# 1. Stream balanced self-replay trajectories for Stage 1 / 2 / 3 alignment:
+# 1. Stream balanced self-replay trajectories for router gate warmup, coarse-summary merge, & end-to-end logit distillation:
 dataset = SelfReplayShardDataset(buckets=['8k', '16k', '32k', '64k', '128k'], verify_checksums=True)
 sample = dataset[0]  # {'input_ids': LongTensor[L], 'loss_mask': BoolTensor[L], 'tail_eval_start': int, ...}
 

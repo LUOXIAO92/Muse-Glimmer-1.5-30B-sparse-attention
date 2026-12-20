@@ -13,6 +13,7 @@ import gc
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -357,6 +358,75 @@ class TestPublicReleaseHygiene(unittest.TestCase):
                     del orig_cores
 
         del cores, rt_cores
+
+    def test_05_zero_api_keys_tokens_or_private_credentials_across_tracked_files(self) -> None:
+        secret_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
+            ("github_classic_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+            ("github_fine_grained_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+            ("openai_or_sk_api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+            ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+            ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+            ("aws_access_key_id", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+            ("pem_private_key", re.compile(r"-----BEGIN" + r" [A-Z ]*PRIVATE KEY-----")),
+            (
+                "private_rfc1918_ipv4",
+                re.compile(
+                    r"(?<![\d.])(?:10\.(?:\d{1,3}\.){2}\d{1,3}"
+                    r"|192\.168\.\d{1,3}\.\d{1,3}"
+                    r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![\d.])"
+                ),
+            ),
+            (
+                "non_noreply_email",
+                re.compile(
+                    r"\b[A-Za-z0-9._%+-]+@(?![A-Za-z0-9.-]*noreply\.github\.com\b)"
+                    r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+                ),
+            ),
+        )
+
+        tracked_out = subprocess.check_output(
+            ["git", "ls-files"], cwd=str(REPO_ROOT), text=True
+        )
+        tracked_files = [line.strip() for line in tracked_out.splitlines() if line.strip()]
+        self.assertGreater(len(tracked_files), 30)
+
+        credential_leaks: list[str] = []
+        for rel_path in tracked_files:
+            full_path = REPO_ROOT / rel_path
+            if not full_path.is_file():
+                continue
+
+            if full_path.suffix.lower() == ".safetensors":
+                with safe_open(str(full_path), framework="pt", device="cpu") as sf:
+                    meta = sf.metadata() or {}
+                meta_blob = json.dumps(meta, sort_keys=True)
+                for label, rx in secret_patterns:
+                    if rx.search(meta_blob) is not None:
+                        credential_leaks.append(
+                            f"{rel_path} [safetensors_header]: matched {label}"
+                        )
+                continue
+
+            try:
+                text = full_path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+
+            for label, rx in secret_patterns:
+                for line_no, line in enumerate(text.splitlines(), 1):
+                    if rx.search(line) is not None:
+                        credential_leaks.append(
+                            f"{rel_path}:{line_no}: matched {label}"
+                        )
+                        break
+
+        self.assertEqual(
+            credential_leaks,
+            [],
+            "Secrets, API keys, private IPs, or personal emails detected:\n"
+            + "\n".join(credential_leaks),
+        )
 
 
 if __name__ == "__main__":
