@@ -2745,9 +2745,9 @@ class HNSARCore(nn.Module):
             torch.log(w_lh * gamma + eps).view(bsz, h_kv, grp, 1) - anc_lse
         )  # [B, 2, 16, 1]
 
-        q_bf16 = q_tilde_bhd.to(torch.bfloat16).view(bsz * h_kv, grp, dim)
-        q_pos = F.relu(q_bf16)
-        q_neg = -F.relu(-q_bf16)
+        q_f32 = q_tilde_bhd.to(torch.bfloat16).float().view(bsz * h_kv, grp, dim)
+        q_pos = F.relu(q_f32)
+        q_neg = -F.relu(-q_f32)
 
         quest_scores = torch.empty(
             (bsz, h_kv, max_full_pages), dtype=torch.float32, device=device
@@ -2778,10 +2778,10 @@ class HNSARCore(nn.Module):
                 m_sub = m_sub.to(torch.bfloat16)
                 M_sub = M_sub.to(torch.bfloat16)
 
-            m_bmm = m_sub.permute(0, 2, 3, 1).reshape(bsz * h_kv, dim, pc)
-            M_bmm = M_sub.permute(0, 2, 3, 1).reshape(bsz * h_kv, dim, pc)
+            m_bmm = m_sub.permute(0, 2, 3, 1).reshape(bsz * h_kv, dim, pc).float()
+            M_bmm = M_sub.permute(0, 2, 3, 1).reshape(bsz * h_kv, dim, pc).float()
             ub = (
-                torch.bmm(q_pos, M_bmm).float() + torch.bmm(q_neg, m_bmm).float()
+                torch.bmm(q_pos, M_bmm) + torch.bmm(q_neg, m_bmm)
             ).view(bsz, h_kv, grp, pc) * self.config.sm_scale
             quest_scores[:, :, p0:p1] = (ub + head_shift).amax(dim=2)
 

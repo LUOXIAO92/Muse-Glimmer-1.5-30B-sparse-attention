@@ -1195,9 +1195,9 @@ def build_cudagraph_hnsar_1layer_runner(
         w_lh = core.attn_gate.q_head_weights().view(1, 32)
         head_shift = torch.log(w_lh * gamma + 1e-6).view(1, 2, 16, 1) - anc_lse
 
-        q_bf16 = q_bhd.to(torch.bfloat16).view(2, 16, 128)
-        q_pos = F.relu(q_bf16)
-        q_neg = -F.relu(-q_bf16)
+        q_f32 = q_bhd.to(torch.bfloat16).float().view(2, 16, 128)
+        q_pos = F.relu(q_f32)
+        q_neg = -F.relu(-q_f32)
         out_sc = torch.empty((1, 2, max_p), dtype=torch.float32, device=device)
         step = 8192
         for p0 in range(0, max_p, step):
@@ -1208,16 +1208,18 @@ def build_cudagraph_hnsar_1layer_runner(
                 kv_cache.k_min[p0:p1]
                 .to(torch.bfloat16)
                 .permute(1, 2, 0)
+                .float()
                 .contiguous()
             )
             M_bmm = (
                 kv_cache.k_max[p0:p1]
                 .to(torch.bfloat16)
                 .permute(1, 2, 0)
+                .float()
                 .contiguous()
             )
             ub = (
-                torch.bmm(q_pos, M_bmm).float() + torch.bmm(q_neg, m_bmm).float()
+                torch.bmm(q_pos, M_bmm) + torch.bmm(q_neg, m_bmm)
             ).view(1, 2, 16, pc) * kv_cache.sm_scale
             out_sc[:, :, p0:p1] = (ub + head_shift).amax(dim=2)
         return out_sc

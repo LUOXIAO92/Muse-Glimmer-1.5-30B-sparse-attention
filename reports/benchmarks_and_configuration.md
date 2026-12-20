@@ -3,7 +3,7 @@
 This document provides the full numerical tables behind the visual charts in [`../README.md`](../README.md), along with the complete environment-variable reference for one-click `vLLM` Docker serving.
 
 - **Raw Machine-Readable Metrics**: [`../results/t10_final_pareto_metrics.json`](../results/t10_final_pareto_metrics.json) & [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json)
-- **Live Multimodal Head-to-Head & `16k–128k` Speed Report**: [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md)
+- **Live Multimodal Head-to-Head & `2k–256k` `FULL CUDAGraph` Speed Report**: [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md)
 - **Full Research & Ablation Report**: [`./final_sparse_attention_report.md`](./final_sparse_attention_report.md)
 - **Reproducible Chart Generator**: [`../scripts/generate_readme_charts.py`](../scripts/generate_readme_charts.py)
 
@@ -77,15 +77,15 @@ All 15 environment variables supported by [`../docker-compose.yml`](../docker-co
 
 ---
 
-## 4. Live Multimodal `vLLM` Head-to-Head Accuracy & `16k–128k` Streaming Speed Snapshot
+## 4. Live Multimodal `vLLM` Head-to-Head Accuracy & `2k–256k` `FULL CUDAGraph` Streaming Speed Snapshot
 
-Full per-subtask tables (13-task `RULER`, `IFEval` strict/loose, `AIME 2025` & `GPQA Diamond` trace stratification, `>8k` Multi-Image VQA, and official `BF16` Model Card audit) are published in [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md) and [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json).
+Full per-subtask tables (13-task `RULER`, `IFEval` strict/loose, `AIME 2025` & `GPQA Diamond` trace stratification, `>8k` Multi-Image VQA, `SM120` `NVFP4` vs. `Marlin W4A16` backend audit, and complete 12-point `2k → 256k` single-stream + batched tables across all 4 configurations) are published in [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md) and [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json).
 
 ### 4.1 9-Suite Accuracy Summary (`H-NSAR @ 8,192` vs. `Full Attention NVFP4`, `LANGUAGE_MODEL_ONLY=0`)
 
 | Suite | `N` | `H-NSAR @ 8,192` | `Full Attention NVFP4` | Delta | Sparse-Active (`>8k`) |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **`AIME 2025`** (`xhigh` CoT) | `30` | **`93.33%`** | *(Running)* | — | `30.0%` |
+| **`AIME 2025`** (`xhigh` CoT) | `30` | **`93.33%`** | *(In Progress: 26/30)* | — | `30.0%` |
 | **`GPQA Diamond`** (`high` CoT) | `198` | **`85.86%`** | *(Queued)* | — | `17.2%` |
 | **`IFEval`** *(Prompt-Strict / Loose)* | `541` | **`89.46%`** (`90.94%`) | `88.35%` (`89.83%`) | **`+1.11%`** | `0.0%` |
 | **`RULER 16k`** *(13 tasks)* | `130` | **`97.69%`** | **`97.69%`** | **`+0.00%`** | **`100.0%`** |
@@ -95,11 +95,17 @@ Full per-subtask tables (13-task `RULER`, `IFEval` strict/loose, `AIME 2025` & `
 | **`MMMU`** *(val, 30 subjects)* | `150` | `81.33%` | **`83.33%`** | `-2.00%` | `0.0%` |
 | **`MathVista`** *(5 tasks)* | `100` | `78.00%` | **`79.00%`** | `-1.00%` | `0.0%` |
 
-### 4.2 `H-NSAR @ 8,192` `16k → 128k` Live Multimodal Streaming Speed (`stream=True`, 1× 32 GB GPU)
+### 4.2 Live Multimodal `vLLM` `FULL CUDAGraph` Streaming Decode Speed (`2k → 256k`, 4 Configs, 1× 32 GB GPU)
 
-| Context Horizon | `c=1` Cold Prefill TTFT ↓ | `c=1` Decode (`O(1)` Flat) ↑ | `c=4` Aggregate Decode ↑ | Peak Concurrent Decode ↑ |
-| :---: | ---: | ---: | ---: | :--- |
-| **`16k`** (`16,235` tok) | **`4.86 s`** (`3,347 tok/s`) | **`18.73 tok/s`** (`53.4 ms/tok`) | **`57.87 tok/s`** | **`91.19 tok/s`** (`c=8`) |
-| **`32k`** (`32,499` tok) | **`12.78 s`** (`2,544 tok/s`) | **`18.58 tok/s`** (`54.2 ms/tok`) | **`58.34 tok/s`** | **`100.03 tok/s`** (`c=8`) |
-| **`64k`** (`65,082` tok) | **`25.89 s`** (`2,514 tok/s`) | **`19.81 tok/s`** (`50.5 ms/tok`) | **`54.52 tok/s`** | **`54.52 tok/s`** (`c=4`) |
-| **`128k`** (`129,227` tok) | **`54.21 s`** (`2,384 tok/s`) | **`18.53 tok/s`** (`54.0 ms/tok`) | — | **`30.49 tok/s`** (`c=2`) |
+All 4 configurations verified `Capturing CUDA graphs (FULL): 100%` across all 52 layers (`LANGUAGE_MODEL_ONLY=0`, `MAX_MODEL_LEN=266240`, `GPU_MEMORY_UTILIZATION=0.92`).
+
+| Context Horizon | `Full Attention NVFP4` (`c=1`) | `H-NSAR @ 8,192` (`c=1`) | `H-NSAR @ 4,096` (`c=1`) | `Quest-Calibrated @ 2,048` (`c=1`) | Batched Highlight (`Agg tok/s`) |
+| :---: | ---: | ---: | ---: | ---: | :--- |
+| **`2k`** (`2,128` tok) | **`66.31 tok/s`** | `62.57 tok/s` | `62.72 tok/s` | `63.38 tok/s` | `c=8`: Full `444.1` · Quest `422.5` · H-NSAR `419.0` |
+| **`16k`** (`16,292` tok) | **`65.79 tok/s`** | `58.60 tok/s` | `59.37 tok/s` | `63.22 tok/s` | `c=8`: **Quest `421.2`** > Full `417.7` · H-NSAR `389.7–394.2` |
+| **`32k`** (`32,555` tok) | **`65.14 tok/s`** | `58.55 tok/s` | `59.17 tok/s` | `62.92 tok/s` | `c=8`: **Quest `415.8` (`+4.6%`)** > Full `397.4` · H-NSAR `382.8–385.7` |
+| **`64k`** (`65,139` tok) | **`63.46 tok/s`** | `58.39 tok/s` | `58.97 tok/s` | `63.03 tok/s` | `c=4`: **Quest `242.6` (`+6.9%`)** > Full `227.0` · H-NSAR `224.6–226.3` |
+| **`96k`** (`97,724` tok) | `62.45 tok/s` | `57.84 tok/s` | `58.38 tok/s` | **`62.47 tok/s`** | `c=4`: **All 3 beat Full** (`241.2` / `219.8` / `219.1` vs `212.6`) |
+| **`128k`** (`130,305` tok) | `60.70 tok/s` | `57.64 tok/s` | `58.15 tok/s` | **`62.45 tok/s` (`+2.9%`)** | `c=2`: **Quest `121.3` (`+7.4%`)** · **H-NSAR 4k `113.7`** > Full `113.0` |
+| **`192k`** (`195,417` tok) | `58.67 tok/s` | `56.58 tok/s` | `57.10 tok/s` | **`62.24 tok/s` (`+6.1%`)** | Single-stream `266k` multimodal context |
+| **`256k`** (`260,585` tok) | `56.20 tok/s` | `56.01 tok/s` | **`56.56 tok/s`** | **`61.79 tok/s` (`+10.0%`)** | `Quest` drops only `0.4 ms/tok` across `2k → 256k` (`128×` context) |

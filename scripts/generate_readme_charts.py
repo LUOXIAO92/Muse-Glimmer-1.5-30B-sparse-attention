@@ -1100,12 +1100,12 @@ def generate_scaling_speed_and_vram(metrics: dict[str, Any], out_path: Path) -> 
 def generate_head_to_head_benchmarks(
     h2h_metrics: dict[str, Any], out_path: Path
 ) -> None:
-    """Render dual-panel head-to-head accuracy + 16k-128k streaming speed figure (220 DPI)."""
+    """Render dual-panel head-to-head accuracy + 4-config 12-point 2k-to-256k FULL CUDAGraph speed figure (220 DPI)."""
     configs = h2h_metrics.get("configurations", {})
     hnsar_b = configs.get("hnsar_8192", {}).get("benchmarks", {})
     full_b = configs.get("full_attn_nvfp4", {}).get("benchmarks", {})
     bf16_card = h2h_metrics.get("official_bf16_model_card_reference", {})
-    sweep = h2h_metrics.get("streaming_speed_sweep", {}).get("hnsar_8192", {})
+    sweeps = h2h_metrics.get("streaming_speed_sweep", {})
 
     # 9 benchmarks ordered across 3 clear domain groups
     bench_specs: list[tuple[str, str, str]] = [
@@ -1129,16 +1129,16 @@ def generate_head_to_head_benchmarks(
     ]
     n_full_done = sum(1 for v in full_vals if v is not None)
 
-    fig = plt.figure(figsize=(16.4, 7.0), dpi=220)
+    fig = plt.figure(figsize=(16.8, 7.4), dpi=220)
     fig.patch.set_facecolor(FIG_BG)
     gs = GridSpec(
         2,
         2,
         figure=fig,
-        width_ratios=[1.52, 1.0],
+        width_ratios=[1.26, 1.24],
         height_ratios=[1.08, 0.92],
         hspace=0.40,
-        wspace=0.19,
+        wspace=0.17,
     )
 
     ax_acc = fig.add_subplot(gs[:, 0])
@@ -1150,7 +1150,7 @@ def generate_head_to_head_benchmarks(
     _style_axis(ax_pf)
 
     fig.suptitle(
-        "Muse-Glimmer-1.5-30B-NVFP4  ·  Multimodal vLLM Head-to-Head Accuracy & 16k–128k Streaming Speed",
+        "Muse-Glimmer-1.5-30B-NVFP4  ·  Multimodal vLLM Accuracy & 2k–256k FULL CUDAGraph Streaming Speed",
         fontsize=13.8,
         fontweight="bold",
         color=TEXT_DARK,
@@ -1159,9 +1159,9 @@ def generate_head_to_head_benchmarks(
     fig.text(
         0.50,
         0.924,
-        f"Full Vision + Text Default (LANGUAGE_MODEL_ONLY=0) on 1× 32 GB GPU  |  "
-        f"H-NSAR @ 8,192 (9/9 Suites, 1,439 Items) vs. Full Attention NVFP4 ({n_full_done}/9 Completed)",
-        fontsize=9.6,
+        f"Full Vision + Text Server (LANGUAGE_MODEL_ONLY=0, 1× 32 GB Blackwell GPU)  |  "
+        f"All 52 Layers Captured in FULL CUDAGraphs  |  12-Point 2k → 256k Sweep Across 4 Configs",
+        fontsize=9.5,
         color=TEXT_MUTED,
         ha="center",
         va="center",
@@ -1361,173 +1361,170 @@ def generate_head_to_head_benchmarks(
         va="center",
     )
 
-    # ---------------- Panel B1 (Top-Right): Streaming Decode Throughput (16k -> 128k) ----------------
-    horizons = ["16k", "32k", "64k", "128k"]
-    x_h = np.arange(len(horizons), dtype=float)
+    # ---------------- Panel B1 (Top-Right): 12-Point 2k -> 256k FULL CUDAGraph Decode (c=1) ----------------
+    horizons_12 = [
+        "2k",
+        "4k",
+        "8k",
+        "16k",
+        "32k",
+        "64k",
+        "96k",
+        "128k",
+        "160k",
+        "192k",
+        "224k",
+        "256k",
+    ]
+    x_h = np.arange(len(horizons_12), dtype=float)
 
-    c1_tps = [float(sweep[h]["c1"]["aggregate_decode_tok_per_s"]) for h in horizons]
-    c4_x = [i for i, h in enumerate(horizons) if "c4" in sweep.get(h, {})]
-    c4_tps = [float(sweep[horizons[i]]["c4"]["aggregate_decode_tok_per_s"]) for i in c4_x]
-    c8_x = [i for i, h in enumerate(horizons) if "c8" in sweep.get(h, {})]
-    c8_tps = [float(sweep[horizons[i]]["c8"]["aggregate_decode_tok_per_s"]) for i in c8_x]
-    c2_x = [i for i, h in enumerate(horizons) if "c2" in sweep.get(h, {})]
-    c2_tps = [float(sweep[horizons[i]]["c2"]["aggregate_decode_tok_per_s"]) for i in c2_x]
+    cfg_styles: list[tuple[str, str, str, str, str, float]] = [
+        ("full_attn_nvfp4", "Full Attention NVFP4", C_DENSE_BAR, "--", "o", 2.2),
+        ("quest_calibrated_2048", "Quest-Calibrated @ 2,048", C_QUEST_FP4, "-", "^", 2.5),
+        ("hnsar_4096", "H-NSAR @ 4,096", C_HNSAR_FP4, "-", "s", 2.3),
+        ("hnsar_8192", "H-NSAR @ 8,192 (Default)", C_HNSAR_BF16, "-", "o", 2.4),
+    ]
 
-    ax_dec.plot(
-        x_h,
-        c1_tps,
-        color=C_HNSAR_BF16,
-        linewidth=2.6,
-        marker="o",
-        markersize=7.2,
-        label="Single-Stream (c=1, O(1) Flat)",
-        zorder=5,
-    )
-    if c4_x:
+    dec_series: dict[str, list[float]] = {}
+    pf_series: dict[str, list[float]] = {}
+    for cid, label, col, ls, mk, lw in cfg_styles:
+        sw = sweeps.get(cid, {})
+        if not all(h in sw and "c1" in sw[h] for h in horizons_12):
+            continue
+        dec_vals = [float(sw[h]["c1"]["mean_per_stream_decode_tok_per_s"]) for h in horizons_12]
+        pf_vals = [float(sw[h]["c1"]["mean_ttft_s"]) for h in horizons_12]
+        dec_series[cid] = dec_vals
+        pf_series[cid] = pf_vals
+
         ax_dec.plot(
-            c4_x,
-            c4_tps,
-            color=C_HNSAR_FP4,
-            linewidth=2.4,
-            marker="s",
-            markersize=6.8,
-            label="Batched (c=4 Aggregate)",
+            x_h,
+            dec_vals,
+            color=col,
+            linestyle=ls,
+            linewidth=lw,
+            marker=mk,
+            markersize=5.4,
+            label=label,
+            zorder=6 if cid == "quest_calibrated_2048" else 5,
+        )
+        ax_pf.plot(
+            x_h,
+            pf_vals,
+            color=col,
+            linestyle=ls,
+            linewidth=lw,
+            marker=mk,
+            markersize=5.2,
+            label=label,
             zorder=5,
         )
-    if c8_x:
-        ax_dec.plot(
-            c8_x,
-            c8_tps,
-            color=C_QUEST_FP4,
-            linewidth=2.4,
-            marker="^",
-            markersize=7.5,
-            label="Batched (c=8 Aggregate)",
-            zorder=6,
-        )
-    if c2_x:
-        ax_dec.scatter(
-            c2_x,
-            c2_tps,
-            color="#7C3AED",
-            marker="D",
-            s=56,
-            edgecolors="#FFFFFF",
-            linewidths=0.9,
-            label="Batched (c=2 @ 128k)",
-            zorder=6,
-        )
 
-    for idx, val in enumerate(c1_tps):
+    # Shade long-context sparse decode crossover zone (>= 96k):
+    ax_dec.axvspan(6.0, 11.4, color="#FFFBEB", alpha=0.55, zorder=0)
+    ax_dec.axvline(6.0, color="#F59E0B", linestyle=":", linewidth=1.1, alpha=0.8, zorder=1)
+
+    # Clean non-overlapping right-side endpoint values at 256k (x=11) on Panel B1:
+    if "quest_calibrated_2048" in dec_series and "full_attn_nvfp4" in dec_series:
+        q2k_256 = dec_series["quest_calibrated_2048"][-1]
+        h4k_256 = dec_series.get("hnsar_4096", [0.0])[-1]
+        h8k_256 = dec_series.get("hnsar_8192", [0.0])[-1]
+        full_256 = dec_series["full_attn_nvfp4"][-1]
+        full_2k = dec_series["full_attn_nvfp4"][0]
+        pct_gain_256 = ((q2k_256 / full_256) - 1.0) * 100.0
+
         ax_dec.text(
-            x_h[idx],
-            val - 6.8,
-            f"{val:.1f}",
-            ha="center",
-            va="top",
-            fontsize=8.0,
+            11.18,
+            q2k_256 + 0.35,
+            f"{q2k_256:.1f} (+{pct_gain_256:.0f}%)",
+            fontsize=7.6,
             fontweight="bold",
-            color=C_HNSAR_BF16,
+            color=C_QUEST_FP4,
+            ha="left",
+            va="center",
         )
-    for xi, val in zip(c4_x, c4_tps):
         ax_dec.text(
-            xi,
-            val + 4.4,
-            f"{val:.1f}",
-            ha="center",
-            va="bottom",
-            fontsize=8.0,
+            11.18,
+            h4k_256 + 1.55,
+            f"{h4k_256:.1f} (4k)",
+            fontsize=7.2,
             fontweight="bold",
             color=C_HNSAR_FP4,
+            ha="left",
+            va="center",
         )
-    for xi, val in zip(c8_x, c8_tps):
         ax_dec.text(
-            xi,
-            val + 4.0,
-            f"{val:.1f}",
+            11.18,
+            full_256 - 0.15,
+            f"{full_256:.1f} (Full)",
+            fontsize=7.2,
+            fontweight="bold",
+            color=C_DENSE_BAR,
+            ha="left",
+            va="center",
+        )
+        ax_dec.text(
+            11.18,
+            h8k_256 - 1.75,
+            f"{h8k_256:.1f} (8k)",
+            fontsize=7.2,
+            fontweight="bold",
+            color=C_HNSAR_BF16,
+            ha="left",
+            va="center",
+        )
+        ax_dec.text(
+            0.0,
+            full_2k + 1.15,
+            f"{full_2k:.1f}",
+            fontsize=7.3,
+            fontweight="bold",
+            color=C_DENSE_BAR,
             ha="center",
             va="bottom",
-            fontsize=8.2,
-            fontweight="bold",
-            color=C_QUEST_FP4,
-        )
-    for xi, val in zip(c2_x, c2_tps):
-        ax_dec.text(
-            xi,
-            val + 4.6,
-            f"{val:.1f}\n(c=2)",
-            ha="center",
-            va="bottom",
-            fontsize=7.8,
-            fontweight="bold",
-            color="#7C3AED",
         )
 
-    # Non-overlapping callout badges on Panel B1
-    if c8_x and len(c8_tps) >= 2:
-        ax_dec.annotate(
-            f"Peak {c8_tps[1]:.1f} tok/s\n@ 32k (c=8)",
-            xy=(1.0, c8_tps[1]),
-            xytext=(2.52, 86.0),
-            fontsize=7.9,
+        # Callout badge highlighting batched crossover & 3.1x FULL CUDAGraph speedup:
+        q_c4_96 = float(sweeps["quest_calibrated_2048"]["96k"]["c4"]["aggregate_decode_tok_per_s"])
+        h8_c4_96 = float(sweeps["hnsar_8192"]["96k"]["c4"]["aggregate_decode_tok_per_s"])
+        f_c4_96 = float(sweeps["full_attn_nvfp4"]["96k"]["c4"]["aggregate_decode_tok_per_s"])
+        ax_dec.text(
+            0.025,
+            0.07,
+            f"FULL CUDAGraphs: 3.1× faster than eager sparse (~18.7 tok/s)\n"
+            f"Batched 96k c=4: Quest {q_c4_96:.0f} · H-NSAR {h8_c4_96:.0f} vs Full {f_c4_96:.0f} tok/s",
+            transform=ax_dec.transAxes,
+            fontsize=7.2,
             fontweight="bold",
-            color=C_QUEST_FP4,
-            ha="center",
-            va="center",
+            color=TEXT_DARK,
+            ha="left",
+            va="bottom",
             bbox={
-                "boxstyle": "round,pad=0.25,rounding_size=0.15",
-                "facecolor": "#FFFBEB",
-                "edgecolor": C_QUEST_FP4,
-                "linewidth": 1.1,
+                "boxstyle": "round,pad=0.26,rounding_size=0.14",
+                "facecolor": "#FFFFFF",
+                "edgecolor": "#94A3B8",
+                "linewidth": 0.95,
+                "alpha": 0.95,
             },
-            arrowprops={
-                "arrowstyle": "->",
-                "color": C_QUEST_FP4,
-                "lw": 1.3,
-                "connectionstyle": "arc3,rad=0.10",
-            },
-            zorder=7,
+            zorder=8,
         )
-    ax_dec.annotate(
-        "Flat O(1): 18.5–19.8 tok/s",
-        xy=(1.0, c1_tps[1]),
-        xytext=(1.15, 38.5),
-        fontsize=7.8,
-        fontweight="bold",
-        color=C_HNSAR_BF16,
-        ha="center",
-        va="center",
-        bbox={
-            "boxstyle": "round,pad=0.24,rounding_size=0.14",
-            "facecolor": "#EFF6FF",
-            "edgecolor": C_HNSAR_BF16,
-            "linewidth": 1.0,
-        },
-        arrowprops={
-            "arrowstyle": "->",
-            "color": C_HNSAR_BF16,
-            "lw": 1.2,
-        },
-        zorder=7,
-    )
 
     ax_dec.set_title(
-        "B1. H-NSAR @ 8,192 Streaming Decode Speed (tok/s) ↑",
-        fontsize=10.8,
+        "B1. FULL CUDAGraph Decode Speed (c=1, 2k → 256k, tok/s) ↑",
+        fontsize=10.7,
         fontweight="bold",
         pad=8,
     )
     ax_dec.set_xticks(x_h)
-    ax_dec.set_xticklabels(["16k", "32k", "64k", "128k"], fontsize=8.8)
-    ax_dec.set_ylabel("Aggregate Decode (tok/s) ↑", fontsize=9.3)
-    ax_dec.set_xlim(-0.32, 3.42)
-    ax_dec.set_ylim(0.0, 142.0)
-    ax_dec.set_yticks([0, 25, 50, 75, 100])
+    ax_dec.set_xticklabels(horizons_12, fontsize=7.8)
+    ax_dec.set_ylabel("Decode Speed (tok/s) ↑", fontsize=9.2)
+    ax_dec.set_xlim(-0.35, 13.05)
+    ax_dec.set_ylim(47.0, 74.0)
+    ax_dec.set_yticks([50, 55, 60, 65, 70])
     ax_dec.legend(
         loc="upper center",
-        bbox_to_anchor=(0.50, 0.995),
+        bbox_to_anchor=(0.48, 0.995),
         ncol=2,
-        fontsize=7.2,
+        fontsize=7.3,
         frameon=True,
         facecolor="#FFFFFF",
         edgecolor=SPINE_COLOR,
@@ -1536,86 +1533,90 @@ def generate_head_to_head_benchmarks(
         handletextpad=0.45,
     )
 
-    # ---------------- Panel B2 (Bottom-Right): Cold Prefill TTFT (c=1, 16k -> 128k) ----------------
-    ttft_s = [float(sweep[h]["c1"]["mean_ttft_s"]) for h in horizons]
-    pf_tps = [float(sweep[h]["c1"]["mean_prefill_tok_per_s"]) for h in horizons]
+    # ---------------- Panel B2 (Bottom-Right): 12-Point 2k -> 256k Cold Prefill TTFT (c=1, s) ----------------
+    if "full_attn_nvfp4" in pf_series and "hnsar_8192" in pf_series:
+        full_pf_256 = pf_series["full_attn_nvfp4"][-1]
+        h4_pf_256 = pf_series.get("hnsar_4096", [0.0])[-1]
+        h8_pf_256 = pf_series["hnsar_8192"][-1]
+        q2_pf_256 = pf_series.get("quest_calibrated_2048", [0.0])[-1]
 
-    bars_pf = ax_pf.bar(
-        x_h,
-        ttft_s,
-        width=0.48,
-        color=C_HNSAR_FP4,
-        alpha=0.90,
-        edgecolor="#FFFFFF",
-        linewidth=0.7,
-        label="Cold Prefill TTFT (c=1, Vision + Text Server)",
-        zorder=3,
-    )
-    ax_pf.plot(
-        x_h,
-        ttft_s,
-        color=C_HNSAR_BF16,
-        linewidth=1.8,
-        linestyle="--",
-        marker="o",
-        markersize=5.2,
-        zorder=4,
-    )
-
-    for idx, rect in enumerate(bars_pf):
-        ts = ttft_s[idx]
-        ptps_k = pf_tps[idx] / 1000.0
-        x_lbl = rect.get_x() + rect.get_width() / 2.0 + (-0.14 if idx == 2 else 0.0)
-        y_lbl = ts + (2.4 if idx == 2 else 1.8)
         ax_pf.text(
-            x_lbl,
-            y_lbl,
-            f"{ts:.2f}s\n({ptps_k:.1f}k t/s)",
-            ha="center",
-            va="bottom",
-            fontsize=7.8,
+            11.18,
+            q2_pf_256 + 4.5,
+            f"{q2_pf_256:.1f}s (2k)",
+            fontsize=7.2,
             fontweight="bold",
-            color=TEXT_DARK,
-            zorder=6,
+            color=C_QUEST_FP4,
+            ha="left",
+            va="center",
+        )
+        ax_pf.text(
+            11.18,
+            h8_pf_256 - 2.0,
+            f"{h8_pf_256:.1f}s (8k)",
+            fontsize=7.2,
+            fontweight="bold",
+            color=C_HNSAR_BF16,
+            ha="left",
+            va="center",
+        )
+        ax_pf.text(
+            11.18,
+            h4_pf_256 - 8.5,
+            f"{h4_pf_256:.1f}s (4k)",
+            fontsize=7.2,
+            fontweight="bold",
+            color=C_HNSAR_FP4,
+            ha="left",
+            va="center",
+        )
+        ax_pf.text(
+            11.18,
+            full_pf_256,
+            f"{full_pf_256:.1f}s (Full)",
+            fontsize=7.4,
+            fontweight="bold",
+            color=C_DENSE_BAR,
+            ha="left",
+            va="center",
         )
 
     ax_pf.text(
-        0.04,
-        0.84,
-        "O(N) Linear Prefill Scaling\n2.4k–3.3k tok/s up to 129k",
+        0.025,
+        0.86,
+        "Sparse Prefill: Flat O(N) ~2.3–2.5k tok/s (32k → 256k)\n"
+        "Dense Full Attn: 10.9k (4k) → 3.85k tok/s (256k, quadratic)",
         transform=ax_pf.transAxes,
-        fontsize=8.0,
+        fontsize=7.3,
         fontweight="bold",
-        color=C_HNSAR_FP4,
+        color=TEXT_MUTED,
         ha="left",
         va="top",
         bbox={
-            "boxstyle": "round,pad=0.28,rounding_size=0.16",
-            "facecolor": "#F0FDFA",
-            "edgecolor": C_HNSAR_FP4,
-            "linewidth": 1.1,
+            "boxstyle": "round,pad=0.26,rounding_size=0.14",
+            "facecolor": "#FFFFFF",
+            "edgecolor": SPINE_COLOR,
+            "linewidth": 0.95,
+            "alpha": 0.95,
         },
         zorder=7,
     )
 
     ax_pf.set_title(
-        "B2. H-NSAR @ 8,192 Cold Prefill TTFT (c=1, s) ↓",
-        fontsize=10.8,
+        "B2. Cold Prefill TTFT (c=1, 2k → 256k, seconds) ↓",
+        fontsize=10.7,
         fontweight="bold",
         pad=8,
     )
     ax_pf.set_xticks(x_h)
-    ax_pf.set_xticklabels(
-        ["16k\n(16.2k)", "32k\n(32.5k)", "64k\n(65.1k)", "128k\n(129.2k)"],
-        fontsize=8.5,
-    )
-    ax_pf.set_xlabel("Context Horizon (Live Cold-Prefill Prompt Tokens)", fontsize=9.1, labelpad=6)
-    ax_pf.set_ylabel("Prefill TTFT (s) ↓", fontsize=9.3)
-    ax_pf.set_xlim(-0.48, 3.48)
-    ax_pf.set_ylim(0.0, 69.0)
-    ax_pf.grid(axis="x", visible=False)
+    ax_pf.set_xticklabels(horizons_12, fontsize=7.8)
+    ax_pf.set_xlabel("Context Horizon (12-Point Grid: ×2 to 64k, +32k Steps to 256k)", fontsize=8.8, labelpad=6)
+    ax_pf.set_ylabel("Cold Prefill TTFT (s) ↓", fontsize=9.2)
+    ax_pf.set_xlim(-0.35, 13.05)
+    ax_pf.set_ylim(0.0, 128.0)
+    ax_pf.set_yticks([0, 30, 60, 90, 120])
 
-    fig.subplots_adjust(left=0.052, right=0.985, top=0.858, bottom=0.140)
+    fig.subplots_adjust(left=0.048, right=0.985, top=0.858, bottom=0.135)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220)
     plt.close(fig)

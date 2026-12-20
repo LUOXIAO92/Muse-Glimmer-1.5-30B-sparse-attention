@@ -757,6 +757,126 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             1.0,
         )
 
+    def test_07_full_cudagraph_capture_and_mutated_replay_parity(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable for FULL CUDAGraph capture parity test.")
+        dev = torch.device("cuda")
+        mock_layer = _MockVLLMAttnLayer()
+
+        # Verify actual torch.cuda.CUDAGraph capture (with dummy seq_lens=1, slot=-1, max_seq_len=1)
+        # followed by in-place mutated replay covering:
+        #   row 0: seq_len <= budget (unified bit-exact Full Dense Attention, cos > 0.9999)
+        #   row 1: seq_len > budget at page-completion boundary tok_off == 15 (cos > 0.9999)
+        #   row 2: seq_len > budget with partial trailing page (cos > 0.9999)
+        #   row 3: padded unused CUDAGraph slot (seq_len == 0, slot == -1 -> exact zeros)
+        for mode in ("hnsar", "quest_calibrated", "quest_free"):
+            torch.manual_seed(202618)
+            runner = VLLMPagedGlobalSparseRunner(
+                SparseServingConfig(
+                    enabled=True,
+                    mode=mode,  # type: ignore[arg-type]
+                    budget_label="512",
+                    budget_cap=512,
+                ),
+                device=dev,
+            )
+            bsz, max_blocks, num_blocks = 4, 128, 320
+            kv_cache = (
+                torch.randn((num_blocks, 2, 16, 256), dtype=torch.bfloat16, device=dev)
+                * 0.35
+            )
+            sc = runner.get_layer_summary_cache(3, kv_cache)
+
+            q_buf = torch.randn((bsz, 32, 128), dtype=torch.bfloat16, device=dev)
+            k_buf = torch.randn((bsz, 2, 128), dtype=torch.bfloat16, device=dev)
+            v_buf = torch.randn((bsz, 2, 128), dtype=torch.bfloat16, device=dev)
+            g_buf = torch.sigmoid(
+                torch.randn((bsz, 32, 128), dtype=torch.bfloat16, device=dev)
+            )
+            out_buf = torch.zeros_like(q_buf)
+            seq_lens = torch.ones((bsz,), dtype=torch.int32, device=dev)
+            bt = torch.zeros((bsz, max_blocks), dtype=torch.int32, device=dev)
+            slot_map = torch.full((bsz,), -1, dtype=torch.long, device=dev)
+            qsl = torch.arange(bsz + 1, dtype=torch.int32, device=dev)
+            meta = _MockFlashAttnMetadata(bsz, 1, qsl, 1, seq_lens, bt, slot_map)
+
+            # Eager warmup before capture (pre-compiles Triton kernels & allocates static scratch):
+            runner.forward_global_layer(
+                3, mock_layer, q_buf, k_buf, v_buf, g_buf, kv_cache, meta, slot_map, out_buf
+            )
+            torch.cuda.synchronize()
+            self.assertTrue(bool(torch.isfinite(out_buf).all().item()))
+
+            cg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg):
+                runner.forward_global_layer(
+                    3, mock_layer, q_buf, k_buf, v_buf, g_buf, kv_cache, meta, slot_map, out_buf
+                )
+            torch.cuda.synchronize()
+
+            lens = [256, 1024, 1045, 0]
+            perm = torch.randperm(num_blocks, device=dev, dtype=torch.int32)
+            off = 0
+            prefill_slots: list[int] = []
+            for bi, sl in enumerate(lens):
+                if sl == 0:
+                    bt[bi].zero_()
+                    slot_map[bi] = -1
+                    continue
+                np_i = (sl + 15) // 16
+                bt[bi, :np_i] = perm[off : off + np_i]
+                for t in range(sl - 1):
+                    prefill_slots.append(int(bt[bi, t // 16].item()) * 16 + (t % 16))
+                slot_map[bi] = int(bt[bi, (sl - 1) // 16].item()) * 16 + ((sl - 1) % 16)
+                off += np_i
+            seq_lens.copy_(torch.tensor(lens, dtype=torch.int32, device=dev))
+            sc.update_from_slot_mapping(
+                kv_cache, torch.tensor(prefill_slots, dtype=torch.long, device=dev)
+            )
+            if mode == "hnsar":
+                assert runner.hnsar_cores is not None
+                sc.ensure_hnsar_cmp16_from_block_table(
+                    kv_cache,
+                    bt,
+                    (seq_lens - 1).clamp_min(0),
+                    runner.hnsar_cores["3"],  # type: ignore[arg-type]
+                )
+
+            cg.replay()
+            torch.cuda.synchronize()
+
+            k_pages, v_pages = sc.split_vllm_kv_cache(kv_cache)
+            u_dense_0 = runner._forward_single_request_dense_from_paged_kv(
+                q_buf[0:1], k_pages, v_pages, bt[0, :16], 256
+            )
+            cos_dense = float(
+                F.cosine_similarity(
+                    u_dense_0.float().reshape(1, -1), out_buf[0:1].float().reshape(1, -1)
+                ).item()
+            )
+            self.assertGreater(cos_dense, 0.9999, f"{mode}: dense passthrough cos={cos_dense}")
+
+            for bi in (1, 2):
+                sl = lens[bi]
+                np_i = (sl + 15) // 16
+                if mode == "hnsar":
+                    u_ref, _ = runner._forward_hnsar_decode_request(
+                        3, q_buf[bi : bi + 1], g_buf[bi : bi + 1], kv_cache, sc, bt[bi, :np_i], sl
+                    )
+                else:
+                    u_ref, _ = runner._forward_tier1_decode_request(
+                        3, q_buf[bi : bi + 1], g_buf[bi : bi + 1], kv_cache, sc, bt[bi, :np_i], sl
+                    )
+                cos_sp = float(
+                    F.cosine_similarity(
+                        u_ref.float().reshape(1, -1),
+                        out_buf[bi : bi + 1].float().reshape(1, -1),
+                    ).item()
+                )
+                self.assertGreater(cos_sp, 0.9999, f"{mode} sl={sl}: cos={cos_sp}")
+
+            self.assertEqual(float(out_buf[3].abs().max().item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,9 +10,14 @@ Architecture & vLLM V1 Integration Invariants:
    layers ``[3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]`` when ``MUSE_SPARSE_ENABLE=1``,
    leaving all 39 ``sliding_attention`` (`window = 2048`, RoPE) layers untouched on ``vLLM``'s
    native FlashAttention / FlashInfer sliding-window path.
-2. Compatible with ``vLLM V1`` ``torch.compile`` + Piecewise CUDAGraphs by registering custom op
-   ``vllm::muse_global_sparse_attn_with_output`` in ``CompilationConfig._attention_ops`` with
-   ``@eager_break_during_capture`` and resolving full CUDAGraph requests to ``PIECEWISE``.
+2. Compatible with ``vLLM V1`` ``torch.compile`` + ``FULL_AND_PIECEWISE`` CUDAGraphs by registering
+   custom op ``vllm::muse_global_sparse_attn_with_output`` in ``CompilationConfig._attention_ops``
+   with ``@eager_break_during_capture``:
+   - Pure decode batches (`max_query_len == 1`) execute a 100% host-sync-free static-shape Triton
+     pipeline captured directly inside a single **FULL** CUDAGraph across all 52 layers (with
+     zero-branch dense-vs-sparse unification when ``seq_lens[b] <= effective_budget``);
+   - Prefill and mixed batches (`max_query_len > 1`) execute via ``PIECEWISE`` CUDAGraphs +
+     ``FlashInfer BlockSparseAttentionWrapper``.
 3. Maintains lightweight per-physical-block (`block_size = 16`) router & coarse-compression
    summaries indexed directly by ``vLLM`` physical block IDs via ``slot_mapping``, enabling:
    - Zero-overhead native ``self.attn`` passthrough during dummy profiling (`attn_metadata is None`)
@@ -60,6 +65,10 @@ from ..attention.hnsar_attention import (
 )
 from ..replay.train_stage12_hnsar import load_hnsar_router_checkpoint
 from ..runtime.nvfp4_linear import dequantize_nvfp4_weight
+from .triton_sparse_decode import (
+    StaticSparseDecodeScratch,
+    run_triton_cudagraph_sparse_decode,
+)
 
 logger = logging.getLogger("vllm.muse_sparse")
 
@@ -487,9 +496,11 @@ class PagedGlobalBlockSummaryCache:
         shape_pg = (self.num_blocks, self.num_kv_heads, self.head_dim)
         self.page_k_min = torch.zeros(shape_pg, dtype=torch.bfloat16, device=self.device)
         self.page_k_max = torch.zeros(shape_pg, dtype=torch.bfloat16, device=self.device)
-        self.page_k_avg = torch.zeros(shape_pg, dtype=torch.float32, device=self.device)
 
         if self.need_hnsar_cmp:
+            self.page_k_avg: torch.Tensor | None = torch.zeros(
+                shape_pg, dtype=torch.float32, device=self.device
+            )
             self.page_k_cmp16 = torch.zeros(
                 shape_pg, dtype=torch.bfloat16, device=self.device
             )
@@ -509,6 +520,7 @@ class PagedGlobalBlockSummaryCache:
                 torch.arange(self.num_blocks, device=self.device, dtype=torch.int8) & 3
             )
         else:
+            self.page_k_avg = None
             self.page_k_cmp16 = None
             self.page_v_cmp16 = None
             self.page_dma_lse16 = None
@@ -569,14 +581,15 @@ class PagedGlobalBlockSummaryCache:
             k_max = torch.where(
                 valid_3d, k_sub.amax(dim=2), self.page_k_max.index_select(0, blocks)
             )
-            k_avg = torch.where(
-                valid_3d,
-                k_sub.float().mean(dim=2),
-                self.page_k_avg.index_select(0, blocks),
-            )
             self.page_k_min.index_copy_(0, blocks, k_min)
             self.page_k_max.index_copy_(0, blocks, k_max)
-            self.page_k_avg.index_copy_(0, blocks, k_avg)
+            if self.page_k_avg is not None:
+                k_avg = torch.where(
+                    valid_3d,
+                    k_sub.float().mean(dim=2),
+                    self.page_k_avg.index_select(0, blocks),
+                )
+                self.page_k_avg.index_copy_(0, blocks, k_avg)
             if self.page_cmp_quadrant is not None:
                 dirty_q = torch.where(
                     valid_1d,
@@ -599,9 +612,34 @@ class PagedGlobalBlockSummaryCache:
 
         self.page_k_min.index_copy_(0, touched_blocks, k_sub.amin(dim=2))
         self.page_k_max.index_copy_(0, touched_blocks, k_sub.amax(dim=2))
-        self.page_k_avg.index_copy_(0, touched_blocks, k_sub.float().mean(dim=2))
+        if self.page_k_avg is not None:
+            self.page_k_avg.index_copy_(0, touched_blocks, k_sub.float().mean(dim=2))
         if self.page_cmp_quadrant is not None:
             self.page_cmp_quadrant.index_fill_(0, touched_blocks, -1)
+
+    @torch.no_grad()
+    def ensure_hnsar_cmp16_from_block_table(
+        self,
+        kv_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        core: HNSARCore,
+    ) -> None:
+        """Populate exact quadrant-aware ``cmp16`` summaries for all completed 16-token pages during prefill.
+
+        Called on every prefill / mixed batch (including ``seq_len <= budget`` dense passthrough) so
+        subsequent ``FULL CUDAGraph`` decode steps always see 100% up-to-date ``cmp16`` buffers.
+        """
+        if not self.need_hnsar_cmp or block_table.numel() == 0 or seq_lens.numel() == 0:
+            return
+        s_lens_cpu = seq_lens.detach().cpu().tolist()
+        max_bt_cols = int(block_table.shape[1])
+        for req_i, s_len in enumerate(s_lens_cpu):
+            n_full_pages = min(int(s_len) // 16, max_bt_cols)
+            if n_full_pages > 0:
+                self._ensure_full_page_cmp16(
+                    kv_cache, block_table[req_i, :n_full_pages].long(), core
+                )
 
     @torch.no_grad()
     def _ensure_full_page_cmp16(
@@ -911,6 +949,7 @@ class VLLMPagedGlobalSparseRunner:
         self._fi_bsr_workspace: torch.Tensor | None = None
         self._fi_bsr_wrapper: Any = None
         self._fi_bsr_init_attempted: bool = False
+        self._decode_scratch: StaticSparseDecodeScratch | None = None
 
         if self.config.mode == "hnsar":
             if not self.config.weights_path.is_file():
@@ -936,22 +975,32 @@ class VLLMPagedGlobalSparseRunner:
             for l_idx in GLOBAL_NOPE_LAYER_INDICES:
                 c: HNSARCore = cores[str(l_idx)]  # type: ignore[assignment]
                 w_head = c.attn_gate.q_head_weights().detach().float().contiguous()
+                w_k_f = c.attn_gate.w_k.detach().float().contiguous()
+                g_scale = float(c.attn_gate.gate_scale)
                 fpack: dict[str, Any] = {
                     "w_q_32": c.attn_gate.w_q.detach().float().contiguous(),
-                    "w_k_f": c.attn_gate.w_k.detach().float().contiguous(),
+                    "w_k_f": w_k_f,
+                    "w_k_scaled_t": (g_scale * w_k_f).transpose(1, 2).contiguous(),
                     "w_q_head_32": w_head,
                     "w_q_head_grp": w_head.view(
                         self.num_kv_heads, self.gqa_group_size
                     ).contiguous(),
-                    "gate_scale": float(c.attn_gate.gate_scale),
+                    "gate_scale": g_scale,
                     "fusion_mode": c.fusion.fusion_mode,
+                    "e_intra_k": c.cmp_branch.e_intra_k.detach().float().contiguous(),
+                    "e_intra_v": c.cmp_branch.e_intra_v.detach().float().contiguous(),
+                    "w_dma": c.cmp_branch.w_dma.detach().float().contiguous(),
+                    "wk1_t": c.cmp_branch.w_cmp_k1.detach().float().transpose(1, 2).contiguous(),
+                    "wk2_t": c.cmp_branch.w_cmp_k2.detach().float().transpose(1, 2).contiguous(),
+                    "wv1_t": c.cmp_branch.w_cmp_v1.detach().float().transpose(1, 2).contiguous(),
+                    "wv2_t": c.cmp_branch.w_cmp_v2.detach().float().transpose(1, 2).contiguous(),
                 }
                 if c.fusion.fusion_mode == "online_lse":
                     w_psi_f = c.fusion.w_psi.detach().float().contiguous()
+                    alpha_32 = c.fusion.alpha_cmp.detach().float().contiguous()
+                    fpack["alpha_cmp_32"] = alpha_32
                     fpack["alpha_cmp_grp"] = (
-                        c.fusion.alpha_cmp.detach()
-                        .float()
-                        .view(self.num_kv_heads, self.gqa_group_size, 1)
+                        alpha_32.view(self.num_kv_heads, self.gqa_group_size, 1)
                         .contiguous()
                     )
                     fpack["delta_lh"] = c.fusion.delta_lh.detach().float().contiguous()
@@ -1021,6 +1070,43 @@ class VLLMPagedGlobalSparseRunner:
                 device=kv_cache.device,
             )
             self._summary_caches[layer_idx] = existing
+        return existing
+
+    def get_decode_scratch(
+        self,
+        batch_size: int,
+        max_blocks: int,
+        device: torch.device,
+    ) -> StaticSparseDecodeScratch:
+        """Return pre-allocated static decode scratch buffers shared across all 13 Global layers."""
+        req_b = max(16, int(batch_size))
+        req_blk = max(1, int(max_blocks))
+        existing = self._decode_scratch
+        if (
+            existing is not None
+            and existing.device == device
+            and existing.max_batch >= batch_size
+            and existing.max_blocks >= max_blocks
+        ):
+            return existing
+        if existing is not None:
+            req_b = max(req_b, existing.max_batch)
+            req_blk = max(req_blk, existing.max_blocks)
+        cap_for_splits = (
+            int(self.config.budget_cap)
+            if self.config.budget_cap is not None
+            else int(self.config.fractional_hard_cap)
+        )
+        num_splits = 32 if cap_for_splits >= 4096 else 16
+        existing = StaticSparseDecodeScratch(
+            max_batch=req_b,
+            max_blocks=req_blk,
+            num_splits=num_splits,
+            cmp_splits=64,
+            need_hnsar=(self.config.mode == "hnsar"),
+            device=device,
+        )
+        self._decode_scratch = existing
         return existing
 
     @torch.no_grad()
@@ -1129,18 +1215,26 @@ class VLLMPagedGlobalSparseRunner:
         w_grp = q_head_weights.float().view(self.num_kv_heads, self.gqa_group_size)
         head_shift = torch.log(w_grp * gamma_grp + eps).unsqueeze(-1) - anc_lse  # [2, 16, 1]
 
-        q_bf16 = q_bhd.to(torch.bfloat16).view(
+        q_f32 = q_bhd.to(torch.bfloat16).float().view(
             self.num_kv_heads, self.gqa_group_size, self.head_dim
         )
-        q_pos = F.relu(q_bf16)
-        q_neg = -F.relu(-q_bf16)
+        q_pos = F.relu(q_f32)
+        q_neg = -F.relu(-q_f32)
 
         full_phys = req_blocks[:num_full_pages].long()
         if num_full_pages <= 8192:
-            m_bmm = summary_cache.page_k_min.index_select(0, full_phys).permute(1, 2, 0)
-            M_bmm = summary_cache.page_k_max.index_select(0, full_phys).permute(1, 2, 0)
+            m_bmm = (
+                summary_cache.page_k_min.index_select(0, full_phys)
+                .permute(1, 2, 0)
+                .float()
+            )
+            M_bmm = (
+                summary_cache.page_k_max.index_select(0, full_phys)
+                .permute(1, 2, 0)
+                .float()
+            )
             ub = (
-                torch.bmm(q_pos, M_bmm).float() + torch.bmm(q_neg, m_bmm).float()
+                torch.bmm(q_pos, M_bmm) + torch.bmm(q_neg, m_bmm)
             ) * self.sm_scale
             return (ub + head_shift).amax(dim=1).unsqueeze(0)
 
@@ -1154,10 +1248,18 @@ class VLLMPagedGlobalSparseRunner:
             p1 = min(p0 + step, num_full_pages)
             phys_c = full_phys[p0:p1]
             # [pc, 2, 128] -> [2, 128, pc]
-            m_bmm = summary_cache.page_k_min.index_select(0, phys_c).permute(1, 2, 0)
-            M_bmm = summary_cache.page_k_max.index_select(0, phys_c).permute(1, 2, 0)
+            m_bmm = (
+                summary_cache.page_k_min.index_select(0, phys_c)
+                .permute(1, 2, 0)
+                .float()
+            )
+            M_bmm = (
+                summary_cache.page_k_max.index_select(0, phys_c)
+                .permute(1, 2, 0)
+                .float()
+            )
             ub = (
-                torch.bmm(q_pos, M_bmm).float() + torch.bmm(q_neg, m_bmm).float()
+                torch.bmm(q_pos, M_bmm) + torch.bmm(q_neg, m_bmm)
             ) * self.sm_scale
             scores[0, :, p0:p1] = (ub + head_shift).amax(dim=1)
         return scores
@@ -2865,12 +2967,106 @@ class VLLMPagedGlobalSparseRunner:
             slot_mapping,
         ) = geom
 
+        # 2. Pure-decode FULL-CUDAGraph zero-host-sync Triton fastpath:
+        #    NEVER inspects Python `max_seq_len` (frozen during CUDAGraph capture) and NEVER calls
+        #    `.item()` / `.cpu()` / `.tolist()`. Unifies dense (`seq_lens[b] <= budget`) and sparse
+        #    (`seq_lens[b] > budget`) execution inside the exact same captured static graph!
+        is_capturing = bool(query.is_cuda and torch.cuda.is_current_stream_capturing())
+        has_budget = (
+            self.config.budget_cap is not None
+            or self.config.budget_ratio is not None
+        )
+        is_pure_decode = (
+            query.is_cuda
+            and has_budget
+            and (
+                is_capturing
+                or (
+                    int(getattr(attn_metadata, "max_query_len", 0)) == 1
+                    and int(query.shape[0]) == int(seq_lens.shape[0])
+                    and int(query.shape[0]) > 0
+                )
+            )
+        )
+        if is_pure_decode:
+            k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
+                kv_cache, head_dim=self.head_dim
+            )
+            scratch = self.get_decode_scratch(
+                batch_size=int(query.shape[0]),
+                max_blocks=int(block_table.shape[1]),
+                device=query.device,
+            )
+            is_hnsar = self.config.mode == "hnsar"
+            if is_hnsar:
+                fpack = self._hnsar_fast[layer_idx]
+                w_head_32 = fpack["w_q_head_32"]
+                delta_lh_32 = self._zeros_d32
+                is_calibrated = False
+                scale_log_n_rem = True
+            else:
+                fpack = None
+                w_head_32 = (
+                    self.calib_params.w_by_layer[layer_idx]
+                    if self.calib_params is not None
+                    else self._ones_w32
+                )
+                delta_lh_32 = (
+                    self.calib_params.delta_by_layer[layer_idx]
+                    if self.calib_params is not None
+                    else self._zeros_d32
+                )
+                assert self.tier1_cfg is not None
+                is_calibrated = bool(self.tier1_cfg.calibrated)
+                scale_log_n_rem = bool(self.tier1_cfg.remainder_scale_with_log_n_rem)
+
+            run_triton_cudagraph_sparse_decode(
+                query=query,
+                gate_sig=gate_sig,
+                k_pages=k_pages,
+                v_pages=v_pages,
+                seq_lens=seq_lens,
+                block_table=block_table,
+                slot_mapping=slot_mapping,
+                output=output,
+                summary_cache=summary_cache,
+                scratch=scratch,
+                is_hnsar=is_hnsar,
+                is_calibrated=is_calibrated,
+                scale_log_n_rem=scale_log_n_rem,
+                budget_cap=self.config.budget_cap,
+                budget_ratio=self.config.budget_ratio,
+                frac_min_budget=(
+                    self.config.fractional_min_budget
+                    if (is_hnsar or self.config.budget_ratio is not None)
+                    else 0
+                ),
+                frac_hard_cap=self.config.fractional_hard_cap,
+                fine16_thresh=self.config.fine16_budget_threshold,
+                w_head_32=w_head_32,
+                delta_lh_32=delta_lh_32,
+                hnsar_pack=fpack,
+            )
+            if not is_capturing:
+                self.telemetry.sparse_forward_calls += 1
+                self.telemetry.sparse_decode_calls += 1
+            return
+
         # Always keep physical-block summaries fresh across short chunks & prefix-cached turns!
         summary_cache.update_from_slot_mapping(
             kv_cache, slot_mapping, num_actual_tokens=num_actual_tokens
         )
+        if self.config.mode == "hnsar" and num_actual_tokens > 0:
+            assert self.hnsar_cores is not None
+            core_pf: HNSARCore = self.hnsar_cores[str(layer_idx)]  # type: ignore[assignment]
+            summary_cache.ensure_hnsar_cmp16_from_block_table(
+                kv_cache=kv_cache,
+                block_table=block_table,
+                seq_lens=seq_lens,
+                core=core_pf,
+            )
 
-        # 2. Fast zero-overhead native vLLM passthrough whenever all sequences fit inside budget:
+        # 3. Fast zero-overhead native vLLM passthrough whenever all prefill sequences fit inside budget:
         if num_actual_tokens <= 0 or self.config.is_dense_passthrough_for_len(
             max_seq_len
         ):
@@ -3349,12 +3545,12 @@ def _install_legacy_vllm_nvfp4_compat(mg_mod: Any) -> None:
 
 
 def _register_vllm_custom_op_and_compilation_hooks() -> None:
-    """Register ``vllm::muse_global_sparse_attn_with_output`` for ``torch.compile`` & Piecewise CUDAGraphs."""
+    """Register ``vllm::muse_global_sparse_attn_with_output`` for ``torch.compile`` & ``FULL_AND_PIECEWISE`` CUDAGraphs."""
     global _CUSTOM_OP_REGISTERED
     if _CUSTOM_OP_REGISTERED:
         return
 
-    from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+    from vllm.config.compilation import CompilationConfig
     import vllm.model_executor.layers.attention.attention as attn_mod
     from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -3438,40 +3634,15 @@ def _register_vllm_custom_op_and_compilation_hooks() -> None:
         fake_impl=_sparse_op_fake,
     )
 
-    # Ensure vLLM V1 Inductor piecewise splitter splits cleanly at our Global NoPE op:
+    # Ensure vLLM V1 Inductor piecewise splitter splits cleanly at our Global NoPE op on prefill/mixed
+    # batches while FULL CUDAGraphs capture all 52 layers (including all 13 Global NoPE sparse layers)
+    # seamlessly via the zero-host-sync static-shape Triton pure-decode pipeline!
     if hasattr(CompilationConfig, "_attention_ops"):
         if _CUSTOM_OP_QUALNAME not in CompilationConfig._attention_ops:
             CompilationConfig._attention_ops = [
                 *CompilationConfig._attention_ops,
                 _CUSTOM_OP_QUALNAME,
             ]
-
-    # Downgrade FULL / FULL_AND_PIECEWISE CUDAGraph modes to PIECEWISE when sparse plugin is enabled,
-    # so dynamic top-k Global NoPE routing runs eagerly between captured Piecewise CUDAGraph segments!
-    if hasattr(CompilationConfig, "resolve_cudagraph_mode_and_sizes") and not getattr(
-        CompilationConfig, "_muse_sparse_cg_hooked", False
-    ):
-        orig_resolve_cg = CompilationConfig.resolve_cudagraph_mode_and_sizes
-
-        def _patched_resolve_cg(self: Any, *args: Any, **kwargs: Any) -> Any:
-            mode = orig_resolve_cg(self, *args, **kwargs)
-            if (
-                is_sparse_plugin_enabled()
-                and hasattr(mode, "has_full_cudagraphs")
-                and mode.has_full_cudagraphs()
-            ):
-                if getattr(self, "splitting_ops", None) and (
-                    _CUSTOM_OP_QUALNAME in self.splitting_ops
-                    or "vllm::unified_attention_with_output" in self.splitting_ops
-                ):
-                    self.cudagraph_mode = CUDAGraphMode.PIECEWISE
-                    return CUDAGraphMode.PIECEWISE
-                self.cudagraph_mode = CUDAGraphMode.NONE
-                return CUDAGraphMode.NONE
-            return mode
-
-        CompilationConfig.resolve_cudagraph_mode_and_sizes = _patched_resolve_cg  # type: ignore[method-assign]
-        CompilationConfig._muse_sparse_cg_hooked = True
 
     _CUSTOM_OP_REGISTERED = True
 

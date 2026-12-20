@@ -6,7 +6,7 @@
 
 面向 Meta **`Muse-Glimmer-1.5-30B-NVFP4`** 的高效稀疏注意力推理运行时、**100% 自回放对齐流水线（Self-Replay Alignment）**、内置 `12.01 MiB` `BF16` `H-NSAR` 路由器权重（覆盖全部 **13 个全局 NoPE `32Q:2KV` 层**，共 `6,287,840` 参数），以及**默认开启完整视觉 + 文本多模态（`LANGUAGE_MODEL_ONLY=0`）的一键式 OpenAI 兼容 `vLLM` Docker 推理服务**。
 
-- **多模态实测端到端对比与 `16k–128k` 流式速度报告**：[`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)（[`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json)）
+- **多模态实测端到端对比与 `2k–256k` `FULL CUDAGraph` 流式速度报告**：[`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)（[`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json)）
 - **完整定量数据表与 15 项服务环境变量参考**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
 - **完整研究调研、消融实验与系统技术报告**：[`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
 - **原始帕累托与 `1M` 扩展性基准数据**：[`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json)
@@ -16,7 +16,7 @@
 ## 核心亮点
 
 - **精准混合稀疏（仅压缩 `13` 个全局 NoPE 层）**：完全保留全部 **39 个 `sliding_attention`（`window = 2048`，RoPE）** 局部滑动窗口层原样不变（任意上下文长度下均固定占用 `78.0 MiB` BF16 KV 显存），仅对 **13 个全局 NoPE 层（`rope_theta = 0`、`32Q:2KV` `16:1` GQA、`head_dim = 128`、`qk_norm = 3.87`、`output_gate_proj`）**（层号 `3, 7, 11, ..., 51`）实施稀疏路由与 KV 压缩。
-- **一键多模态 `vLLM` OpenAI API 服务（`docker compose up -d`，默认 `LANGUAGE_MODEL_ONLY=0`）**：通过 `vllm.general_plugins` 原生插件机制（`muse_sparse`）直接接入 `vLLM V1` 分页 KV 缓存（`block_size = 16`，支持 `MXFP8` + `W4A16_NVFP4` 视觉编码器流式反量化至 `BF16` 以默认提供完整视觉 + 文本多模态推理，批处理稀疏解码在 `32k c=8` 下可达 **`100.0 tok/s`**，当 `seq_len <= budget` 时自动零开销回退至原生稠密算子，并支持 `O(1)` 增量式物理块摘要更新），即刻提供 `/v1/chat/completions`、`/v1/completions`、`/v1/models` 与 `/health` 接口；如需纯文本模式可设置 `LANGUAGE_MODEL_ONLY=1`。
+- **一键多模态 `vLLM` OpenAI API 服务 + `FULL CUDAGraph` 零同步稀疏解码（`docker compose up -d`，默认 `LANGUAGE_MODEL_ONLY=0`）**：通过 `vllm.general_plugins` 原生插件机制（`muse_sparse`）将 **全部 52 层（含全部 13 个全局 NoPE 稀疏层）整体捕获进 `vLLM V1` 的 `FULL` CUDA 图**，基于静态形状、零主机同步的 Triton 算子直读 `vLLM` 分页 KV 缓存（`block_size = 16`，支持 `MXFP8` + `W4A16_NVFP4` 视觉编码器流式反量化至 `BF16` 以默认提供完整视觉 + 文本多模态推理，单流解码达 **`62.6–63.4 tok/s`** 并在 `256k` 保持 **`61.8 tok/s`（比 `Full Attention NVFP4` 快 `+10.0%`）**，批处理并发高达 **`419–422 tok/s`（`c=8`）**，`seq_len <= budget` 时零分支无缝等价于全稠密注意力，并支持 `O(1)` 增量物理块摘要），即刻提供 `/v1/chat/completions`、`/v1/completions`、`/v1/models` 与 `/health` 接口；如需纯文本模式可设置 `LANGUAGE_MODEL_ONLY=1`。
 - **开箱即用的双模式服务架构**：
   1. **`H-NSAR`（`MUSE_SPARSE_MODE=hnsar`，默认模式）**：学习式稀疏路由 + 粗粒度摘要融合模式，包含 `6,287,840` 个经自回放对齐的参数（仅占冻结 `30.5B` 主干参数的 `0.0206%`，以无 pickle 的 `BF16` Safetensors 格式内置于 [`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)）。
   2. **`Quest-Calibrated`（`MUSE_SPARSE_MODE=quest_calibrated`）**：免路由网络的逐头校准 NoPE 门控加权 `Quest/LServe P=16` + `XAttention B=64` 模式（仅 `832` 个静态注意力头权重、`0` 层神经路由器；见 [`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)），同时支持零参数免训练基线 **`Quest-Free`**（`MUSE_SPARSE_MODE=quest_free`）。
@@ -48,14 +48,14 @@
 
 ## 2. 可视化基准评测结果（多模态端到端对比、`16k → 2k` 帕累托前沿与 `64k → 1M` 扩展性）
 
-### 2.1 多模态 `vLLM` 实测端到端精度与 `16k–128k` 流式吞吐速度
+### 2.1 多模态 `vLLM` 实测端到端精度与 `2k–256k` `FULL CUDAGraph` 流式吞吐速度
 
-![多模态端到端基准精度与 16k–128k 流式速度对比](assets/head_to_head_benchmarks.png)
+![多模态端到端基准精度与 2k–256k FULL CUDAGraph 流式速度对比](assets/head_to_head_benchmarks.png)
 
-- **强推理能力与零短上下文损失（`H-NSAR @ 8,192`，全部 `9/9` 评测集共 `1,439` 题）**：在 `AIME 2025` 取得 **`93.33%`**（`30%` 样本触发 `>8k` 长思维链稀疏路由），在 `GPQA Diamond` 取得 **`85.86%`**（物理 `95.35%`，`17.2%` 触发稀疏路由），在 `IFEval` 取得 **`89.46%`** prompt-strict（`90.94%` prompt-loose），高于 `Full Attention NVFP4` 的 `88.35%`（`+1.11%`）。在全部 4 个短上下文评测集（`IFEval`、`OCRBench`、`MMMU`、`MathVista`）上，原生 FlashAttention 透传保持完全无损（相对 `Full Attention NVFP4` 平均差值仅 `+0.03%`）。
+- **强推理能力与零短上下文损失（`H-NSAR @ 8,192`，全部 `9/9` 评测集共 `1,439` 题）**：在 `AIME 2025` 取得 **`93.33%`**（`30%` 样本触发 `>8k` 长思维链稀疏路由），在 `GPQA Diamond` 取得 **`85.86%`**（物理 `95.35%`，`17.2%` 触发稀疏路由），在 `IFEval` 取得 **`89.46%`** prompt-strict（`90.94%` prompt-loose），高于 `Full Attention NVFP4` 的 `88.35%`（`+1.11%`）。在全部 4 个短上下文评测集（`IFEval`、`OCRBench`、`MMMU`、`MathVista`）上，统一稠密执行保持完全无损（相对 `Full Attention NVFP4` 平均差值仅 `+0.03%`）。
 - **长上下文与 `>8k` 多图视觉检索（`100%` 激活稀疏路由）**：在覆盖全部 13 类任务的 **`RULER 16k`** 上与 `Full Attention NVFP4` **完全打平（`97.69%` vs. `97.69%`，`+0.00%`）**；在平均 `14.7k` token 的 **`>8k` 多图 VQA** 上领先稠密基线（**`88.33%` vs. `86.67%`，`+1.66%`**）；在 `RULER 32k` 上有 `10 / 13` 子任务保持 `>= 90%`（总体 `88.85%` vs. `99.23%`，差距主要集中于随机 UUID `niah_single_3` 与全篇词频统计 `cwe`）。
-- **恒定 `O(1)` `16k → 128k` 解码与 `100.0 tok/s` 并发吞吐**：单张 `32 GB` GPU 在常驻 `1.8B` 视觉编码器（`LANGUAGE_MODEL_ONLY=0`）的实测服务下，`H-NSAR @ 8,192` 的单流解码速度在 `16k → 128k` 区间保持平直 `O(1)`（**`18.7 → 18.6 → 19.8 → 18.5 tok/s`**），并发批处理可达 **`91.2 tok/s`（`16k c=8`）** 与 **`100.0 tok/s`（`32k c=8`）**（`64k c=4` 达 `54.5 tok/s`，`128k c=2` 达 `30.5 tok/s`），同时冷启动 Prefill TTFT 呈平滑 `O(N)` 线性增长（`4.86 s → 12.78 s → 25.89 s → 54.21 s`）。
-- **官方模型卡审计与完整子任务表**：Meta 官方 `NVFP4` 模型卡直接照抄了 `BF16` 基准表（包含 `MMMU-Pro = 80.0%`）并在正文中披露了约 `-1.3%` 的 `NVFP4` 平均量化折损；完整子任务明细与正在进行的 `Full Attention NVFP4` 长思维链追踪见 [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)。
+- **`3.1×–4.3×` 加速的 `FULL CUDAGraph` 稀疏解码，长上下文全面反超 `Full Attention NVFP4`（`2k → 256k`）**：在单张 `32 GB` Blackwell GPU（`LANGUAGE_MODEL_ONLY=0`、`MAX_MODEL_LEN=266240`）上将全部 52 层（含全部 13 个全局 NoPE 稀疏层）捕获进零同步 `FULL` CUDA 图后，`H-NSAR @ 8,192` 的单流解码速度提升 `3.1×` 至 **`62.6 tok/s`（`2k`）→ `58.6 tok/s`（`16k`）→ `57.6 tok/s`（`128k`）→ `56.0 tok/s`（`256k`）**，批处理并发高达 **`419.0 tok/s`（`2k c=8`）/ `382.8 tok/s`（`32k c=8`）**。随着上下文增长，`Full Attention NVFP4` 从 `66.3 tok/s`（`2k`）单调下滑至 `56.2 tok/s`（`256k`），而 **`Quest-Calibrated @ 2,048`** 保持平直 **`63.4 → 61.8 tok/s`（`256k c=1` 领先稠密基线 `+10.0%`；`32k c=8` 达 `415.8` vs. `397.4 tok/s`）**，**`H-NSAR @ 4,096`** 在 `256k` 反超稠密基线（`56.6` vs. `56.2 tok/s`），且在 **`96k c=4`** 下**全部三种稀疏配置均超越 `Full Attention NVFP4`**（`241.2` / `219.8` / `219.1` vs. `212.6 tok/s`，最高领先 **`+13.4%`**）。
+- **`SM120` `NVFP4` 后端审计与官方模型卡核查**：容器级内核基准证实全部 156 个 `W4A4` MLP 层已直接运行原生 `SM120` `FP4` TensorCore（`FlashInferCutlass`），而 `Marlin`（`W4A16` 注意力与 `lm_head`）在 `M=1` 解码上比 `FlashInferCuteDslW4A16` 快 `1.89×`（`5.26 ms` vs. `9.51 ms`，`cos = 1.000000`）。Meta 官方 `NVFP4` 模型卡直接照抄了 `BF16` 基准表（包含 `MMMU-Pro = 80.0%`）并披露约 `-1.3%` 的平均量化折损；完整 12 点 `2k → 256k` 速度表与后端审计见 [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)。
 
 ### 2.2 质量-稀疏度帕累托前沿（`16,384 → 8,192 → 4,096 → 2,048`）
 

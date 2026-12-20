@@ -6,7 +6,7 @@
 
 Meta の **`Muse-Glimmer-1.5-30B-NVFP4`** 向けに設計された高効率スパースアテンション推論ランタイム、**100% セルフリプレイ・アライメントパイプライン**、同梱済みの `12.01 MiB` `BF16` `H-NSAR` ルーター（**全 13 層の Global NoPE `32Q:2KV` 層**にわたり計 `6,287,840` パラメータ）、および **デフォルトで完全な画像＋テキスト・マルチモーダル対応（`LANGUAGE_MODEL_ONLY=0`）のワンクリック OpenAI 互換 `vLLM` Docker サービング環境** を提供します。
 
-- **マルチモーダル実測ヘッドツーヘッド精度＆ `16k–128k` ストリーミング速度レポート**：[`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)（[`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json)）
+- **マルチモーダル実測ヘッドツーヘッド精度＆ `2k–256k` `FULL CUDAGraph` ストリーミング速度レポート**：[`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)（[`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json)）
 - **詳細な定量データ表＆ 15 種類のサービング環境変数リファレンス**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
 - **研究調査・アブレーション実験・システム技術レポート全文**：[`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
 - **パレートおよび `1M` スケーリング生データ**：[`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json)
@@ -16,7 +16,7 @@ Meta の **`Muse-Glimmer-1.5-30B-NVFP4`** 向けに設計された高効率ス�
 ## 主な特長
 
 - **狙い撃ちのハイブリッド・スパース化（`13` 層の Global NoPE 層のみ圧縮）**：全 **39 層の `sliding_attention`（`window = 2048`、RoPE）** 層は一切手を加えず 100% そのまま維持し（任意のコンテキスト長で BF16 KV フットプリントを `78.0 MiB` に固定）、**13 層の Global NoPE 層（`rope_theta = 0`、`32Q:2KV` `16:1` GQA、`head_dim = 128`、`qk_norm = 3.87`、`output_gate_proj`）**（層番号 `3, 7, 11, ..., 51`）のみにスパースルーティングと KV 圧縮を適用します。
-- **ワンクリック・マルチモーダル `vLLM` OpenAI サーバー（`docker compose up -d`、デフォルト `LANGUAGE_MODEL_ONLY=0`）**：`vllm.general_plugins` によるネイティブ統合（`muse_sparse`）を `vLLM V1` のページド KV キャッシュ上で動作させ（`block_size = 16`、`MXFP8` + `W4A16_NVFP4` ビジョンエンコーダの `BF16` ストリーミング逆量子化により画像＋テキストをデフォルト有効化、バッチ化スパースデコードで **`32k c=8` 時 `100.0 tok/s`** を達成、`seq_len <= budget` 時は自動でネイティブ密アテンションへゼロオーバーヘッド・パススルー、`O(1)` インクリメンタル物理ブロック要約）、`/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health` を即座に公開します。テキスト専用にする場合は `LANGUAGE_MODEL_ONLY=1` を指定してください。
+- **ワンクリック・マルチモーダル `vLLM` OpenAI サーバー＋`FULL CUDAGraph` ゼロ同期スパースデコード（`docker compose up -d`、デフォルト `LANGUAGE_MODEL_ONLY=0`）**：`vllm.general_plugins` によるネイティブ統合（`muse_sparse`）で **全 52 層（13 層の Global NoPE スパース層を含む）を `vLLM V1` の `FULL` CUDA グラフへ完全キャプチャ** し、静的シェイプ・ホスト同期ゼロの Triton カーネルで `vLLM` ページド KV キャッシュを直接実行します（`block_size = 16`、`MXFP8` + `W4A16_NVFP4` ビジョンエンコーダの `BF16` ストリーミング逆量子化による画像＋テキスト標準対応、単一ストリームで **`62.6–63.4 tok/s`**・`256k` 時 **`61.8 tok/s`（`Full Attention NVFP4` 比 `+10.0%` 高速）**、並列バッチで最大 **`419–422 tok/s`（`c=8`）**、`seq_len <= budget` 時は分岐なしで完全密アテンションに一致、`O(1)` インクリメンタル物理ブロック要約）。`/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health` を即座に公開します。テキスト専用にする場合は `LANGUAGE_MODEL_ONLY=1` を指定してください。
 - **すぐ使えるデュアルモード・サービング構成（重み同梱）**：
   1. **`H-NSAR`（`MUSE_SPARSE_MODE=hnsar`、デフォルト）**：学習型スパースルーター＋粗粒度要約マージ方式。セルフリプレイでアライメントされた `6,287,840` パラメータ（凍結された `30.5B` バックボーン全体のわずか `0.0206%`）をゼロ・pickle の `BF16` Safetensors 形式で同梱しています（[`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)）。
   2. **`Quest-Calibrated`（`MUSE_SPARSE_MODE=quest_calibrated`）**：ニューラルルーター不要のヘッド較正済み NoPE ゲート重み付き `Quest/LServe P=16` + `XAttention B=64` モード（静的ヘッド重み `832` 個のみ、ルーター層 `0`；[`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)）。加えてゼロパラメータの学習不要ベースライン **`Quest-Free`**（`MUSE_SPARSE_MODE=quest_free`）も利用可能です。
@@ -48,14 +48,14 @@ Meta の **`Muse-Glimmer-1.5-30B-NVFP4`** 向けに設計された高効率ス�
 
 ## 2. ビジュアル・ベンチマーク結果（マルチモーダル実測比較、`16k → 2k` パレート＆ `64k → 1M` スケーリング）
 
-### 2.1 マルチモーダル `vLLM` 実測ヘッドツーヘッド精度＆ `16k–128k` ストリーミング速度
+### 2.1 マルチモーダル `vLLM` 実測ヘッドツーヘッド精度＆ `2k–256k` `FULL CUDAGraph` ストリーミング速度
 
-![ヘッドツーヘッド精度および 16k–128k 長文ストリーミング速度比較](assets/head_to_head_benchmarks.png)
+![ヘッドツーヘッド精度および 2k–256k FULL CUDAGraph 長文ストリーミング速度比較](assets/head_to_head_benchmarks.png)
 
-- **高度な推論性能と短文品質劣化ゼロ（`H-NSAR @ 8,192`、全 `9/9` スイート・`1,439` 問）**：`AIME 2025` で **`93.33%`**（`>8k` 長文 CoT の `30%` でスパース稼働）、`GPQA Diamond` で **`85.86%`**（物理 `95.35%`、`17.2%` でスパース稼働）、`IFEval` で **`89.46%`** prompt-strict（`90.94%` prompt-loose）を達成し、`Full Attention NVFP4`（`88.35%`）を `+1.11%` 上回ります。短文 4 スイート（`IFEval`、`OCRBench`、`MMMU`、`MathVista`）全体でもネイティブ FlashAttention パススルーにより平均差 `+0.03%` と短文劣化ゼロを実証しています。
+- **高度な推論性能と短文品質劣化ゼロ（`H-NSAR @ 8,192`、全 `9/9` スイート・`1,439` 問）**：`AIME 2025` で **`93.33%`**（`>8k` 長文 CoT の `30%` でスパース稼働）、`GPQA Diamond` で **`85.86%`**（物理 `95.35%`、`17.2%` でスパース稼働）、`IFEval` で **`89.46%`** prompt-strict（`90.94%` prompt-loose）を達成し、`Full Attention NVFP4`（`88.35%`）を `+1.11%` 上回ります。短文 4 スイート（`IFEval`、`OCRBench`、`MMMU`、`MathVista`）全体でも統一密実行により平均差 `+0.03%` と短文劣化ゼロを実証しています。
 - **長文＆ `>8k` マルチ画像視覚検索（`100%` スパースルーティング稼働）**：全 13 タスク構成の **`RULER 16k`** で `Full Attention NVFP4` と **完全同率（`97.69%` vs. `97.69%`、`+0.00%`）** を達成し、平均 `14.7k` トークンの **`>8k` マルチ画像 VQA** では密ベースラインを上回ります（**`88.33%` vs. `86.67%`、`+1.66%`**）。`RULER 32k` でも `10 / 13` タスクで `>= 90%` を維持しています（全体 `88.85%` vs. `99.23%`、差分は合成 UUID `niah_single_3` と全文語頻度集計 `cwe` に集中）。
-- **フラットな `O(1)` `16k → 128k` デコードと `100.0 tok/s` 並列スループット**：`1.8B` ビジョンエンコーダを常駐させた単一 `32 GB` GPU 環境（`LANGUAGE_MODEL_ONLY=0`）において、`H-NSAR @ 8,192` は `16k → 128k` にわたり単一ストリームでフラットな `O(1)` デコード速度（**`18.7 → 18.6 → 19.8 → 18.5 tok/s`**）を維持し、並列バッチ処理では **`91.2 tok/s`（`16k c=8`）**・**`100.0 tok/s`（`32k c=8`）**（`64k c=4` で `54.5 tok/s`、`128k c=2` で `30.5 tok/s`）を達成。コールド・プリフィル TTFT もきれいな `O(N)` 線形スケーリング（`4.86 s → 12.78 s → 25.89 s → 54.21 s`）を示します。
-- **公式モデルカード監査と詳細サブタスク表**：Meta 公式 `NVFP4` モデルカードは `BF16` のスコア表（`MMMU-Pro = 80.0%` 等）をそのまま転記しつつ、`NVFP4` の平均精度差 `-1.3%` を本文で明記しています。全サブタスク表および進行中の `Full Attention NVFP4` 長文 CoT 進捗は [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md) をご覧ください。
+- **`3.1×–4.3×` 高速化した `FULL CUDAGraph` スパースデコードが長文で `Full Attention NVFP4` を凌駕（`2k → 256k`）**：単一 `32 GB` Blackwell GPU（`LANGUAGE_MODEL_ONLY=0`、`MAX_MODEL_LEN=266240`）上で全 52 層（13 層の Global NoPE スパース層を含む）をホスト同期ゼロの `FULL` CUDA グラフにキャプチャした結果、`H-NSAR @ 8,192` の単一ストリーム速度は `3.1×` 向上して **`62.6 tok/s`（`2k`）→ `58.6 tok/s`（`16k`）→ `57.6 tok/s`（`128k`）→ `56.0 tok/s`（`256k`）**、並列バッチは **`419.0 tok/s`（`2k c=8`）／`382.8 tok/s`（`32k c=8`）** へ躍進しました。`Full Attention NVFP4` が `66.3 tok/s`（`2k`）から `56.2 tok/s`（`256k`）へ単調低下する一方、**`Quest-Calibrated @ 2,048`** は **`63.4 → 61.8 tok/s` をほぼフラットに維持（`256k c=1` で密ベースライン比 `+10.0%` 高速、`32k c=8` で `415.8` vs. `397.4 tok/s`）** し、**`H-NSAR @ 4,096`** も `256k` で密ベースラインを逆転（`56.6` vs. `56.2 tok/s`）、さらに **`96k c=4`** では **全 3 スパース構成が `Full Attention NVFP4` を上回ります**（`241.2` / `219.8` / `219.1` vs. `212.6 tok/s`、最大 **`+13.4%`**）。
+- **`SM120` `NVFP4` バックエンド監査と公式モデルカード監査**：コンテナ実測により、全 156 層の `W4A4` MLP は既にネイティブ `SM120` `FP4` TensorCore（`FlashInferCutlass`）で動作し、`W4A16` アテンション＋`lm_head` 向けの `Marlin` は `M=1` デコードで `FlashInferCuteDslW4A16` 比 `1.89×` 高速（`5.26 ms` vs. `9.51 ms`、`cos = 1.000000`）であることを確認しました。Meta 公式 `NVFP4` モデルカードは `BF16` スコア表（`MMMU-Pro = 80.0%` 等）を転記しつつ平均 `-1.3%` の量子化差を明記しています。12 点 `2k → 256k` の全計測表とバックエンド比較は [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md) をご覧ください。
 
 ### 2.2 品質対スパース性のパレートフロンティア（`16,384 → 8,192 → 4,096 → 2,048`）
 

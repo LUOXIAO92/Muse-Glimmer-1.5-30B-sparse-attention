@@ -2376,8 +2376,9 @@ def _build_cold_stream_prompt(
     nonce: str,
 ) -> str:
     """Build a unique cold-prefill prompt with a token-0 nonce preventing APC prefix hits."""
-    body_budget = max(1024, target_tokens - 260)
-    n_paras = max(16, int(round(body_budget / toks_per_para)))
+    overhead = 120 if target_tokens <= 8192 else 220
+    body_budget = max(512, target_tokens - overhead)
+    n_paras = max(4, int(round(body_budget / toks_per_para)))
     seed = int(hashlib.sha256(nonce.encode("utf-8")).hexdigest()[:8], 16)
     lines = [
         f"[Seg {i:04d}] {_ESSAY_PARAGRAPHS[(i + seed) % len(_ESSAY_PARAGRAPHS)]}"
@@ -2479,6 +2480,22 @@ def _run_single_streaming_request(
     }
 
 
+STREAMING_12PT_HORIZONS: tuple[tuple[str, int, tuple[int, ...]], ...] = (
+    ("2k", 2048, (1, 4, 8)),
+    ("4k", 4096, (1, 4, 8)),
+    ("8k", 8192, (1, 4, 8)),
+    ("16k", 16384, (1, 4, 8)),
+    ("32k", 32768, (1, 4, 8)),
+    ("64k", 65536, (1, 4)),
+    ("96k", 98304, (1, 4)),
+    ("128k", 131072, (1, 2)),
+    ("160k", 163840, (1,)),
+    ("192k", 196608, (1,)),
+    ("224k", 229376, (1,)),
+    ("256k", 262144, (1,)),
+)
+
+
 def run_streaming_speed_sweep(
     *,
     config_id: str,
@@ -2487,19 +2504,15 @@ def run_streaming_speed_sweep(
     api_key: str | None,
     paths: BenchPaths,
     decode_tokens: int = 128,
-    horizons: tuple[tuple[str, int, tuple[int, ...]], ...] = (
-        ("16k", 16384, (1, 4, 8)),
-        ("32k", 32768, (1, 4, 8)),
-        ("64k", 65536, (1, 4)),
-        ("128k", 130048, (1, 2)),
-    ),
+    horizons: tuple[tuple[str, int, tuple[int, ...]], ...] = STREAMING_12PT_HORIZONS,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Run cold-prefill SSE streaming TTFT & pure decode throughput sweep across 16k..128k."""
+    """Run cold-prefill SSE streaming TTFT & pure decode throughput sweep across 12 points (2k..256k)."""
     out_dir = paths.bench_cache_root / config_id
     out_dir.mkdir(parents=True, exist_ok=True)
     sweep_path = out_dir / "streaming_speed_sweep.json"
     existing: dict[str, Any] = {}
-    if sweep_path.is_file():
+    if sweep_path.is_file() and not overwrite:
         try:
             existing = json.loads(sweep_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
@@ -2537,8 +2550,9 @@ def run_streaming_speed_sweep(
                 )
                 continue
 
-            repeats = 2 if (conc == 1 and target_toks <= 65536) else 1
+            repeats = 2 if (conc == 1 and target_toks <= 32768) else 1
             req_decode_toks = decode_tokens if conc == 1 else max(256, decode_tokens)
+            req_timeout = 1800.0 if target_toks >= 131072 else 900.0
             trial_summaries: list[dict[str, Any]] = []
             try:
                 for rep_i in range(repeats):
@@ -2558,7 +2572,7 @@ def run_streaming_speed_sweep(
                                 prompts[0],
                                 max_tokens=req_decode_toks,
                                 api_key=api_key,
-                                timeout=900.0,
+                                timeout=req_timeout,
                             )
                         ]
                     else:
@@ -2572,7 +2586,7 @@ def run_streaming_speed_sweep(
                                 p_text,
                                 max_tokens=req_decode_toks,
                                 api_key=api_key,
-                                timeout=900.0,
+                                timeout=req_timeout,
                             )
 
                         with ThreadPoolExecutor(max_workers=conc) as pool:
@@ -2779,7 +2793,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--streaming-speed-sweep",
         action="store_true",
-        help="Run cold-prefill SSE stream=True 16k..128k TTFT & pure decode tok/s sweep.",
+        help="Run cold-prefill SSE stream=True 12-point 2k..256k TTFT & pure decode tok/s sweep.",
+    )
+    parser.add_argument(
+        "--stream-overwrite",
+        action="store_true",
+        help="Overwrite any existing streaming_speed_sweep.json instead of resuming cached entries.",
     )
     parser.add_argument(
         "--stream-decode-tokens",
@@ -2800,7 +2819,7 @@ def main(argv: list[str] | None = None) -> int:
     model_id = args.model or discover_model_id(args.base_url, api_key=args.api_key)
     if args.streaming_speed_sweep:
         print(
-            f"Starting streaming 16k..128k speed sweep: config={args.config_id} model={model_id}",
+            f"Starting 12-point 2k..256k streaming speed sweep: config={args.config_id} model={model_id}",
             flush=True,
         )
         run_streaming_speed_sweep(
@@ -2810,9 +2829,9 @@ def main(argv: list[str] | None = None) -> int:
             api_key=args.api_key,
             paths=paths,
             decode_tokens=args.stream_decode_tokens,
+            overwrite=args.stream_overwrite,
         )
-        aggregate_all_results(paths, args.output_json, telemetry_path=args.telemetry_json)
-        print(f"Completed streaming speed sweep for config={args.config_id}", flush=True)
+        print(f"Completed 12-point streaming speed sweep for config={args.config_id}", flush=True)
         return 0
     eff_budget = args.effective_budget if args.effective_budget > 0 else None
     if args.benchmarks:
