@@ -14,7 +14,7 @@ This document synthesizes the hardware/checkpoint inventory from [Task 1](t1_nvf
      2. **`cmp` Coarse Summary Branch**: Retrofitted **2-branch NSA + InfLLM-v2** (dropping NSA's redundant 3rd sliding-window branch because `39 / 52` layers already run RoPE `SWA-2048`), warm-started at step 0 via **unnormalized block mean-pooling** (matching Jensen's exact logit-mean bound on $\mathbb{S}^{127}(\sqrt{128})$) + learnable intra-block NoPE position embeddings $E_{\text{intra},K/V} \in \mathbb{R}^{2 \times 64 \times 128}$ + DMA-inspired V-salience intra-block weights + zero-init residual SiLU MLP, scaled to arbitrary context lengths up to `1M` tokens via a **dyadic $2^m$ pyramid** so `cmp` never exceeds `25%` of the active budget.
      3. **Exact Convex Online-LSE Partition Merge (Pre-`gate_proj`)**: Fuses `slc` and `cmp` using their exact log-sum-exp partition functions ($L_{\text{slc}}^{(h)}, L_{\text{cmp}}^{(h)}$), strict **zero double-counting** ($\log n_b^{\text{rem}}$ multiplicity weighting, $-\infty$ masking on fully selected blocks), and a learned query+gate-conditioned log-calibration $\psi_{l,h}(\tilde{q}_t^{(h)}, g_t^{(h)})$. This simultaneously prevents background leakage on sharp needles, restores the missing softmax denominator on diffuse tasks, and preserves per-head norm balance before `gate_proj → o_proj → post_attention_layernorm`.
    - **Tier-2B Conditional Blackwell Upgrade**: Local `vllm 0.28.0` ships **`sm120_fp4_mqa_logits.cuh`** (DeepSeek-V3.2 DSA NVFP4 Lightning Indexer hardcoded for `head_dim = 128`). If `H-NSAR-Fine16` + Stage 3 still trails Dense by `>2.0%` on single-token multi-needle retrieval at `4,096` tokens, we trigger a drop-in Task 9b escalation to this hardware-native FP4 indexer.
-3. **Zero-Install `py3.14` NVFP4 Execution & 3-Stage Self-Replay Engine (`14.594 GiB` VRAM)**:
+3. **Zero-Install `<PYTHON_ENV>` NVFP4 Execution & 3-Stage Self-Replay Engine (`14.594 GiB` VRAM)**:
    - Uses direct PyTorch `MuseGlimmerTextModel` backed by precompiled `vllm._custom_ops` **`CutlassNvFp4LinearKernel`** (`W4A4` MLP, `1,489 TFLOPS`) + **`MarlinNvFp4LinearKernel`** (`W4A16` Attn/LM-Head, `242.5 TFLOPS`, `0.0254 ms` `M=1` decode) + **`NVFP4NormedEmbedding`** (`721.4 MiB`) + **4,096-row chunked-dequant `torch.autograd.Function`** (`<25 MiB` transient buffer, zero BF16 weight copies).
    - Pairs with an optional **~35-line in-process `vllm 0.28.0` W4A16_NVFP4 embedding plugin** (`has_vision=False`) for high-throughput Stage-0 self-replay trajectory generation (`20M–50M` tokens, zero external datasets), followed by **Stage 1** (GQA Block-KL, zero NVFP4 backward, `~25 min`) → **Stage 2** (Layerwise post-`o_proj` + `post_attention_layernorm` MSE/Cosine, `~45 min`) → **Stage 3** (Chunked-vocab softcapped logit KL at $T_{\text{cap}} = 20.0$ + `30%` on-policy GKD rollouts, `~90 min`).
 
@@ -22,7 +22,7 @@ This document synthesizes the hardware/checkpoint inventory from [Task 1](t1_nvf
 
 ## 2. Unified Ranked Comparison of All 15 Surveyed Mature Sparse Designs
 
-All 15 mature sparse attention methods surveyed in Tasks 2 and 3 are evaluated below against `Muse-Glimmer-1.5-30B-NVFP4`'s five binding constraints: **(1) NoPE + `qk_norm(3.87)` + `gate_proj` fit**, **(2) `32Q:2KV` (`16:1` GQA) hardware/recall fit**, **(3) RTX 5090 (`sm_120`, `py3.14`) prefill + decode speed**, **(4) Self-replay alignment efficiency**, and **(5) Extreme budget fidelity across `16k → 8k → 4k → 2k` & `top 1%–2%`**.
+All 15 mature sparse attention methods surveyed in Tasks 2 and 3 are evaluated below against `Muse-Glimmer-1.5-30B-NVFP4`'s five binding constraints: **(1) NoPE + `qk_norm(3.87)` + `gate_proj` fit**, **(2) `32Q:2KV` (`16:1` GQA) hardware/recall fit**, **(3) RTX 5090 (`sm_120`, `<PYTHON_ENV>`) prefill + decode speed**, **(4) Self-replay alignment efficiency**, and **(5) Extreme budget fidelity across `16k → 8k → 4k → 2k` & `top 1%–2%`**.
 
 | Rank | Mature Method / Family | Mode & Granularity | NoPE + `qk_norm(3.87)` Fit | `32Q:2KV` (`16:1` GQA) Fit | `sm_120` Prefill + Decode Speed | Self-Replay Sample Efficiency | `16k → 8k → 4k → 2k` Fidelity | Score (/10) | Architecture Decision |
 | :---: | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
@@ -183,7 +183,7 @@ where $B_{\text{eff}}(N) = \min(N, B_{\text{cap}})$ for the fixed ladder $B_{\te
 
 ---
 
-## 5. Self-Replay Alignment Loss Design & Unified NVFP4 Runtime (`py3.14`)
+## 5. Self-Replay Alignment Loss Design & Unified NVFP4 Runtime (`<PYTHON_ENV>`)
 
 ### 5.1 Three-Stage Self-Replay Alignment Curriculum (Zero External Corpus Priority)
 
@@ -200,7 +200,7 @@ where $B_{\text{eff}}(N) = \min(N, B_{\text{cap}})$ for the fixed ladder $B_{\te
   $$\mathcal{L}_{\text{S3}} = (1 - \beta_{\text{rev}})\, D_{\text{KL}}\!\left(\mathrm{softmax}(z_{\text{cap}}^{\text{dense}}) \;\middle\|\; \mathrm{softmax}(z_{\text{cap}}^{\text{sparse}})\right) + \beta_{\text{rev}}\, D_{\text{KL}}\!\left(\mathrm{softmax}(z_{\text{cap}}^{\text{sparse}}) \;\middle\|\; \mathrm{softmax}(z_{\text{cap}}^{\text{dense}})\right),$$
   using `70%` off-policy dense trajectories ($\beta_{\text{rev}} = 0$) and `30%` on-policy student rollouts ($\beta_{\text{rev}} = 0.5$, JSD/GKD) to eliminate cross-layer error compounding and decode exposure bias. **VRAM Guard**: Stream `lm_head` + softcap + KL in **`512`-token chunks** (`413 MiB` peak FP32 logit buffer instead of `26.5 GiB` at `32k`!).
 
-### 5.2 Unified `py3.14` Module Boundaries
+### 5.2 Unified `<PYTHON_ENV>` Module Boundaries
 
 | Module Path | Responsibility | Verified `sm_120` Kernel Stack |
 | --- | --- | --- |
@@ -210,7 +210,7 @@ where $B_{\text{eff}}(N) = \min(N, B_{\text{cap}})$ for the fixed ladder $B_{\te
 | `src/muse_sparse/attention/baseline_quest_xattention.py` | Tier-1 NoPE Gate-Weighted Quest/LServe + XAttention + `Loki` diagnostic control | `top_k_page_table_transform` + `xqa` (`2*B` view) + `BlockSparseAttentionWrapper (64×64)` / `FlexAttention` |
 | `src/muse_sparse/attention/hnsar_attention.py` | Tier-2 `H-NSAR` (`AttnGate` + 2-branch `cmp` + Online-LSE Partition Merge + `Block64`/`Fine16` modes + NSA sigmoid ablation) | `BlockSparseAttentionWrapper` / `FlexAttention` (prefill & train) + `FlashInfer xqa` (decode) |
 
-> **Critical Environment Invariant**: All entrypoints prepend `/home/luoxiao/.miniconda3/envs/py3.14/bin:/usr/local/cuda/bin` to `PATH` before importing FlashInfer/Triton so `ninja` and `nvcc 13.2` resolve cleanly without `flashinfer-cubin`.
+> **Critical Environment Invariant**: All entrypoints prepend `<PYTHON_ENV>/bin:/usr/local/cuda/bin` to `PATH` before importing FlashInfer/Triton so `ninja` and `nvcc 13.2` resolve cleanly without `flashinfer-cubin`.
 
 ---
 

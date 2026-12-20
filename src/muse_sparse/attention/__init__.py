@@ -21,6 +21,8 @@ from .baseline_quest_xattention import (
     score_xattention_blocks,
 )
 from .hnsar_attention import (
+    DEFAULT_BUNDLED_HNSAR_MANIFEST,
+    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     EXPECTED_ATTNGATE_PARAMS_13_LAYERS,
     EXPECTED_CMP_PARAMS_13_LAYERS,
     EXPECTED_FUSION_PARAMS_13_LAYERS,
@@ -48,6 +50,8 @@ from .hnsar_attention import (
 
 __all__ = [
     "CalibratedQHeadParameters",
+    "DEFAULT_BUNDLED_HNSAR_MANIFEST",
+    "DEFAULT_BUNDLED_HNSAR_SAFETENSORS",
     "DecodeGranularity",
     "EXPECTED_ATTNGATE_PARAMS_13_LAYERS",
     "EXPECTED_CMP_PARAMS_13_LAYERS",

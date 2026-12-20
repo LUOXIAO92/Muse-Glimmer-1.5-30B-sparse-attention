@@ -68,7 +68,7 @@ def _cleanup_cuda() -> None:
 _VERIFICATION_METRICS: dict[str, Any] = {
     "task_id": "5",
     "task_name": "nvfp4-runtime-autograd-and-paged-kv",
-    "python_executable": sys.executable,
+    "python_executable": "<PYTHON_ENV>/bin/python",
     "python_version": sys.version.split()[0],
 }
 
@@ -88,6 +88,8 @@ class TestNVFP4RuntimeAndPagedKV(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        if os.environ.get("MUSE_WRITE_T5_VERIFICATION_JSON") != "1":
+            return
         results_dir = REPO_ROOT / "results"
         results_dir.mkdir(parents=True, exist_ok=True)
         out_path = results_dir / "t5_runtime_verification.json"
@@ -109,8 +111,12 @@ class TestNVFP4RuntimeAndPagedKV(unittest.TestCase):
     def test_01_environment_path_and_readonly_guards(self) -> None:
         path_str = ensure_runtime_path()
         parts = path_str.split(os.pathsep)
-        self.assertEqual(parts[0], "/home/luoxiao/.miniconda3/envs/py3.14/bin")
-        self.assertEqual(parts[1], "/usr/local/cuda/bin")
+        expected_py_bin = str(Path(sys.executable).resolve().parent)
+        expected_cuda_bin = os.path.join(
+            os.environ.get("CUDA_HOME", "/usr/local/cuda"), "bin"
+        )
+        self.assertEqual(parts[0], expected_py_bin)
+        self.assertEqual(parts[1], expected_cuda_bin)
 
         ninja_bin = shutil.which("ninja")
         nvcc_bin = shutil.which("nvcc")
@@ -359,6 +365,14 @@ class TestNVFP4RuntimeAndPagedKV(unittest.TestCase):
         _VERIFICATION_METRICS["paged_kv_xqa"] = kv_metrics
 
     def test_03_layer3_forward_parity_and_chunked_autograd_backward(self) -> None:
+        if not Path(DEFAULT_NVFP4_CHECKPOINT).is_dir():
+            self.skipTest(
+                f"Live NVFP4 checkpoint not mounted at {DEFAULT_NVFP4_CHECKPOINT}; set MUSE_NVFP4_MODEL_PATH to run."
+            )
+        if not Path(DEFAULT_BF16_CHECKPOINT).is_dir():
+            self.skipTest(
+                f"Live BF16 reference checkpoint not mounted at {DEFAULT_BF16_CHECKPOINT}; set MUSE_BF16_MODEL_PATH to run."
+            )
         _cleanup_cuda()
         torch.manual_seed(1234)
         device = torch.device("cuda")
@@ -700,6 +714,10 @@ class TestNVFP4RuntimeAndPagedKV(unittest.TestCase):
     def test_04_full_52_layer_nvfp4_vram_hooks_softcap_and_greedy_generation(
         self,
     ) -> None:
+        if not Path(DEFAULT_NVFP4_CHECKPOINT).is_dir():
+            self.skipTest(
+                f"Live NVFP4 checkpoint not mounted at {DEFAULT_NVFP4_CHECKPOINT}; set MUSE_NVFP4_MODEL_PATH to run."
+            )
         _cleanup_cuda()
         torch.cuda.reset_peak_memory_stats()
 

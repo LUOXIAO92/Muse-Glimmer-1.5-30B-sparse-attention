@@ -1,6 +1,6 @@
 """13-Layer Global NoPE Empirical Profiler, `832`-Scalar Calibrator, & Tier-1 Pareto Benchmark.
 
-Executes Task 7 for ``Muse-Glimmer-1.5-30B-NVFP4`` on RTX 5090 (`sm_120`, `py3.14`):
+Executes Task 7 for ``Muse-Glimmer-1.5-30B-NVFP4`` on RTX 5090 (`sm_120`, `<PYTHON_ENV>`):
 
 1. **13-Layer Global NoPE Empirical Profiling (`l in {3, 7, 11, ..., 51}`)**:
    - Measures per-layer (`13`), per-Q-head (`32`), per-KV-group (`2`), and per-family (`4`)
@@ -43,6 +43,7 @@ from typing import Any, Literal
 
 from ..runtime.env import (
     DEFAULT_NVFP4_CHECKPOINT,
+    DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
@@ -85,9 +86,7 @@ from .long_context_suite import (
     load_held_out_eval_shard,
 )
 
-DEFAULT_SHARED_CHECKPOINTS_DIR = Path(
-    "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints"
-)
+DEFAULT_SHARED_CHECKPOINTS_DIR = DEFAULT_SPARSE_CACHE_DIR / "checkpoints"
 DEFAULT_LOKI_PCA_CACHE_PATH = DEFAULT_SHARED_CHECKPOINTS_DIR / "t7_loki_pca_d32.pt"
 THEORETICAL_QKNORM_LOGIT_BOUND: float = 3.87 * math.sqrt(128.0)  # 43.78405189107102
 

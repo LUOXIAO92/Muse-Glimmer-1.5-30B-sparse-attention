@@ -22,14 +22,14 @@ We trained, aligned, and evaluated **`H-NSAR` (Hierarchical NoPE Sparse-Attentio
 
 ## 2. Persistent Router Checkpoints & Reproducibility Inventory
 
-All binary router weights are stored outside the git worktree in `/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/` (`0` `.pt`/`.safetensors` files tracked in Git):
+All binary router weights are stored outside the git worktree in `<SPARSE_CACHE_DIR>/checkpoints/` (`0` `.pt`/`.safetensors` files tracked in Git):
 
 | Checkpoint Key | Absolute Path | Parameters | Size (`MiB`) | Fusion Mode | SHA-256 |
 | :--- | :--- | ---: | ---: | :--- | :--- |
-| `stage1_hnsar_routers` | `/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage1_hnsar_routers.pt` | `6,287,840` | `24.039` | `online_lse` | `2439c6e7a611a955b8b6b003a901e9098d7ae44921e7a186faad3b41f74a5687` |
-| `stage2_online_lse_routers` | `/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage2_online_lse_routers.pt` | `6,287,840` | `24.043` | `online_lse` | `3da6368b9a063dc2625a99c7c62908b51ddb5703a6d304150ad92ecf3ad5580c` |
-| `stage2_nsa_sigmoid_routers` | `/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage2_nsa_sigmoid_routers.pt` | `6,394,336` | `24.453` | `nsa_sigmoid` | `749aaca793b089fce465050b2ec0982b38f4c3aeebb1f5bf6696f7e3bd57267f` |
-| `stage3_hnsar_final` | `/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage3_hnsar_final.pt` | `6,287,840` | `24.045` | `online_lse` | `e3aae6e07ca8a4f413da1652dc427d7eb4ebb78376394eea399d533c969a9438` |
+| `stage1_hnsar_routers` | `<SPARSE_CACHE_DIR>/checkpoints/stage1_hnsar_routers.pt` | `6,287,840` | `24.039` | `online_lse` | `2439c6e7a611a955b8b6b003a901e9098d7ae44921e7a186faad3b41f74a5687` |
+| `stage2_online_lse_routers` | `<SPARSE_CACHE_DIR>/checkpoints/stage2_online_lse_routers.pt` | `6,287,840` | `24.043` | `online_lse` | `3da6368b9a063dc2625a99c7c62908b51ddb5703a6d304150ad92ecf3ad5580c` |
+| `stage2_nsa_sigmoid_routers` | `<SPARSE_CACHE_DIR>/checkpoints/stage2_nsa_sigmoid_routers.pt` | `6,394,336` | `24.453` | `nsa_sigmoid` | `749aaca793b089fce465050b2ec0982b38f4c3aeebb1f5bf6696f7e3bd57267f` |
+| `stage3_hnsar_final` | `<SPARSE_CACHE_DIR>/checkpoints/stage3_hnsar_final.pt` | `6,287,840` | `24.045` | `online_lse` | `e3aae6e07ca8a4f413da1652dc427d7eb4ebb78376394eea399d533c969a9438` |
 
 ---
 
@@ -137,4 +137,4 @@ We evaluated multi-needle retrieval under **two** complementary protocols across
 ### Architectural Interpretation & Recommendation for Task 10
 - **At `B >= 4,096` under standard block-aligned chunked prefill + `H-NSAR-Fine16` decode (`stage3_eval`)**: `H-NSAR` already achieves **`100.0%` `8-needle` and `100.0%` `3-hop` recall (`0.0%` gap vs Dense)** while cutting Softcapped Logit KL by **`-14.04%` to `-42.04%`** vs Task 7 Tier-1.
 - **Why the Single-Token `p_len - 1` Stress Matrix (`escalation_triggered: true` in `results/t9_hnsar_alignment_metrics.json`) Pinpoints the Exact `P = 16` Boundary**: When `suite._greedy_decode_from_prompt` splits the final 64-token prompt block at `p_len - 1` (`15,999` / `32,383`), the final prefill token (`"-"`, right after `"VAL"`) must retrieve all **8** disjoint hex needles simultaneously via a single `P = 16` page-bounding step (`16` tokens/page bounding box dilution across `8` targets; `1-needle`, `4-needle`, and `3-hop` remain `100%` matched with Dense). Likewise, at extreme **`B = 2,048`** (`1,280` dynamic `slc` tokens = `80` pages), both Tier-1 (`81.25%`) and `H-NSAR-Fine16` (`81.25%`) hit the `P = 16` page-bounding ceiling on `16k 8-needle` (`62.5%`).
-- **Local Kernel Availability**: `/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh` is confirmed present on this Blackwell SM120 workstation (`local_dsa_kernel_present: true`). If `100%` single-token `8-needle` recall at `B = 2,048` (or under unaligned 1-token prompt splits) is required before final Pareto lock-in, Task 9B (`DSA` FP4 token-level indexer) can target that exact `< 2k` single-token `8-needle` tail; otherwise, `stage3_hnsar_final.pt` (`sha256=e3aae6e07ca8...`) is ready immediately for Task 10's NVFP4 KV cache + kernel Pareto sweep across `16k -> 4k -> 2k`.
+- **Local Kernel Availability**: `<PYTHON_ENV>/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh` is confirmed present on this Blackwell SM120 workstation (`local_dsa_kernel_present: true`). If `100%` single-token `8-needle` recall at `B = 2,048` (or under unaligned 1-token prompt splits) is required before final Pareto lock-in, Task 9B (`DSA` FP4 token-level indexer) can target that exact `< 2k` single-token `8-needle` tail; otherwise, `stage3_hnsar_final.pt` (`sha256=e3aae6e07ca8...`) is ready immediately for Task 10's NVFP4 KV cache + kernel Pareto sweep across `16k -> 4k -> 2k`.

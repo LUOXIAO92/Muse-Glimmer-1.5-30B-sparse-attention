@@ -4,8 +4,8 @@
   "task_name": "trainable-sparse-and-nvfp4-runtime-survey",
   "timestamp": "2026-12-20T04:52:00+09:00",
   "target_model": {
-    "checkpoint_path": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B-NVFP4",
-    "reference_bf16_path": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B",
+    "checkpoint_path": "/models/Muse-Glimmer-1.5-30B-NVFP4",
+    "reference_bf16_path": "/models/Muse-Glimmer-1.5-30B",
     "target_layers": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51],
     "num_global_nope_layers": 13,
     "num_local_swa_layers": 39,
@@ -125,7 +125,7 @@
         }
       ],
       "official_repo": "https://github.com/deepseek-ai/DeepGEMM",
-      "local_kernel_path": "/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh",
+      "local_kernel_path": "<PYTHON_ENV>/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh",
       "routing_granularity": "Token-level FP4 MQA ReLU scores pooled to 64-token KV pages per KV head",
       "mechanism_summary": "Computes I_{t,s} = sum_{j=1}^{H_I} w_{t,j} ReLU(q_{t,j}^I . k_s^I) in NVFP4 using Blackwell mma.sync m16n8k64 Tensor Cores (head_dim=128), trained via frozen-backbone dense attention L1-normalized KL warmup before activating top-k page selection.",
       "nope_32q2kv_adaptation": "Directly matches Muse-Glimmer's head_dim=128 and 2 KV heads (one MQA indexer per KV group of 16 Q heads); NoPE removes need for partial-RoPE indexer splitting.",
@@ -237,10 +237,10 @@
   "nvfp4_backends": [
     {
       "id": "pytorch_vllm_ops_hybrid_recommended",
-      "name": "Direct PyTorch MuseGlimmerTextModel + vLLM Precompiled CUTLASS W4A4 / Marlin W4A16 Kernels (`py3.14`)",
-      "environment": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+      "name": "Direct PyTorch MuseGlimmerTextModel + vLLM Precompiled CUTLASS W4A4 / Marlin W4A16 Kernels (`<PYTHON_ENV>`)",
+      "environment": "python3",
       "installed_and_verified": true,
-      "extra_installs_required": "None (requires PATH to include /home/luoxiao/.miniconda3/envs/py3.14/bin and /usr/local/cuda/bin only if JIT-compiling FlashInfer kernels; CutlassNvFp4LinearKernel and MarlinNvFp4LinearKernel are precompiled)",
+      "extra_installs_required": "None (requires PATH to include <PYTHON_ENV>/bin and /usr/local/cuda/bin only if JIT-compiling FlashInfer kernels; CutlassNvFp4LinearKernel and MarlinNvFp4LinearKernel are precompiled)",
       "kernel_dispatch": {
         "embed_tokens": "Custom NVFP4NormedEmbedding (F.embedding on uint8 [202048, 3328] + fp8 [202048, 416], row-only LUT dequant -> weightless RMSNorm; 721.4 MiB VRAM, 1.68 ms at 1x4096)",
         "text_attn_and_lm_head_w4a16": "MarlinNvFp4LinearKernel (W4A16, cos=0.999998 vs exact dequant, 242.5 TFLOPS prefill at M=2048, 0.0254 ms decode at M=1)",
@@ -260,10 +260,10 @@
     },
     {
       "id": "vllm_0_28_0_inprocess_patched",
-      "name": "vLLM 0.28.0 Engine with In-Process Text-Only W4A16_NVFP4 Embedding Plugin (`py3.14`)",
-      "environment": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+      "name": "vLLM 0.28.0 Engine with In-Process Text-Only W4A16_NVFP4 Embedding Plugin (`<PYTHON_ENV>`)",
+      "environment": "python3",
       "installed_and_verified": true,
-      "extra_installs_required": "None for BF16 KV cache (requires PATH with py3.14/bin for ninja JIT); optional `flashinfer-cubin` only if enabling `--kv-cache-dtype nvfp4_swa_fp8`",
+      "extra_installs_required": "None for BF16 KV cache (requires PATH with <PYTHON_ENV>/bin for ninja JIT); optional `flashinfer-cubin` only if enabling `--kv-cache-dtype nvfp4_swa_fp8`",
       "stock_gaps_identified": [
         "`MuseGlimmerModel.embed_tokens` in `vllm/model_executor/models/muse_glimmer.py:L1338` omits `quant_config` and `ModelOptMixedPrecisionConfig.get_quant_method` lacks a `VocabParallelEmbedding` branch for `W4A16_NVFP4` (upstream PR #75696 delta)",
         "`MuseGlimmerVisionEncoder` uses unquantized `nn.Linear` instead of quantized `LinearBase` for `MXFP8`/`W4A16_NVFP4` vision weights (bypassed cleanly by setting `has_vision=False` for text-only self-replay)"
@@ -275,7 +275,7 @@
     {
       "id": "transformers_5_16_1_stock_nvfp4",
       "name": "Stock HuggingFace Transformers 5.16.1 (`NVFP4HfQuantizer`)",
-      "environment": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+      "environment": "python3",
       "installed_and_verified": false,
       "blocking_reasons": [
         "`quantizer_nvfp4.py:L50` raises `ValueError('Loading pre-quantized NVFP4 checkpoints is not supported yet.')`",
@@ -296,7 +296,7 @@
         "Requires external git fork PR #59492 build",
         "Inference-only serving engine without autograd support for sparse router training"
       ],
-      "self_replay_generation_support": "High potential if installed later (supports DFlash-2 NVFP4 16-token speculative decoding), but adds unnecessary external build risk vs local `py3.14` stack.",
+      "self_replay_generation_support": "High potential if installed later (supports DFlash-2 NVFP4 16-token speculative decoding), but adds unnecessary external build risk vs local `<PYTHON_ENV>` stack.",
       "global_nope_hooking_and_autograd": "No (inference-only).",
       "recommendation": "SKIP unless multi-session HTTP serving with DFlash-2 speculative decoding is explicitly requested later."
     },

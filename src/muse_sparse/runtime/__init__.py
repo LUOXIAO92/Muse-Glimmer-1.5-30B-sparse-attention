@@ -2,12 +2,18 @@
 
 from .env import (
     DEFAULT_BF16_CHECKPOINT,
+    DEFAULT_BF16_MODEL_PATH,
+    DEFAULT_BUNDLED_HNSAR_MANIFEST,
+    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     DEFAULT_NVFP4_CHECKPOINT,
+    DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
     ensure_runtime_path,
+    get_sparse_cache_dir,
     resolve_readonly_checkpoint_dir,
+    resolve_sparse_cache_path,
 )
 from .nvfp4_linear import (
     FrozenNVFP4Linear,
@@ -42,9 +48,13 @@ from .vllm_replay_plugin import (
 
 __all__ = [
     "DEFAULT_BF16_CHECKPOINT",
+    "DEFAULT_BF16_MODEL_PATH",
+    "DEFAULT_BUNDLED_HNSAR_MANIFEST",
+    "DEFAULT_BUNDLED_HNSAR_SAFETENSORS",
     "DEFAULT_FINAL_LOGIT_SOFTCAPPING",
     "DEFAULT_NVFP4_CHECKPOINT",
     "DEFAULT_OUTPUT_MULTIPLIER",
+    "DEFAULT_SPARSE_CACHE_DIR",
     "DEFAULT_VLLM_GPU_MEMORY_UTILIZATION",
     "FrozenNVFP4Linear",
     "GLOBAL_NOPE_LAYER_INDICES",
@@ -63,6 +73,7 @@ __all__ = [
     "chunked_softcapped_lm_head",
     "dequantize_nvfp4_weight",
     "ensure_runtime_path",
+    "get_sparse_cache_dir",
     "load_single_bf16_reference_decoder_layer",
     "load_single_dequant_reference_decoder_layer",
     "load_single_nvfp4_decoder_layer",
@@ -70,6 +81,7 @@ __all__ = [
     "load_tokenizer",
     "register_vllm_nvfp4_replay_plugin",
     "resolve_readonly_checkpoint_dir",
+    "resolve_sparse_cache_path",
     "sample_top_k_top_p",
     "unswizzle_cutlass_blockscale_rows",
 ]

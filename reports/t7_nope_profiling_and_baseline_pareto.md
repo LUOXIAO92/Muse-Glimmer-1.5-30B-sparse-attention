@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-We conducted a comprehensive empirical dissection of the **13 Global NoPE (`32Q:2KV`, `16:1` GQA, `rope_theta = 0`, `qk_norm = 3.87`, `gate_proj`) layers** (`l ∈ {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51}`) of `Muse-Glimmer-1.5-30B-NVFP4` on RTX 5090 (`sm_120`, `py3.14`) using Task 6's 100% self-replay trajectory corpus, and implemented + benchmarked the **Tier-1 Mature Baseline (`NoPE Gate-Weighted Quest/LServe P=16 + XAttention B=64`)** alongside **Self-Replay Calibrated Tier-1 (`832` scalars)** and **Loki (`d=32` NoPE Key PCA, zero-SGD control)** across `[16384, 8192, 4096, 2048]` and fractional `[top 2%, top 1%]` budgets on the strictly disjoint held-out evaluation suite (`16k, 32k, 64k, 128k`).
+We conducted a comprehensive empirical dissection of the **13 Global NoPE (`32Q:2KV`, `16:1` GQA, `rope_theta = 0`, `qk_norm = 3.87`, `gate_proj`) layers** (`l ∈ {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51}`) of `Muse-Glimmer-1.5-30B-NVFP4` on RTX 5090 (`sm_120`, `<PYTHON_ENV>`) using Task 6's 100% self-replay trajectory corpus, and implemented + benchmarked the **Tier-1 Mature Baseline (`NoPE Gate-Weighted Quest/LServe P=16 + XAttention B=64`)** alongside **Self-Replay Calibrated Tier-1 (`832` scalars)** and **Loki (`d=32` NoPE Key PCA, zero-SGD control)** across `[16384, 8192, 4096, 2048]` and fractional `[top 2%, top 1%]` budgets on the strictly disjoint held-out evaluation suite (`16k, 32k, 64k, 128k`).
 
 ### Headline Empirical Findings
 

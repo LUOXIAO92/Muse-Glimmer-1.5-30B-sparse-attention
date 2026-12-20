@@ -36,6 +36,7 @@ from muse_sparse.replay.generate_trajectories import (  # noqa: E402
     _make_deterministic_needles,
     compute_file_sha256,
 )
+from muse_sparse.runtime.env import resolve_sparse_cache_path  # noqa: E402
 from muse_sparse.runtime.vllm_replay_plugin import (  # noqa: E402
     MAX_SAFE_GPU_MEMORY_UTILIZATION,
     SelfReplayEngine,
@@ -204,12 +205,20 @@ class TestSelfReplayAndEvalSuite(unittest.TestCase):
         self.assertGreaterEqual(m["total_tokens"], 1_000_000)
         self.assertEqual(len(m["families"]), 4)
         self.assertEqual(m["held_out_eval"]["train_eval_sequence_overlap"], 0)
-        self.assertIn("/shared_cache/replay_cache", m["shared_cache_dir"])
+        self.assertTrue(
+            str(m["shared_cache_dir"]).endswith("/replay_cache"),
+            f"Unexpected shared_cache_dir in manifest: {m['shared_cache_dir']}",
+        )
+        for sh in m["shards"]:
+            self.assertEqual(len(str(sh["sha256"])), 64)
 
         first_shard = m["shards"][0]
-        self.assertTrue(Path(first_shard["path"]).is_file())
+        resolved_first_shard = resolve_sparse_cache_path(first_shard["path"])
+        if not resolved_first_shard.is_file():
+            return
+
         self.assertEqual(
-            compute_file_sha256(first_shard["path"]), first_shard["sha256"]
+            compute_file_sha256(resolved_first_shard), first_shard["sha256"]
         )
 
         ds = SelfReplayShardDataset(

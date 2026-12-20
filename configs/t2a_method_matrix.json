@@ -5,7 +5,7 @@
   "survey_timestamp": "2026-12-20T04:52:00+09:00",
   "target_architecture_invariants": {
     "model": "Muse-Glimmer-1.5-30B-NVFP4",
-    "source_file_inspected": "/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/transformers/models/muse_glimmer/modeling_muse_glimmer.py",
+    "source_file_inspected": "<PYTHON_ENV>/lib/python3.14/site-packages/transformers/models/muse_glimmer/modeling_muse_glimmer.py",
     "total_text_layers": 52,
     "intact_swa_layers": {
       "count": 39,
@@ -42,9 +42,9 @@
     }
   },
   "sm120_py314_kernel_verification": {
-    "environment": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+    "environment": "python3",
     "gpu": "NVIDIA GeForce RTX 5090 (sm_120)",
-    "jit_path_requirement": "Prepend /home/luoxiao/.miniconda3/envs/py3.14/bin (ninja) and /usr/local/cuda/bin (nvcc 13.2) to PATH for FlashInfer JIT when flashinfer-cubin is not installed",
+    "jit_path_requirement": "Prepend <PYTHON_ENV>/bin (ninja) and /usr/local/cuda/bin (nvcc 13.2) to PATH for FlashInfer JIT when flashinfer-cubin is not installed",
     "verified_kernels": [
       {
         "kernel": "flashinfer.top_k_page_table_transform",
@@ -314,7 +314,7 @@
         "recommended_prefill_kernel": "Use XAttention + FlexAttention / FlashInfer BSR instead of custom Vertical-Slash PIT Triton kernels",
         "recommended_decode_kernel": "None natively (delegates to Quest/SnapKV)",
         "known_kernel_gotchas": [
-          "minference package is not installed in py3.14.",
+          "minference package is not installed in <PYTHON_ENV>.",
           "Per-Q-head irregular gather defeats 16:1 GQA TensorCore packing on sm_120."
         ]
       },
@@ -356,7 +356,7 @@
       },
       "sm120_py314_kernel_mapping": {
         "direct_reuse_ready": false,
-        "recommended_prefill_kernel": "Not installed in py3.14; custom C++/CUDA kernels require compilation and lack sm_120 GQA FP4 sparse integration",
+        "recommended_prefill_kernel": "Not installed in <PYTHON_ENV>; custom C++/CUDA kernels require compilation and lack sm_120 GQA FP4 sparse integration",
         "recommended_decode_kernel": "None",
         "known_kernel_gotchas": [
           "flashinfer.nvfp4_attention_sm120 enforces q.shape == k.shape == v.shape (MHA only) and is dense-only.",

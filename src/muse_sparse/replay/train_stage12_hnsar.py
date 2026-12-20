@@ -41,7 +41,10 @@ from pathlib import Path
 from typing import Any
 
 from ..runtime.env import (
+    DEFAULT_BUNDLED_HNSAR_MANIFEST,
+    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     DEFAULT_NVFP4_CHECKPOINT,
+    DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
     ensure_runtime_path,
@@ -70,9 +73,7 @@ from ..attention.hnsar_attention import (
 from ..replay import DEFAULT_MANIFEST_PATH, SelfReplayShardDataset, compute_file_sha256
 from ..runtime.nvfp4_model import MuseGlimmerNVFP4CausalLM
 
-DEFAULT_PERSISTENT_CHECKPOINT_DIR = Path(
-    "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints"
-)
+DEFAULT_PERSISTENT_CHECKPOINT_DIR = DEFAULT_SPARSE_CACHE_DIR / "checkpoints"
 DEFAULT_CALIBRATED_QHEAD_JSON = Path("configs/calibrated_qhead_weights.json")
 
 
@@ -145,28 +146,109 @@ def save_hnsar_router_checkpoint(
 
 
 def load_hnsar_router_checkpoint(
-    checkpoint_path: str | Path,
+    checkpoint_path: str | Path = DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     fusion_mode: FusionMode | None = None,
     config_overrides: Mapping[str, Any] | None = None,
     device: str | torch.device = "cuda",
     strict: bool = True,
 ) -> tuple[nn.ModuleDict, dict[str, Any]]:
-    """Load a persisted 13-layer ``HNSARCore`` checkpoint with ``weights_only=True``."""
+    """Load a persisted 13-layer ``HNSARCore`` checkpoint (``.safetensors`` or ``.pt``)."""
     path = Path(checkpoint_path)
     if not path.is_file():
         raise FileNotFoundError(f"H-NSAR router checkpoint not found: {path}")
+
+    if path.suffix.lower() == ".safetensors":
+        from safetensors import safe_open
+
+        raw_sd: dict[str, torch.Tensor] = {}
+        header_meta: dict[str, str] = {}
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            if f.metadata() is not None:
+                header_meta = dict(f.metadata())
+            for k in f.keys():
+                raw_sd[k] = f.get_tensor(k)
+
+        manifest_meta: dict[str, Any] = {}
+        sibling_manifest = path.with_name("router_manifest.json")
+        if sibling_manifest.is_file():
+            with open(sibling_manifest, "r", encoding="utf-8") as mf:
+                manifest_meta = json.load(mf)
+        elif DEFAULT_BUNDLED_HNSAR_MANIFEST.is_file() and (
+            path.resolve() == DEFAULT_BUNDLED_HNSAR_SAFETENSORS.resolve()
+        ):
+            with open(DEFAULT_BUNDLED_HNSAR_MANIFEST, "r", encoding="utf-8") as mf:
+                manifest_meta = json.load(mf)
+
+        default_fusion = str(
+            manifest_meta.get(
+                "fusion_mode", header_meta.get("fusion_mode", "online_lse")
+            )
+        )
+        resolved_fusion = (
+            fusion_mode if fusion_mode is not None else default_fusion  # type: ignore[assignment]
+        )
+        cfg_kwargs: dict[str, Any] = {"fusion_mode": resolved_fusion}
+        if config_overrides is not None:
+            cfg_kwargs.update(config_overrides)
+        cfg = HNSARConfig(**cfg_kwargs)
+        cores = build_13_layer_hnsar_cores(config=cfg, device=device)
+
+        # Cast BF16 storage tensors back to each parameter's runtime dtype (FP32) for bit-exact parity:
+        target_dtypes = {k: v.dtype for k, v in cores.state_dict().items()}
+        cast_sd = {
+            k: v.to(dtype=target_dtypes.get(k, cfg.param_dtype))
+            for k, v in raw_sd.items()
+        }
+        cores.load_state_dict(cast_sd, strict=strict)
+
+        total_params = sum(int(t.numel()) for t in cast_sd.values())
+        payload: dict[str, Any] = {
+            "schema_version": str(
+                manifest_meta.get(
+                    "schema_version", header_meta.get("schema_version", "1.0")
+                )
+            ),
+            "stage": str(
+                manifest_meta.get(
+                    "stage",
+                    header_meta.get("stage", "stage3_e2e_softcapped_kl_and_gkd"),
+                )
+            ),
+            "fusion_mode": str(resolved_fusion),
+            "fine16_budget_threshold": int(
+                manifest_meta.get(
+                    "fine16_budget_threshold",
+                    header_meta.get("fine16_budget_threshold", 8192),
+                )
+            ),
+            "global_layer_indices": list(
+                manifest_meta.get(
+                    "global_layer_indices", list(GLOBAL_NOPE_LAYER_INDICES)
+                )
+            ),
+            "num_parameters": int(total_params),
+            "state_dict": cast_sd,
+            "metadata": manifest_meta,
+        }
+        return cores, payload
+
     payload = torch.load(str(path), map_location="cpu", weights_only=True)
-    resolved_fusion: FusionMode = (
+    resolved_fusion = (
         fusion_mode
         if fusion_mode is not None
         else str(payload.get("fusion_mode", "online_lse"))  # type: ignore[assignment]
     )
-    cfg_kwargs: dict[str, Any] = {"fusion_mode": resolved_fusion}
+    cfg_kwargs = {"fusion_mode": resolved_fusion}
     if config_overrides is not None:
         cfg_kwargs.update(config_overrides)
     cfg = HNSARConfig(**cfg_kwargs)
     cores = build_13_layer_hnsar_cores(config=cfg, device=device)
-    cores.load_state_dict(payload["state_dict"], strict=strict)
+    target_dtypes = {k: v.dtype for k, v in cores.state_dict().items()}
+    cast_sd = {
+        k: v.to(dtype=target_dtypes.get(k, cfg.param_dtype))
+        for k, v in payload["state_dict"].items()
+    }
+    cores.load_state_dict(cast_sd, strict=strict)
     return cores, payload
 
 

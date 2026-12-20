@@ -304,12 +304,16 @@ class TestFinalParetoAndNVFP4Suite(unittest.TestCase):
             del cg, cg_t1, h_fn, t1_fn, sess, core
 
     def test_04_readonly_checkpoints_and_deliverable_schema_when_present(self) -> None:
-        s_nv = snapshot_readonly_checkpoint(DEFAULT_NVFP4_CHECKPOINT)
-        s_bf = snapshot_readonly_checkpoint(DEFAULT_BF16_CHECKPOINT)
-        rep = verify_readonly_checkpoints(s_nv, s_bf)
-        self.assertTrue(rep["verified"])
-        self.assertTrue(rep["nvfp4_primary"]["matches_task1_inventory"])
-        self.assertTrue(rep["bf16_reference"]["matches_task1_inventory"])
+        if (
+            Path(DEFAULT_NVFP4_CHECKPOINT).is_dir()
+            and Path(DEFAULT_BF16_CHECKPOINT).is_dir()
+        ):
+            s_nv = snapshot_readonly_checkpoint(DEFAULT_NVFP4_CHECKPOINT)
+            s_bf = snapshot_readonly_checkpoint(DEFAULT_BF16_CHECKPOINT)
+            rep = verify_readonly_checkpoints(s_nv, s_bf)
+            self.assertTrue(rep["verified"])
+            self.assertTrue(rep["nvfp4_primary"]["matches_task1_inventory"])
+            self.assertTrue(rep["bf16_reference"]["matches_task1_inventory"])
 
         # Synthetic assembly smoke test:
         dummy_summ = {

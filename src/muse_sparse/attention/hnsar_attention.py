@@ -40,7 +40,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ..runtime.env import GLOBAL_NOPE_LAYER_INDICES, ensure_runtime_path
+from ..runtime.env import (
+    DEFAULT_BUNDLED_HNSAR_MANIFEST,
+    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
+    GLOBAL_NOPE_LAYER_INDICES,
+    ensure_runtime_path,
+)
 
 ensure_runtime_path()
 

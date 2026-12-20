@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-We investigated, designed (by surveying 15 mature sparse-attention mechanisms and adapting the best-fitting building blocks), implemented, aligned via **100% self-replay trajectories**, and benchmarked a two-tier sparse-attention transformation for Meta's **`Muse-Glimmer-1.5-30B-NVFP4`** (`30.5B` parameters, `52` text layers = `39` untouched `SWA-2048` RoPE layers + **`13` Global NoPE `32Q:2KV` `16:1` GQA gated-attention layers**) on a single **`32.6 GiB` NVIDIA GeForce RTX 5090 (`sm_120` Blackwell, `py3.14`)**.
+We investigated, designed (by surveying 15 mature sparse-attention mechanisms and adapting the best-fitting building blocks), implemented, aligned via **100% self-replay trajectories**, and benchmarked a two-tier sparse-attention transformation for Meta's **`Muse-Glimmer-1.5-30B-NVFP4`** (`30.5B` parameters, `52` text layers = `39` untouched `SWA-2048` RoPE layers + **`13` Global NoPE `32Q:2KV` `16:1` GQA gated-attention layers**) on a single **`32.6 GiB` NVIDIA GeForce RTX 5090 (`sm_120` Blackwell, `<PYTHON_ENV>`)**.
 
 ### Headline Scientific & Systems Achievements
 
@@ -224,13 +224,19 @@ Measured on RTX 5090 (`14.594 GiB` NVFP4 weights + `78 MiB` 39-layer `DynamicSli
 | **2. Literature Survey & Mature Sparse Attention Reuse First** | **VERIFIED** | 15 methods surveyed & ranked in Tasks 2–4 (`reports/t2a_*.md`, `reports/t2b_*.md`, `reports/t3_synthesis_and_design_decision.md`); reused `Quest`, `LServe`, `XAttention`, `SeerAttention-R`, `NSA/InfLLM-v2`, and `Loki` over FlashInfer `xqa` & `BSR`. |
 | **3. 100% Self-Replay Data Priority (`Zero External Training Corpora`)** | **VERIFIED** | `3.77M` tokens (`2.29M` train + `1.47M` disjoint eval, `0` SHA-256 overlap) generated exclusively by frozen `Muse-Glimmer-1.5-30B-NVFP4` (`configs/self_replay_manifest.json`). |
 | **4. Extreme Budgets (`top 1%–2%`, `16k → 8k → 4k → 2k`) & Both `BF16` / `NVFP4` Global KV** | **VERIFIED** | Complete 12-case monotonic Pareto matrix + `32k → 256k → 1M` scaling in `results/t10_final_pareto_metrics.json`. |
-| **5. Read-Only Base Models & Zero Binary Weights/Caches in Git** | **VERIFIED** | `readonly_checkpoint_verification.verified == true` (`NVFP4`: `17,401,429,896` safetensor bytes, `5` shards, `config_sha256=9d394661...`; `BF16`: `59,553,253,376` index bytes, `12` shards, `config_sha256=31b40c16...`, `0` mtime changes); all `.pt` router weights & shards reside in `/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/`. |
+| **5. Read-Only Base Models & Portable Bundled BF16 Router Weights** | **VERIFIED** | `readonly_checkpoint_verification.verified == true` (`NVFP4`: `17,401,429,896` safetensor bytes, `5` shards, `config_sha256=9d394661...`; `BF16`: `59,553,253,376` index bytes, `12` shards, `config_sha256=31b40c16...`, `0` mtime changes); bulky `.pt` training shards reside outside Git in `<SPARSE_CACHE_DIR>/`, while the aligned Stage-3 `H-NSAR` routers (`6,287,840` params) ship as a zero-pickle `12.008 MiB` `BF16` bundle at `weights/hnsar_stage3_routers_bf16.safetensors`. |
 
-### 7.2 Exact CLI Reproduction Commands (`py3.14` on RTX 5090 `sm_120`)
+### 7.2 Exact CLI Reproduction Commands (`<PYTHON_ENV>` on RTX 5090 `sm_120`)
 
 ```bash
-# 1. Fast (<25s, <=2.0 GiB VRAM, strictly read-only) unit & deliverable verification suite:
-PYTHONPATH=src /home/luoxiao/.miniconda3/envs/py3.14/bin/python -m unittest \
+# Optional environment overrides (defaults shown):
+export MUSE_NVFP4_MODEL_PATH="/models/Muse-Glimmer-1.5-30B-NVFP4"
+export MUSE_BF16_MODEL_PATH="/models/Muse-Glimmer-1.5-30B"
+export MUSE_SPARSE_CACHE_DIR="./shared_cache"
+
+# 1. Fast (<25s, <=2.0 GiB VRAM, strictly read-only) unit, router-bundle, & zero-leak hygiene suite:
+PYTHONPATH=src python3 -m unittest \
+  tests/test_public_release_hygiene.py \
   tests/test_self_replay_and_eval_suite.py \
   tests/test_tier1_baseline_and_profile.py \
   tests/test_hnsar_budget_and_fusion.py \
@@ -238,21 +244,21 @@ PYTHONPATH=src /home/luoxiao/.miniconda3/envs/py3.14/bin/python -m unittest \
   tests/test_final_pareto_suite.py
 
 # 2. Verify read-only base model checkpoints (Muse-Glimmer-1.5-30B-NVFP4 & BF16):
-PYTHONPATH=src /home/luoxiao/.miniconda3/envs/py3.14/bin/python \
+PYTHONPATH=src python3 \
   -m muse_sparse.eval.benchmark_pareto_suite --verify-readonly-only
 
 # 3. Reproduce Stage 0 self-replay corpus, Stage 1-2 warmup/ablation, and Stage 3 E2E GKD alignment:
-PYTHONPATH=src /home/luoxiao/.miniconda3/envs/py3.14/bin/python -m muse_sparse.replay.generate_trajectories
-PYTHONPATH=src /home/luoxiao/.miniconda3/envs/py3.14/bin/python -m muse_sparse.eval.profile_global_nope
-PYTHONPATH=src /home/luoxiao/.miniconda3/envs/py3.14/bin/python -m muse_sparse.replay.train_stage12_hnsar
-PYTHONPATH=src /home/luoxiao/.miniconda3/envs/py3.14/bin/python -m muse_sparse.replay.train_stage3_e2e_gkd
+PYTHONPATH=src python3 -m muse_sparse.replay.generate_trajectories
+PYTHONPATH=src python3 -m muse_sparse.eval.profile_global_nope
+PYTHONPATH=src python3 -m muse_sparse.replay.train_stage12_hnsar
+PYTHONPATH=src python3 -m muse_sparse.replay.train_stage3_e2e_gkd
 
 # 4. Run full Task 10 Final Pareto (BF16 & NVFP4 Global KV) + RTX 5090 32k->256k->1M Scaling Suite:
-PYTHONPATH=src /home/luoxiao/.miniconda3/envs/py3.14/bin/python \
+PYTHONPATH=src python3 \
   -m muse_sparse.eval.benchmark_pareto_suite \
   --output-json results/t10_final_pareto_metrics.json
 
 # 5. Task 10 schema & deliverable completion assertion:
-/home/luoxiao/.miniconda3/envs/py3.14/bin/python -c \
+python3 -c \
   "import json, os; r=json.load(open('results/t10_final_pareto_metrics.json')); assert 'pareto_table' in r and 'nvfp4_kv_comparison' in r and os.path.isfile('reports/final_sparse_attention_report.md')"
 ```

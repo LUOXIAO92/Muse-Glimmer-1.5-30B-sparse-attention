@@ -35,10 +35,12 @@ from typing import Any, Literal, Sequence
 
 from ..runtime.env import (
     DEFAULT_NVFP4_CHECKPOINT,
+    DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
     ensure_runtime_path,
+    resolve_sparse_cache_path,
 )
 
 ensure_runtime_path()
@@ -56,9 +58,7 @@ from ..runtime.nvfp4_model import (
     load_tokenizer,
 )
 
-DEFAULT_SHARED_REPLAY_ROOT = Path(
-    "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache"
-)
+DEFAULT_SHARED_REPLAY_ROOT = DEFAULT_SPARSE_CACHE_DIR / "replay_cache"
 DEFAULT_SHARED_EVAL_CACHE_DIR = DEFAULT_SHARED_REPLAY_ROOT / "eval"
 DEFAULT_EVAL_BUCKETS: tuple[int, ...] = (16384, 32768, 65536, 131072)
 BUCKET_TOKEN_TO_LABEL: dict[int, str] = {
@@ -315,7 +315,7 @@ def load_held_out_eval_shard(
         label = BUCKET_TOKEN_TO_LABEL.get(bucket, f"{bucket // 1024}k")
     else:
         label = str(bucket).strip().lower()
-    shard_path = Path(eval_cache_dir) / f"long_context_eval_{label}.pt"
+    shard_path = resolve_sparse_cache_path(eval_cache_dir) / f"long_context_eval_{label}.pt"
     if not shard_path.is_file():
         raise FileNotFoundError(
             f"Held-out evaluation shard not found at {shard_path}. "

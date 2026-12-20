@@ -7148,7 +7148,7 @@
   },
   "persistent_checkpoints": {
     "stage1_hnsar_routers": {
-      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage1_hnsar_routers.pt",
+      "path": "<SPARSE_CACHE_DIR>/checkpoints/stage1_hnsar_routers.pt",
       "sha256": "2439c6e7a611a955b8b6b003a901e9098d7ae44921e7a186faad3b41f74a5687",
       "size_bytes": 25206736,
       "size_mib": 24.039,
@@ -7156,7 +7156,7 @@
       "fusion_mode": "online_lse"
     },
     "stage2_online_lse_routers": {
-      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage2_online_lse_routers.pt",
+      "path": "<SPARSE_CACHE_DIR>/checkpoints/stage2_online_lse_routers.pt",
       "sha256": "3da6368b9a063dc2625a99c7c62908b51ddb5703a6d304150ad92ecf3ad5580c",
       "size_bytes": 25210427,
       "size_mib": 24.043,
@@ -7164,7 +7164,7 @@
       "fusion_mode": "online_lse"
     },
     "stage2_nsa_sigmoid_routers": {
-      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage2_nsa_sigmoid_routers.pt",
+      "path": "<SPARSE_CACHE_DIR>/checkpoints/stage2_nsa_sigmoid_routers.pt",
       "sha256": "749aaca793b089fce465050b2ec0982b38f4c3aeebb1f5bf6696f7e3bd57267f",
       "size_bytes": 25640775,
       "size_mib": 24.453,
@@ -7172,7 +7172,7 @@
       "fusion_mode": "nsa_sigmoid"
     },
     "stage3_hnsar_final": {
-      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage3_hnsar_final.pt",
+      "path": "<SPARSE_CACHE_DIR>/checkpoints/stage3_hnsar_final.pt",
       "sha256": "e3aae6e07ca8a4f413da1652dc427d7eb4ebb78376394eea399d533c969a9438",
       "size_bytes": 25213042,
       "size_mib": 24.045,
@@ -7183,7 +7183,7 @@
   "readonly_checkpoint_verification": {
     "verified": true,
     "nvfp4_primary": {
-      "path": "/mnt/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+      "path": "/models/Muse-Glimmer-1.5-30B-NVFP4",
       "num_files": 18,
       "safetensor_shards": 5,
       "total_size_bytes": 17430148363,
@@ -7197,7 +7197,7 @@
       "matches_task1_inventory": true
     },
     "bf16_reference": {
-      "path": "/mnt/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B",
+      "path": "/models/Muse-Glimmer-1.5-30B",
       "num_files": 24,
       "safetensor_shards": 12,
       "total_size_bytes": 59581842047,

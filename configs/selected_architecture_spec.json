@@ -4,8 +4,8 @@
   "task_name": "phase1-sparse-design-synthesis",
   "decision_timestamp": "2026-12-20T05:10:00+09:00",
   "target_model_invariants": {
-    "primary_checkpoint_readonly": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B-NVFP4",
-    "reference_bf16_checkpoint_readonly": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B",
+    "primary_checkpoint_readonly": "/models/Muse-Glimmer-1.5-30B-NVFP4",
+    "reference_bf16_checkpoint_readonly": "/models/Muse-Glimmer-1.5-30B",
     "model_type": "muse_glimmer",
     "total_text_layers": 52,
     "layer_pattern": "[sliding_attention, sliding_attention, sliding_attention, full_attention] x 13",
@@ -60,9 +60,9 @@
     }
   },
   "runtime_backend": {
-    "conda_env": "py3.14",
-    "python_executable": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
-    "required_path_prefix": "/home/luoxiao/.miniconda3/envs/py3.14/bin:/usr/local/cuda/bin",
+    "conda_env": "<PYTHON_ENV>",
+    "python_executable": "python3",
+    "required_path_prefix": "<PYTHON_ENV>/bin:/usr/local/cuda/bin",
     "primary_engine": {
       "name": "Direct PyTorch MuseGlimmerTextModel + vllm._custom_ops NVFP4 Kernels",
       "extra_packages_required": false,
@@ -199,7 +199,7 @@
     "id": "deepseek_v32_dsa_fp4_lightning_indexer",
     "name": "DeepSeek-V3.2 DSA NVFP4 MQA Lightning Indexer (sm120_fp4_mqa_logits.cuh)",
     "trigger_condition": "Activate in Task 9b ONLY if H-NSAR-Fine16 + Stage-3 trails Dense by >2.0% on single-token multi-needle retrieval at B=4096",
-    "local_kernel_path": "/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh",
+    "local_kernel_path": "<PYTHON_ENV>/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh",
     "params_13_layers": "3.6M-7.1M (H_I=4 or 8 per KV head, d_I=128)",
     "aux_cache_128k_mib": 24.4
   },

@@ -21,8 +21,8 @@ frozen `14.594 GiB` NVFP4 52-layer backbone):
      `30%` live on-policy sparse student rollouts generated via ``DynamicCache`` + ``HNSARKVSession``
      `2*B` FlashInfer ``xqa`` paged decode (``beta_reverse = 0.5`` symmetric GKD KL) across tight
      target budgets ``[8192, 4096, 2048]``.
-   - Persists ``stage3_hnsar_final.pt`` (`~25 MiB` FP32 state dict) outside the ephemeral worktree
-     in ``/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/``.
+   - Persists ``stage3_hnsar_final.pt`` (`~25 MiB` FP32 state dict) outside the repository
+     in ``<SPARSE_CACHE_DIR>/checkpoints/``.
 
 3. **Apples-to-Apples Held-Out Evaluation & Tier-2B Escalation Check**:
    - Evaluates Stage-2 (`online_lse` vs `nsa_sigmoid` at `8192` & `4096`) and Stage-3 `H-NSAR`
@@ -39,8 +39,10 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
+import importlib.util
 import json
 import math
+import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
@@ -49,6 +51,7 @@ from typing import Any, Literal
 
 from ..runtime.env import (
     DEFAULT_NVFP4_CHECKPOINT,
+    DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
@@ -96,10 +99,31 @@ from .train_stage12_hnsar import (
     save_hnsar_router_checkpoint,
 )
 
+def _resolve_dsa_kernel_header_path() -> Path:
+    spec = importlib.util.find_spec("vllm")
+    if spec is not None and spec.origin is not None:
+        vllm_root = Path(spec.origin).resolve().parent
+    else:
+        vllm_root = Path("site-packages/vllm")
+    return (
+        vllm_root
+        / "third_party"
+        / "deep_gemm"
+        / "include"
+        / "deep_gemm"
+        / "impls"
+        / "sm120_fp4_mqa_logits.cuh"
+    )
+
+
 MAX_STAGE3_VRAM_GIB: float = 26.0
 DEFAULT_T7_PARETO_JSON = Path("results/t7_tier1_baseline_pareto.json")
-DSA_KERNEL_HEADER_PATH = Path(
-    "/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh"
+DSA_KERNEL_HEADER_PATH = _resolve_dsa_kernel_header_path()
+DEFAULT_T9_SCRATCH_PARTIAL = Path(
+    os.environ.get(
+        "MUSE_T9_PARTIAL_JSON",
+        str(DEFAULT_SPARSE_CACHE_DIR / "scratch" / "t9_eval_partial.json"),
+    )
 )
 
 
@@ -1372,7 +1396,7 @@ def run_full_task9_pipeline(
     stage3_steps: int = 80,
     stage3_lr: float = 4.0e-4,
     output_metrics_json: str | Path = "results/t9_hnsar_alignment_metrics.json",
-    partial_eval_path: str | Path = "/home/luoxiao/.gemini/antigravity-cli/brain/cd922199-c8c9-461a-8104-dda85ca47470/scratch/t9_eval_partial.json",
+    partial_eval_path: str | Path = DEFAULT_T9_SCRATCH_PARTIAL,
     stage12_summary_json: str | Path | None = None,
     skip_stage3_if_exists: bool = False,
 ) -> dict[str, Any]:

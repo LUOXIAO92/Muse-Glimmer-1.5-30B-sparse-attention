@@ -454,12 +454,12 @@ class SelfReplayEngine:
         allow_high_vram: bool = False,
         pytorch_batch_size: int = 4,
     ) -> None:
-        self.checkpoint_dir = resolve_readonly_checkpoint_dir(checkpoint_dir)
         if not allow_high_vram and gpu_memory_utilization > MAX_SAFE_GPU_MEMORY_UTILIZATION:
             raise ValueError(
                 f"gpu_memory_utilization={gpu_memory_utilization} exceeds concurrent VRAM cap "
                 f"{MAX_SAFE_GPU_MEMORY_UTILIZATION} (~23.5 GiB on RTX 5090). Pass <= 0.72."
             )
+        self.checkpoint_dir = resolve_readonly_checkpoint_dir(checkpoint_dir)
         self.gpu_memory_utilization = float(gpu_memory_utilization)
         self.max_model_len = int(max_model_len)
         self.max_num_seqs = int(max_num_seqs)

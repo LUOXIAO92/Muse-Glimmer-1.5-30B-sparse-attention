@@ -1,7 +1,7 @@
 {
   "task_id": "5",
   "task_name": "nvfp4-runtime-autograd-and-paged-kv",
-  "python_executable": "/home/luoxiao/.miniconda3/envs/py3.14/bin/python",
+  "python_executable": "python3",
   "python_version": "3.14.7",
   "gpu_name": "NVIDIA GeForce RTX 5090",
   "compute_capability": [
@@ -10,7 +10,7 @@
   ],
   "torch_version": "2.13.0+cu130",
   "env_and_safety": {
-    "ninja_path": "/home/luoxiao/.miniconda3/envs/py3.14/bin/ninja",
+    "ninja_path": "<PYTHON_ENV>/bin/ninja",
     "nvcc_path": "/usr/local/cuda/bin/nvcc",
     "readonly_guard_verified": true,
     "global_nope_layers": [

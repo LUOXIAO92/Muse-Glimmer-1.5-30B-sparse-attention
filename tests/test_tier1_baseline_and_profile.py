@@ -30,7 +30,10 @@ from muse_sparse.attention import (  # noqa: E402
     score_xattention_blocks,
 )
 from muse_sparse.eval import select_stratified_query_positions  # noqa: E402
-from muse_sparse.runtime.env import GLOBAL_NOPE_LAYER_INDICES  # noqa: E402
+from muse_sparse.runtime.env import (  # noqa: E402
+    DEFAULT_NVFP4_CHECKPOINT,
+    GLOBAL_NOPE_LAYER_INDICES,
+)
 from muse_sparse.runtime.nvfp4_model import load_single_nvfp4_decoder_layer  # noqa: E402
 
 CALIBRATED_JSON_PATH = REPO_ROOT / "configs" / "calibrated_qhead_weights.json"
@@ -160,6 +163,10 @@ class TestTier1BaselineAndProfile(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "Requires RTX 5090 CUDA")
     def test_nvfp4_layer3_tier1_chunked_dynamic_cache_and_xqa_decode(self) -> None:
+        if not Path(DEFAULT_NVFP4_CHECKPOINT).is_dir():
+            self.skipTest(
+                f"Live NVFP4 checkpoint not mounted at {DEFAULT_NVFP4_CHECKPOINT}; set MUSE_NVFP4_MODEL_PATH to run."
+            )
         layer3, text_cfg = load_single_nvfp4_decoder_layer(3, device="cuda")
         dev = torch.device("cuda")
         torch.manual_seed(1234)

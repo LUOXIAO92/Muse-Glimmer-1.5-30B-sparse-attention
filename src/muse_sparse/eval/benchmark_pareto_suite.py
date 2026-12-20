@@ -42,7 +42,9 @@ from typing import Any, Literal
 
 from ..runtime.env import (
     DEFAULT_BF16_CHECKPOINT,
+    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     DEFAULT_NVFP4_CHECKPOINT,
+    DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
@@ -108,7 +110,10 @@ DEFAULT_CALIBRATED_JSON = Path("configs/calibrated_qhead_weights.json")
 DEFAULT_ENV_INVENTORY_JSON = Path("configs/env_and_checkpoint_inventory.json")
 DEFAULT_T10_OUTPUT_JSON = Path("results/t10_final_pareto_metrics.json")
 DEFAULT_T10_SCRATCH_PARTIAL = Path(
-    "/home/luoxiao/.gemini/antigravity-cli/brain/dfebcaa3-a41f-4e6e-9ac2-3c0ae803c8a0/scratch/t10_pareto_partial.json"
+    os.environ.get(
+        "MUSE_T10_PARTIAL_JSON",
+        str(DEFAULT_SPARSE_CACHE_DIR / "scratch" / "t10_pareto_partial.json"),
+    )
 )
 
 
@@ -2712,6 +2717,8 @@ def run_full_task10_pareto_suite(
     )
     cal_params = CalibratedQHeadParameters.load_json(calibrated_json, device=model.device)
     s3_ckpt_path = Path(persistent_checkpoint_dir) / "stage3_hnsar_final.pt"
+    if not s3_ckpt_path.is_file():
+        s3_ckpt_path = DEFAULT_BUNDLED_HNSAR_SAFETENSORS
     stage3_cores, _ = load_hnsar_router_checkpoint(
         s3_ckpt_path,
         fusion_mode="online_lse",

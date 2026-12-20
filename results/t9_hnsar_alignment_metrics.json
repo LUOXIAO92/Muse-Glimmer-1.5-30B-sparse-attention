@@ -2,10 +2,10 @@
   "schema_version": "1.0",
   "task_id": "9",
   "task_name": "hnsar-self-replay-stage123-alignment",
-  "checkpoint_readonly": "/home/luoxiao/virtualDisk/models/LLM/meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+  "checkpoint_readonly": "/models/Muse-Glimmer-1.5-30B-NVFP4",
   "persistent_checkpoints": {
     "stage1_hnsar_routers": {
-      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage1_hnsar_routers.pt",
+      "path": "<SPARSE_CACHE_DIR>/checkpoints/stage1_hnsar_routers.pt",
       "sha256": "2439c6e7a611a955b8b6b003a901e9098d7ae44921e7a186faad3b41f74a5687",
       "size_bytes": 25206736,
       "size_mib": 24.039,
@@ -13,7 +13,7 @@
       "fusion_mode": "online_lse"
     },
     "stage2_online_lse_routers": {
-      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage2_online_lse_routers.pt",
+      "path": "<SPARSE_CACHE_DIR>/checkpoints/stage2_online_lse_routers.pt",
       "sha256": "3da6368b9a063dc2625a99c7c62908b51ddb5703a6d304150ad92ecf3ad5580c",
       "size_bytes": 25210427,
       "size_mib": 24.043,
@@ -21,7 +21,7 @@
       "fusion_mode": "online_lse"
     },
     "stage2_nsa_sigmoid_routers": {
-      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage2_nsa_sigmoid_routers.pt",
+      "path": "<SPARSE_CACHE_DIR>/checkpoints/stage2_nsa_sigmoid_routers.pt",
       "sha256": "749aaca793b089fce465050b2ec0982b38f4c3aeebb1f5bf6696f7e3bd57267f",
       "size_bytes": 25640775,
       "size_mib": 24.453,
@@ -29,7 +29,7 @@
       "fusion_mode": "nsa_sigmoid"
     },
     "stage3_hnsar_final": {
-      "path": "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/checkpoints/stage3_hnsar_final.pt",
+      "path": "<SPARSE_CACHE_DIR>/checkpoints/stage3_hnsar_final.pt",
       "sha256": "e3aae6e07ca8a4f413da1652dc427d7eb4ebb78376394eea399d533c969a9438",
       "size_bytes": 25213042,
       "size_mib": 24.045,
@@ -7789,7 +7789,7 @@
   },
   "tier2b_escalation_check": {
     "trigger_condition": "Multi-needle recall gap vs Dense > 2.0% at B = 4,096",
-    "local_dsa_kernel_header": "/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh",
+    "local_dsa_kernel_header": "<PYTHON_ENV>/lib/python3.14/site-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp4_mqa_logits.cuh",
     "local_dsa_kernel_present": true,
     "dense_needle_matrix": {
       "budget_cap": null,

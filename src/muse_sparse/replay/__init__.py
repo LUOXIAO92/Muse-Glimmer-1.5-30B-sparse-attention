@@ -12,6 +12,8 @@ from .generate_trajectories import (
     load_replay_shard,
 )
 from .train_stage12_hnsar import (
+    DEFAULT_BUNDLED_HNSAR_MANIFEST,
+    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     DEFAULT_PERSISTENT_CHECKPOINT_DIR,
     load_hnsar_router_checkpoint,
     run_stage1_block_kl_warmup,
@@ -30,6 +32,8 @@ from .train_stage3_e2e_gkd import (
 )
 
 __all__ = [
+    "DEFAULT_BUNDLED_HNSAR_MANIFEST",
+    "DEFAULT_BUNDLED_HNSAR_SAFETENSORS",
     "DEFAULT_MANIFEST_PATH",
     "DEFAULT_PERSISTENT_CHECKPOINT_DIR",
     "DEFAULT_SHARED_REPLAY_CACHE_DIR",

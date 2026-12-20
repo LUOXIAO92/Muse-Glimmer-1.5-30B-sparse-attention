@@ -15,7 +15,7 @@ datasets**, spanning ``8k / 16k / 32k / 64k / 128k`` token buckets across 4 bala
    exact key-value needles (``1/4/8``-needle) and ``3-hop`` pointer chains across depths `5%..92%`.
 
 All raw token tensors and dense-teacher eval hidden windows are saved strictly outside Git in
-``/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache/`` as pure
+``<SPARSE_CACHE_DIR>/replay_cache/`` as pure
 ``weights_only=True``-compatible ``.pt`` shards, with SHA256 checksums and metadata recorded in
 ``configs/self_replay_manifest.json``.
 """
@@ -37,8 +37,10 @@ from typing import Any, Sequence
 
 from ..runtime.env import (
     DEFAULT_NVFP4_CHECKPOINT,
+    DEFAULT_SPARSE_CACHE_DIR,
     assert_not_inside_readonly_models,
     ensure_runtime_path,
+    resolve_sparse_cache_path,
 )
 
 ensure_runtime_path()
@@ -54,9 +56,7 @@ from ..runtime.vllm_replay_plugin import (
     SelfReplayEngine,
 )
 
-DEFAULT_SHARED_REPLAY_CACHE_DIR = Path(
-    "/home/luoxiao/workspace/Muse-Glimmer-1.5-30B-sparse/shared_cache/replay_cache"
-)
+DEFAULT_SHARED_REPLAY_CACHE_DIR = DEFAULT_SPARSE_CACHE_DIR / "replay_cache"
 DEFAULT_MANIFEST_PATH = Path("configs/self_replay_manifest.json")
 FIXED_TEMPLATE_DATE = "2026-12-20"
 
@@ -1514,7 +1514,7 @@ def load_replay_shard(
     shard_path: str | Path,
     verify_sha256: str | None = None,
 ) -> dict[str, Any]:
-    path = Path(shard_path)
+    path = resolve_sparse_cache_path(shard_path)
     if not path.is_file():
         raise FileNotFoundError(f"Self-replay shard missing: {path}")
     if verify_sha256 is not None:

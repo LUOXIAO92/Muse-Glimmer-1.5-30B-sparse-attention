@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "bundle_name": "hnsar_stage3_routers_bf16",
+  "weights_file": "weights/hnsar_stage3_routers_bf16.safetensors",
+  "format": "safetensors",
+  "storage_dtype": "bfloat16",
+  "runtime_param_dtype": "float32",
+  "sha256": "2aeda5de6cac6212649a05028282ca2276b573f4572672f0b62fc6ea0d128133",
+  "size_bytes": 12591384,
+  "size_mib": 12.008,
+  "num_tensors": 169,
+  "num_parameters": 6287840,
+  "params_per_layer": 483680,
+  "global_layer_indices": [
+    3,
+    7,
+    11,
+    15,
+    19,
+    23,
+    27,
+    31,
+    35,
+    39,
+    43,
+    47,
+    51
+  ],
+  "stage": "stage3_e2e_softcapped_kl_and_gkd",
+  "fusion_mode": "online_lse",
+  "fine16_budget_threshold": 8192,
+  "source_fp32_checkpoint_sha256": "e3aae6e07ca8a4f413da1652dc427d7eb4ebb78376394eea399d533c969a9438",
+  "training_summary": {
+    "base_model": "/models/Muse-Glimmer-1.5-30B-NVFP4",
+    "alignment_data_policy": "100% self-replay from frozen Muse-Glimmer-1.5-30B-NVFP4 (zero external corpora)",
+    "num_steps": 40,
+    "off_policy_steps": 28,
+    "on_policy_gkd_steps": 12,
+    "budgets_trained": [
+      8192,
+      4096,
+      2048
+    ],
+    "softcap_formula": "20.0 * tanh(0.19611613513818404 * lm_head(h) / 20.0)"
+  }
+}

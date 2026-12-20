@@ -231,6 +231,12 @@ __marimo__/
 *.npz
 checkpoints/
 replay_cache/
+shared_cache/
 activations/
 data/raw/
 results/caches/
+
+# Allow bundled compact BF16 H-NSAR router safetensors & manifest under weights/
+!weights/
+!weights/*.safetensors
+!weights/*.json

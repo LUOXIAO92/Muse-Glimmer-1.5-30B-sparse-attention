@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary
 
-This report systematically surveys seven mature block-sparse, page-sparse, and training-free/calibrated KV-selection frameworks—**Quest**, **LServe**, **XAttention**, **MoBA**, **MInference (1.0 / 2.0 ecosystem)**, **SpargeAttn**, and **DuoAttention / RazorAttention**—cross-checked mathematically against the exact `MuseGlimmerTextAttention` forward pass and empirically verified against installed kernels in `py3.14` on **NVIDIA GeForce RTX 5090 (`sm_120`)**.
+This report systematically surveys seven mature block-sparse, page-sparse, and training-free/calibrated KV-selection frameworks—**Quest**, **LServe**, **XAttention**, **MoBA**, **MInference (1.0 / 2.0 ecosystem)**, **SpargeAttn**, and **DuoAttention / RazorAttention**—cross-checked mathematically against the exact `MuseGlimmerTextAttention` forward pass and empirically verified against installed kernels in `<PYTHON_ENV>` on **NVIDIA GeForce RTX 5090 (`sm_120`)**.
 
 ### Key Findings & Architectural Synthesis
 
@@ -20,7 +20,7 @@ This report systematically surveys seven mature block-sparse, page-sparse, and t
    - The 39 SWA-2048 layers occupy a fixed **`78.0 MiB`** BF16 KV cache. Across all 13 Global NoPE layers (`2 KV heads`), the full KV cache occupies only **`1.625 GiB` (BF16)** or **`0.457 GiB` (NVFP4)** at `128k` tokens, and **`13.0 GiB` (BF16)** or **`3.656 GiB` (NVFP4)** at `1M` (`1,048,576`) tokens!
    - Therefore, **non-destructive dynamic page selection (Quest / LServe)**—keeping 100% recallable KV pages in VRAM while reading only `4k–16k` tokens per decode step—strictly dominates irreversible KV eviction.
 
-4. **Direct Kernel Verification on RTX 5090 (`sm_120`, `py3.14`)**:
+4. **Direct Kernel Verification on RTX 5090 (`sm_120`, `<PYTHON_ENV>`)**:
    - **Verified Working Out-of-the-Box**:
      - `flashinfer.nvfp4_kv_quantize` (`global_scale=1.0`, `block_size=16`, `float8_e4m3fn` scales — bit-exact match to Muse-Glimmer's QAT KV recipe),
      - `flashinfer.top_k_page_table_transform` (fused GPU top-$k$ page-table gather),
@@ -34,7 +34,7 @@ This report systematically surveys seven mature block-sparse, page-sparse, and t
 
 ## 2. Exact `MuseGlimmerTextAttention` Dissection & Sparsity Invariants
 
-Direct inspection of `/home/luoxiao/.miniconda3/envs/py3.14/lib/python3.14/site-packages/transformers/models/muse_glimmer/modeling_muse_glimmer.py` (lines 101–126, 250–324, 415–465, 1173–1182) and `qat_quantization_spec.json` establishes five exact invariants governing sparse attention on the 13 Global layers (`l \in \{3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51\}`):
+Direct inspection of `<PYTHON_ENV>/lib/python3.14/site-packages/transformers/models/muse_glimmer/modeling_muse_glimmer.py` (lines 101–126, 250–324, 415–465, 1173–1182) and `qat_quantization_spec.json` establishes five exact invariants governing sparse attention on the 13 Global layers (`l \in \{3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51\}`):
 
 ### 2.1 Forward-Pass Equations on Global NoPE Layers
 
@@ -75,13 +75,13 @@ For hidden state $x_t \in \mathbb{R}^{6656}$ (post `MuseGlimmerTextCenteredRMSNo
 
 ## 3. Comprehensive Cross-Method Comparison Matrix
 
-| Method (Primary Source) | Selection Granularity | Training / Calibration | Prefill / Decode | NoPE (`theta=0`) Mathematical Fit | `32Q:2KV` (`16:1` GQA) Fit | Extreme Top-K (`16k -> 8k -> 4k`) Fidelity | NVFP4 KV Cache Fit | RTX 5090 (`sm_120`, `py3.14`) Kernel Path | Reuse Verdict |
+| Method (Primary Source) | Selection Granularity | Training / Calibration | Prefill / Decode | NoPE (`theta=0`) Mathematical Fit | `32Q:2KV` (`16:1` GQA) Fit | Extreme Top-K (`16k -> 8k -> 4k`) Fidelity | NVFP4 KV Cache Fit | RTX 5090 (`sm_120`, `<PYTHON_ENV>`) Kernel Path | Reuse Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Quest** ([ICML'24](https://arxiv.org/abs/2406.10774), [GitHub](https://github.com/mit-han-lab/Quest)) | 16-token KV page (recallable) | Training-free (opt. self-replay head weights) | Decode only (metadata built in prefill) | **5/5**: Exact channelwise upper bound; zero RoPE intra-page rotation bloat | **High** via gate-weighted softmax-margin max over 16 Q heads + `2*B` per-KV-head page table | **High** at `16k`/`8k`, **Viable** at `4k` (`256` pages/KV head) | **Direct** (metadata in BF16/FP8 + NVFP4 KV in `xqa`) | FlashInfer `top_k_page_table_transform` + `xqa` / `BatchDecode(use_tensor_cores=True)` (**Verified**) | **Tier 1 Primary (Decode)** |
 | **LServe** ([MLSys'25](https://arxiv.org/abs/2502.14866), [GitHub](https://github.com/mit-han-lab/omniserve)) | Hierarchical physical page + 16-token logical sub-page | Training-free / self-replay Q-head profiling | **Both** Prefill & Decode | **5/5**: Sub-page min/max stays tight on NoPE | **High** *only if* static 50% KV-head eviction is replaced by Q-head vote masking | **High** at `16k`/`8k`, **Validated** at constant `4k` (`LServe-4096`) | **Native synergy** (`3.66×` NVFP4 KV × top-$k$ paging) | FlashInfer BSR / FlexAttention (prefill) + `nvfp4_kv_quantize` + `xqa` (decode) (**Verified**) | **Tier 1 Primary (Unified Blueprint)** |
 | **XAttention** ([ICML'25](https://arxiv.org/abs/2503.16428), [GitHub](https://github.com/mit-han-lab/x-attention)) | $64 \times 64$ (or $128 \times 128$) 2D QK block | Training-free (opt. self-replay $\tau$/top-$k$ tuning) | Prefill only | **4.5/5**: Antidiagonal hits every NoPE vertical anchor & induction slash | **High**: $O(N^2/S)$ scoring across 32 Q heads reduced to `[2, MB, NB]` KV-group mask | **High** at `16k`/`8k` ($B=64$), **Moderate-High** at `4k` ($B=64, S=8$) | Populates NVFP4 paged KV post-prefill | Strided GEMM + FlashInfer `BlockSparseAttentionWrapper` (`auto`) or `flex_attention` (**Verified**) | **Tier 1 Partner (Prefill)** |
 | **MoBA** ([arXiv'25](https://arxiv.org/abs/2502.13189), [GitHub](https://github.com/MoonshotAI/MoBA)) | Contiguous KV block ($B=128..512$) | **Requires continued training / self-replay distillation** | Prefill & training (varlen decode inefficient) | **2/5 frozen / 4/5 aligned**: Mean-key $\bar{k}_b$ suffers $1/B$ angular cancellation on $\mathbb{S}^{127}$ without training | **Moderate**: Must group-reduce 16 Q heads to avoid $16\times$ KV expansion in `varlen` | **Good** at `16k` *if aligned*; **Drops** at `4k` without fine-tuning or $B \le 64$ | Prefill runs in BF16 (`flash_attn_varlen_func`) | `flash_attn.flash_attn_varlen_func` (`2.8.3`, **Verified** on `sm_120`) | **Tier 2 (Only with Self-Replay Training)** |
-| **MInference 1.0 / 2.0** ([NeurIPS'24](https://arxiv.org/abs/2407.02490), [GitHub](https://github.com/microsoft/MInference)) | Per-Q-head A-shape / Vertical-Slash / Block | Offline self-replay pattern assignment | Prefill only (1.0); wraps Quest/SnapKV in v2 | **2.5/5**: Slash targets RoPE diagonals (handled by SWA-39); `last_q=64` misses mid-prompt NoPE hops | **Low**: Per-Q-head irregular gather breaks 16:1 GQA shared KV loads | **Good** at `16k`, **Fragile** at `4k` on mid-prompt multi-hop reasoning | BF16 prefill only | Not installed in `py3.14`; superseded by XAttention + FlexAttention/BSR | **Tier 3 (Superseded by XAttention)** |
+| **MInference 1.0 / 2.0** ([NeurIPS'24](https://arxiv.org/abs/2407.02490), [GitHub](https://github.com/microsoft/MInference)) | Per-Q-head A-shape / Vertical-Slash / Block | Offline self-replay pattern assignment | Prefill only (1.0); wraps Quest/SnapKV in v2 | **2.5/5**: Slash targets RoPE diagonals (handled by SWA-39); `last_q=64` misses mid-prompt NoPE hops | **Low**: Per-Q-head irregular gather breaks 16:1 GQA shared KV loads | **Good** at `16k`, **Fragile** at `4k` on mid-prompt multi-hop reasoning | BF16 prefill only | Not installed in `<PYTHON_ENV>`; superseded by XAttention + FlexAttention/BSR | **Tier 3 (Superseded by XAttention)** |
 | **SpargeAttn** ([arXiv'25](https://arxiv.org/abs/2502.18137), [GitHub](https://github.com/thu-ml/SpargeAttn)) | $128 \times 64$ QK tile + online PV skip | Training-free ($\tau, \lambda, \varepsilon$ thresholds) | Prefill only | **3.5/5**: Self-similarity guard prevents needle dilution, and $\beta=43.78$ boosts PV skips | **Moderate**: Custom mask per head, union KV load | **Fails fixed `4k-16k` cap**: heterogeneous text blocks stay unpruned (`~30-55%` density) | Internal INT8/FP8; `sm_120` FP4 port lacks GQA & sparsity | Not installed; `flashinfer.nvfp4_attention_sm120` enforces MHA (`q.shape == k.shape`) | **Tier 3 (Cannot hit `top 1%-2%` on text)** |
 | **DuoAttention / RazorAttention** ([ICLR'25](https://arxiv.org/abs/2410.10819), [ICLR'25](https://arxiv.org/abs/2407.15891)) | Whole KV head (permanent eviction + comp. token) | Synthetic passkey $L_1$ opt. / echo-induction probe | Both Prefill & Decode | **1.5/5 (KV-head) / 4/5 (Q-head)**: Mean compensation token collapses on $\beta=43.78$ NoPE | **Unsafe at KV-head level**: Only 2 KV heads/layer (`50%` binary cliff; $97.2\%$ group retrieval overlap) | **Fails budget**: Surviving retrieval KV heads stay $100\%$ dense ($O(N)$ tokens) | Unnecessary for VRAM fit (`3.66 GiB` NVFP4 at 1M) | Standard kernels; reuse **only** Q-head retrieval profiling inside Quest/LServe | **Reject Standalone; Reuse Q-Head Weights** |
 
@@ -194,11 +194,11 @@ Because the 39 SWA-2048 layers already guarantee dense local fluency over the la
 
 ---
 
-## 6. Direct Kernel Reusability on RTX 5090 (`sm_120`, `py3.14`) & Concrete Recommendations
+## 6. Direct Kernel Reusability on RTX 5090 (`sm_120`, `<PYTHON_ENV>`) & Concrete Recommendations
 
-All candidate kernel APIs in `/home/luoxiao/.miniconda3/envs/py3.14` (`torch 2.13.0+cu130`, `triton 3.7.1`, `flashinfer 0.6.16.post3`, `flash_attn 2.8.3`) were live-tested on the local **RTX 5090 (`sm_120`)** with `32 Q : 2 KV` (`group_size=16`), `head_dim=128`, `bfloat16`, and `NoPE`:
+All candidate kernel APIs in `<PYTHON_ENV>` (`torch 2.13.0+cu130`, `triton 3.7.1`, `flashinfer 0.6.16.post3`, `flash_attn 2.8.3`) were live-tested on the local **RTX 5090 (`sm_120`)** with `32 Q : 2 KV` (`group_size=16`), `head_dim=128`, `bfloat16`, and `NoPE`:
 
-| Kernel API (`py3.14`) | Live `sm_120` Status (`32Q:2KV, d=128`) | Empirical Finding & Critical `sm_120` Gotchas |
+| Kernel API (`<PYTHON_ENV>`) | Live `sm_120` Status (`32Q:2KV, d=128`) | Empirical Finding & Critical `sm_120` Gotchas |
 | --- | --- | --- |
 | `flashinfer.nvfp4_kv_quantize` / `nvfp4_kv_dequantize` | **PASS** (`[64, 64] uint8` + `[64, 8] fp8`) | Uses hardware Blackwell `cvt.rn.satfinite.e2m1x2.f32`; `global_scale = 1.0` matches Muse-Glimmer QAT spec (`mean_abs_err ≈ 0.072`). View scale tensor `.view(torch.float8_e4m3fn)` before passing to `xqa`. |
 | `flashinfer.top_k_page_table_transform` | **PASS** (`[2, 16] int32`) | Single fused GPU kernel for top-$k$ page selection + `block_tables` gather. |
@@ -209,7 +209,7 @@ All candidate kernel APIs in `/home/luoxiao/.miniconda3/envs/py3.14` (`torch 2.1
 | `flash_attn.flash_attn_varlen_func` (`2.8.3`) | **PASS** (`[S, 32, 128] bf16`) | Ready for MoBA varlen prefill/training. **Warning**: `flash_attn_with_kvcache` paged decode throws `Paged KV cache block size must be divisible by 256` (`page_size=256` is too coarse for `4k` sparse selection). |
 | `flashinfer.nvfp4_attention_sm120` | **Incompatible as-is** | Dense FP4 QKV prefill kernel requires `q.shape == k.shape == v.shape` (no native `16:1` GQA without $16\times$ `repeat_kv` bloat) and has no block-sparse mask support. |
 
-> **Runtime Note for `py3.14`**: Because `flashinfer-cubin` is not installed, prepend `/home/luoxiao/.miniconda3/envs/py3.14/bin` (`ninja`) and `/usr/local/cuda/bin` (`nvcc 13.2`) to `PATH` so FlashInfer JIT-compiles cleanly into `~/.cache/flashinfer/0.6.16.post3/120f/`.
+> **Runtime Note for `<PYTHON_ENV>`**: Because `flashinfer-cubin` is not installed, prepend `<PYTHON_ENV>/bin` (`ninja`) and `/usr/local/cuda/bin` (`nvcc 13.2`) to `PATH` so FlashInfer JIT-compiles cleanly into `~/.cache/flashinfer/0.6.16.post3/120f/`.
 
 ### Concrete Reuse Roadmap for Task 4 Synthesis
 
