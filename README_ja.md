@@ -1,0 +1,261 @@
+# Muse-Glimmer-1.5-30B スパースアテンション（`H-NSAR`・`Quest` モード＋ワンクリック `vLLM` Docker）
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+**[English](README.md)** | **[简体中文](README_zh.md)** | **日本語**
+
+Meta の **`Muse-Glimmer-1.5-30B-NVFP4`** 向けに設計された高効率スパースアテンション推論ランタイム、**100% セルフリプレイ・アライメントパイプライン**、同梱済みの `12.01 MiB` `BF16` `H-NSAR` ルーター（**全 13 層の Global NoPE `32Q:2KV` 層**にわたり計 `6,287,840` パラメータ）、および **ワンクリックで起動できる OpenAI 互換 `vLLM` Docker サービング環境** を提供します。
+
+- **詳細な定量データ表＆ 14 種類のサービング環境変数リファレンス**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
+- **研究調査・アブレーション実験・システム技術レポート全文**：[`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
+- **機械可読なベンチマーク生データ**：[`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json)
+
+---
+
+## 主な特長
+
+- **狙い撃ちのハイブリッド・スパース化（`13` 層の Global NoPE 層のみ圧縮）**：全 **39 層の `sliding_attention`（`window = 2048`、RoPE）** 層は一切手を加えず 100% そのまま維持し（任意のコンテキスト長で BF16 KV フットプリントを `78.0 MiB` に固定）、**13 層の Global NoPE 層（`rope_theta = 0`、`32Q:2KV` `16:1` GQA、`head_dim = 128`、`qk_norm = 3.87`、`output_gate_proj`）**（層番号 `3, 7, 11, ..., 51`）のみにスパースルーティングと KV 圧縮を適用します。
+- **ワンクリック `vLLM` OpenAI サーバー（`docker compose up -d`）**：`vllm.general_plugins` によるネイティブ統合（`muse_sparse`）を `vLLM V1` のページド KV キャッシュ上で動作させ（`block_size = 16`、`torch.compile` + Piecewise CUDAGraphs 対応、`seq_len <= budget` 時は自動でネイティブ密アテンションへゼロオーバーヘッド・パススルー、`O(1)` インクリメンタル物理ブロック要約）、`/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health` を即座に公開します。
+- **すぐ使えるデュアルモード・サービング構成（重み同梱）**：
+  1. **`H-NSAR`（`MUSE_SPARSE_MODE=hnsar`、デフォルト）**：学習型スパースルーター＋粗粒度要約マージ方式。セルフリプレイでアライメントされた `6,287,840` パラメータ（凍結された `30.5B` バックボーン全体のわずか `0.0206%`）をゼロ・pickle の `BF16` Safetensors 形式で同梱しています（[`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)）。
+  2. **`Quest-Calibrated`（`MUSE_SPARSE_MODE=quest_calibrated`）**：ニューラルルーター不要のヘッド較正済み NoPE ゲート重み付き `Quest/LServe P=16` + `XAttention B=64` モード（静的ヘッド重み `832` 個のみ、ルーター層 `0`；[`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)）。加えてゼロパラメータの学習不要ベースライン **`Quest-Free`**（`MUSE_SPARSE_MODE=quest_free`）も利用可能です。
+
+---
+
+## 1. アーキテクチャと `H-NSAR` の設計系譜
+
+![アーキテクチャ概要](assets/architecture_overview.png)
+
+- **無改変のローカル 39 層＋スパース化された Global NoPE 13 層**：`Muse-Glimmer-1.5-30B-NVFP4`（`30.5B` パラメータ、テキスト専用凍結バックボーンの GPU メモリ占有 `14.59 GiB`）は 52 層のデコーダを `[Local, Local, Local, Global] × 13` の繰り返しで積層しています。`262,144` 個のセルフリプレイ・トークンを用いた実証プロファイリングでは、13 層の Global NoPE 層においてアテンション確率質量の `42.94%` が `2,048` トークンを超える長距離領域に集中し、かつ `KV0` と `KV1` で強い役割分化（ページ Jaccard 係数 `0.507`）が見られたため、各 Global 層で独立した `2 × B`（`16Q:1KV`）ページテーブルを採用しています。
+- **短コンテキスト時のオーバーヘッドゼロ**：`seq_len <= B_eff` を満たす場合、`muse_sparse` はルーティング処理を完全にスキップし、`vLLM` ネイティブの FlashAttention カーネルへ直接委譲します。
+- **統一 `P = 16` ページド KV とインクリメンタル要約**：Global KV ページは `BF16`（`1,024 B/tok/layer`）と QAT Unit-Scale `NVFP4`（`288 B/tok/layer`、物理 HBM 容量 `3.56×` 削減）の双方に対応し、スロットマップ（slot-mapped）に基づき `(k_min, k_max)`、`AttnGate`、およびダイアド（dyadic）`cmp` 粗粒度要約を `O(1)` で逐次更新します。
+
+### `H-NSAR` とは？（設計系譜と先行研究への帰属）
+
+**`H-NSAR`（*Hybrid NoPE Sparse Attention Retrofit*）** は、バックボーン全体の再学習を行うことなく凍結済みのハイブリッド `SWA + Global NoPE` モデルをスパース化するための複合エンジニアリング・アーキテクチャです。単独の新規アテンション・プリミティブを主張するものではなく、実績ある 4 つの既存スパースアテンション手法を体系的に統合し、凍結された `Muse-Glimmer-1.5-30B` バックボーンに特化した 2 つの独自適応を組み合わせています。
+
+- **再利用した成熟手法の基盤**：
+  - **Quest / LServe**：ページド KV キャッシュ上の `P = 16` 物理ページに対するチャネル別 `(k_min, k_max)` バウンディングボックス上界スコアリング。
+  - **XAttention**：プリフィル段階における `B = 64` 反対角ストライド・ブロック重要度スコアリング。
+  - **SeerAttention-R**：ポストトレーニング自己蒸留によって学習された `AttnGate`（`d_g = 64`）キー要約ルーティングゲート。
+  - **NSA / InfLLM-v2**：細粒度トークン／ページ選択ブランチ（`slc`）と粗粒度ブロック圧縮要約ブランチ（`cmp`）を組み合わせたマルチブランチ分解（専用の SWA-2048 層が既に 39 層存在するため、NSA の第 3 ブランチであるスライディングウィンドウ分岐は省略）。
+- **凍結バックボーン向けのプロジェクト固有適応**：
+  - **凸オンライン LSE 互いに素パーティション統合（Convex Online-LSE Disjoint Partition Merging）**：事前学習向けの独立シグモイド・ブランチゲート（`nsa_sigmoid`）は凍結バックボーン上で選択済みトークンの二重計上と `o_proj` 直前ノルムのズレを引き起こします。これを余集合マスク（`n_rem = 0 -> -inf`）で二重計上を厳密に `0` に抑える互いに素な `Online-LSE` 対数分配関数（log-partition）統合へ置き換え、さらに長文外挿安定化項 `scale_rem` を導入することで、統制アブレーションにおいて 13 層の出力再構成誤差を `-11.1%`〜`-38.9%` 低減しました。
+  - **`output_gate_proj` 重み付き `16:1` KV ヘッド独立 `16-Token` サブページルーティング（`P = 16`）**：凍結バックボーン自身が持つ `o_proj` 直前のシグモイドゲート強度（真の検索ヘッドとの相関平均 `r = +0.672`、第 51 層では `+0.940`）を重みとして 16 個の Q ヘッドによる GQA ページ投票を集約し、`KV0` と `KV1` で独立にページ選択を行います。これにより `8,192` バジェットにおけるホールドアウト Forward KL を `64-token` ブロックルーティング（`B = 64`）比で `-62.7%` 削減しました。
+
+---
+
+## 2. ビジュアル・ベンチマーク結果（`16k → 2k` パレートと `64k → 1M` スケーリング）
+
+### 2.1 品質対スパース性のパレートフロンティア（`16,384 → 8,192 → 4,096 → 2,048`）
+
+![品質対スパース性のパレートフロンティア](assets/pareto_quality_vs_budget.png)
+
+- **ほぼ無劣化のデフォルト設定 `8,192`（`128k` で `16×` BF16 / `56.9×` NVFP4 KV 圧縮）**：`H-NSAR` の Forward Softcapped KL は **`0.0233`**（`BF16`）／**`0.0281`**（`NVFP4`）を達成し、`Quest-Free`（`0.0520`）比で **KL を `-55.2%` 削減**しつつ、密モデルとの次トークン Top-1 一致率 **`96.81%`（`BF16`）／`96.75%`（`NVFP4`）** を維持します（密リファレンス `97.01%`）。
+- **高圧縮バジェット `4,096`（`128k` で `32×` BF16 / `113.8×` NVFP4 KV 圧縮）**：`H-NSAR` は Top-1 一致率 **`96.09%`（`BF16`）／`96.03%`（`NVFP4`）**、`NVFP4` KL **`0.0487`**、さらに **`100%` `8-needle`＋`100%` `3-hop`** の完全検索精度（`BF16`；`NVFP4` は `87.5%` / `100%`）を保ちながら、`128k` 時の 1 ステップあたり Global KV 読込量をわずか `14.6 MiB` に抑制します（密 BF16 では `1,664 MiB`）。
+- **極限帯域の `2,048` / `top 1%–2%` ニーポイント（`128k` で `64×` BF16 / `227.6×` NVFP4 KV 圧縮）**：`Quest-Calibrated`（静的ヘッド重み `832` 個、`NVFP4` KV）は 1 ステップあたり Global KV 読込量わずか `7.31 MiB` で **`0.0788` KL**、**`94.86%` Top-1 一致率**、および **`100%` `8-needle`・`100%` `3-hop`** リコールを達成します。
+- **数値パレート表の全データ**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) セクション 1 および [`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md) をご参照ください。
+
+### 2.2 長文プリフィル高速化と単一 32 GB GPU での `1M` トークン VRAM スケーリング
+
+![長文プリフィル速度と 1M トークン VRAM スケーリング](assets/scaling_speed_and_vram.png)
+
+- **52 層 `256k` プリフィル TTFT を `1.52×` 高速化（BF16 で `1.53×`）**：`H-NSAR @ 4,096` により、エンドツーエンド 52 層の `256k` Time-To-First-Token は **`70.1 s` から `46.0 s`**（`NVFP4` KV；`BF16` KV では `45.7 s`）へ短縮され、`128k` TTFT も **`26.1 s` から `22.6 s`（`1.15×`）** へと高速化されます。
+- **フラットな `O(1)` 末尾 `4k` チャンク遅延（`256k` で `2.13×` 高速）**：密 FlashAttention-2 の `4k` チャンク遅延が `64k → 128k → 256k` に伴い二乗オーダーで増加する（`784 ms → 1,086 ms → 1,659 ms`）のに対し、`H-NSAR @ 4,096` は 52 層の末尾チャンク遅延を **`733 ms → 763 ms → 778 ms`** にほぼフラットに保ちます。
+- **単一 32 GB GPU 上で `1,048,576`（`1M`）トークンを `19.97 GiB` で実動作実証**：52 層 `30.5B` バックボーンをロードした状態で、全 13 層の Global `NVFP4` ページド KV セッションに `1,048,576` トークンを実確保しても常駐 VRAM は **`19.97 GiB`（デコード時ピーク `20.53 GiB`）** に収まり、`32.0 GiB` 単一 GPU 上限に対して **`12.0 GiB` の余裕**を残します。Global KV 転送量は **`910×`（`4,096`）〜`1,820×`（`2,048`）** 圧縮され、`Quest-Calibrated @ 2,048` の 13 層 `CUDAGraph` デコードは `2.43 ms`（密 `NVFP4` 比 `1.32×` 高速）で完了します。
+- **詳細なスケーリング・レイテンシ表（`32k → 1M`）**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) セクション 2 をご参照ください。
+
+---
+
+## 3. クイックスタート：ワンクリック `vLLM` Docker サービング
+
+### 前提条件
+
+- Docker（`>= 24.0`）、Docker Compose v2、および NVIDIA Container Toolkit（`--gpus all`）が導入された Linux ホスト。
+- 単一の **32 GB 以上の NVIDIA GPU**（ネイティブ `W4A4` / `W4A16` `NVFP4` TensorCore 実行のため Blackwell `sm_120` を推奨）。
+- ローカルに配置された読み取り専用の **`Muse-Glimmer-1.5-30B-NVFP4`** チェックポイントディレクトリ（5 つの safetensors シャード、約 17.4 GB。コンテナ内の `/models/Muse-Glimmer-1.5-30B-NVFP4` へ厳格に `:ro` でマウントされます）。
+
+### 1 コマンドで起動
+
+```bash
+MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 docker compose up -d
+```
+
+便利な CLI ラッパースクリプトも利用できます：
+
+```bash
+# 必要に応じてイメージをビルドし、ポート 8000 で OpenAI 互換サーバーをバックグラウンド起動：
+MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
+
+# 起動ログと Global NoPE スパース・テレメトリをリアルタイム確認：
+./scripts/run_vllm_docker.sh logs
+
+# /health、/v1/models、/v1/chat/completions、および >2.5k トークン Needle テストを自動検証：
+./scripts/run_vllm_docker.sh verify
+
+# コンテナを安全に停止・削除：
+./scripts/run_vllm_docker.sh down
+```
+
+あるいは [`.env.example`](.env.example) を `.env` にコピーして `MODEL_PATH` を設定し、`docker compose up -d` を実行してください。
+
+---
+
+## 4. サービングプリセットと設定
+
+各プリセットは `docker compose up -d` の環境変数として直接渡すか、`.env` に記述して指定できます（全 14 種類の環境変数仕様は [`reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference`](reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference) を参照）：
+
+- **プリセット A — ほぼ無劣化の汎用・マルチファイル推論（デフォルト `8,192`）**：
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=hnsar \
+  MUSE_SPARSE_BUDGET=8192 \
+  MAX_MODEL_LEN=65536 \
+  docker compose up -d
+  ```
+- **プリセット B — バランス重視の高圧縮ロングコンテキスト（`4,096`、`32×–114×` KV 圧縮）**：
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=hnsar \
+  MUSE_SPARSE_BUDGET=4096 \
+  MAX_MODEL_LEN=131072 \
+  docker compose up -d
+  ```
+- **プリセット C — 極限帯域モード（`2,048` または `top_1pct`、ルーター不要の `Quest-Calibrated`）**：
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=quest_calibrated \
+  MUSE_SPARSE_BUDGET=2048 \
+  MAX_MODEL_LEN=131072 \
+  docker compose up -d
+  ```
+- **プリセット D — 無改変の密 `vLLM` ベースライン（A/B 比較用トグル）**：
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_ENABLE=0 \
+  docker compose up -d
+  ```
+
+主な制御項目：`MUSE_SPARSE_MODE`（`hnsar`、`quest_calibrated`、`quest_free`）、`MUSE_SPARSE_BUDGET`（`16384`、`8192`、`4096`、`2048`、`top_2pct`、`top_1pct`）、`MUSE_SPARSE_ENABLE`（`1` または `0`）、`MAX_MODEL_LEN`（デフォルト `65536`）、`GPU_MEMORY_UTILIZATION`（デフォルト `0.88`）、`PORT`（デフォルト `8000`）。全 14 個の環境変数については [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) をご覧ください。
+
+---
+
+## 5. OpenAI 互換 API の呼び出し
+
+### `curl`
+
+```bash
+curl -fsS http://localhost:8000/health
+curl -s http://localhost:8000/v1/models | python3 -m json.tool
+
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "muse-glimmer-1.5-30b-sparse",
+    "messages": [
+      {"role": "user", "content": "ハイブリッド SWA + NoPE アーキテクチャが KV ヘッド独立のスパースページルーティングから恩恵を受ける理由を説明してください。"}
+    ],
+    "temperature": 0.2,
+    "max_tokens": 256
+  }' | python3 -m json.tool
+```
+
+### Python（`openai` SDK）
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+
+resp = client.chat.completions.create(
+    model="muse-glimmer-1.5-30b-sparse",
+    messages=[
+        {"role": "system", "content": "あなたは簡潔で正確なシステムエンジニアリング・アシスタントです。"},
+        {"role": "user", "content": "Online-LSE による互いに素なパーティション統合が、選択済みトークンの二重計上をどのように防ぐか要約してください。"},
+    ],
+    temperature=0.0,
+    max_tokens=256,
+)
+print(resp.choices[0].message.content)
+```
+
+### 自動 API ＆ロングコンテキスト Needle 検証
+
+```bash
+python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test
+```
+
+---
+
+## 6. スタンドアロン Python 利用と研究再現
+
+### PyTorch で同梱 `H-NSAR` ルーターを読み込む
+
+```python
+from muse_sparse.attention import DEFAULT_BUNDLED_HNSAR_SAFETENSORS
+from muse_sparse.replay import load_hnsar_router_checkpoint
+
+cores, metadata = load_hnsar_router_checkpoint(
+    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
+    config_overrides={"budget_cap": 8192},
+    device="cuda",
+)
+print(metadata["num_parameters"], metadata["fusion_mode"])  # 6287840 online_lse
+```
+
+### ユニットテスト・Docker アセット・公開リポジトリ健全性チェックの実行（`< 30 s`、`<= 2.0 GiB` VRAM、厳格な読み取り専用）
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py"
+```
+
+### README チャートの再生成とセルフリプレイ・ベンチマークの完全再現
+
+```bash
+# results/t10_final_pareto_metrics.json から assets/*.png を直接再生成：
+python3 scripts/generate_readme_charts.py
+
+# セルフリプレイ・アライメント全体（軌跡生成、ルーターウォームアップ、粗粒度要約マージ、エンドツーエンド Logit 蒸留）およびパレート評価スイート：
+export MUSE_NVFP4_MODEL_PATH="/models/Muse-Glimmer-1.5-30B-NVFP4"
+export MUSE_BF16_MODEL_PATH="/models/Muse-Glimmer-1.5-30B"
+export MUSE_SPARSE_CACHE_DIR="./shared_cache"
+
+PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite --verify-readonly-only
+PYTHONPATH=src python3 -m muse_sparse.replay.generate_trajectories
+PYTHONPATH=src python3 -m muse_sparse.replay.train_stage12_hnsar
+PYTHONPATH=src python3 -m muse_sparse.replay.train_stage3_e2e_gkd
+PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
+```
+
+---
+
+## 7. リポジトリ構成
+
+```text
+├── Dockerfile                             # vllm/vllm-openai:nightly ベースに muse_sparse プラグインを統合
+├── docker-compose.yml                     # ワンクリック GPU OpenAI API デプロイ（厳格な :ro モデルマウント）
+├── .env.example                           # Docker Compose 用環境変数テンプレート
+├── assets/                                # 高解像度アーキテクチャ・パレート・1M スケーリングチャート
+├── scripts/
+│   ├── generate_readme_charts.py          # results/*.json を読み込む再現可能なチャート生成スクリプト
+│   ├── run_vllm_docker.sh                 # 補助 CLI（up / build / down / logs / status / verify）
+│   └── verify_openai_api.py               # 外部依存なしの /health、/v1/models、チャット、>2.5k Needle 検証ツール
+├── weights/
+│   ├── hnsar_stage3_routers_bf16.safetensors  # 同梱 12.01 MiB BF16 H-NSAR ルーター重み（6.29M パラメータ）
+│   └── router_manifest.json               # SHA-256 チェックサムおよびルーターハイパーパラメータ・マニフェスト
+├── configs/
+│   ├── calibrated_qhead_weights.json      # セルフリプレイ較正済み Quest-Calibrated Q ヘッド重み 832 個とオフセット
+│   └── selected_architecture_spec.json    # H-NSAR および Quest-Calibrated の完全アーキテクチャ仕様
+├── src/muse_sparse/                       # vLLM V1 ページドプラグイン、H-NSAR・Quest カーネル、リプレイ＆評価
+├── results/                               # 定量パレートおよびスケーリング指標の JSON アーティファクト
+├── reports/
+│   ├── benchmarks_and_configuration.md    # パレート／スケーリング完全数値表および 14 環境変数リファレンス
+│   └── final_sparse_attention_report.md   # 研究サーベイ・アブレーション・技術レポート全文
+└── tests/                                 # 読み取り専用ユニット・数値一致・Docker アセット・ゼロリーク検証テスト
+```
+
+---
+
+## ライセンス
+
+本プロジェクトは [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) の下で公開されています（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`、詳細：[`https://github.com/LUOXIAO92/mitnc`](https://github.com/LUOXIAO92/mitnc)）。ベースとなる `Muse-Glimmer-1.5-30B` のモデル重みは引き続きアップストリームのモデルライセンスに従います。

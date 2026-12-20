@@ -2,6 +2,8 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
+**English** | **[简体中文](README_zh.md)** | **[日本語](README_ja.md)**
+
 High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline**, bundled `12.01 MiB` `BF16` `H-NSAR` routers (`6,287,840` parameters across the **13 Global NoPE `32Q:2KV` layers**), and **one-click OpenAI-compatible `vLLM` Docker serving** for Meta's **`Muse-Glimmer-1.5-30B-NVFP4`**.
 
 - **Full Quantitative Tables & 14-Variable Serving Config Reference**: [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
