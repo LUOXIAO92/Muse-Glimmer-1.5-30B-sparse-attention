@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "Blackwell sm_120 NVFP4 PyTorch runtime, chunked autograd, and P=16 BF16/NVFP4 hierarchical paged KV engine for Muse-Glimmer-1.5-30B sparse attention."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { file = "LICENSE" }
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 
 [project.entry-points."vllm.general_plugins"]
 muse_sparse = "muse_sparse.serving.vllm_plugin:register_vllm_sparse_plugin"

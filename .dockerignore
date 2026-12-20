@@ -8,6 +8,7 @@ venv
 env
 CONTEXT.md
 AGENTS.md
+assets
 docs
 shared_cache
 replay_cache

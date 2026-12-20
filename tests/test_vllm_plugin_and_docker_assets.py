@@ -92,6 +92,8 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         pyproject_path = REPO_ROOT / "pyproject.toml"
         self.assertTrue(pyproject_path.is_file())
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("project", {}).get("license"), "LicenseRef-MITNC-1.0")
+        self.assertEqual(data.get("project", {}).get("license-files"), ["LICENSE"])
         eps = data.get("project", {}).get("entry-points", {})
         self.assertIn("vllm.general_plugins", eps)
         vllm_eps = eps["vllm.general_plugins"]
@@ -106,16 +108,55 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             ".dockerignore",
             "docker-compose.yml",
             ".env.example",
+            "LICENSE",
             "docker/entrypoint.sh",
             "scripts/run_vllm_docker.sh",
             "scripts/verify_openai_api.py",
+            "scripts/generate_readme_charts.py",
             "README.md",
+            "reports/benchmarks_and_configuration.md",
+            "assets/architecture_overview.png",
+            "assets/pareto_quality_vs_budget.png",
+            "assets/scaling_speed_and_vram.png",
             "weights/hnsar_stage3_routers_bf16.safetensors",
             "configs/calibrated_qhead_weights.json",
         )
         for rel in required_files:
             path = REPO_ROOT / rel
             self.assertTrue(path.is_file(), f"Missing required release asset: {rel}")
+
+        # Verify MITNC-1.0 license text & .dockerignore assets exclusion:
+        license_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("MIT + NO CLAUDE License (MITNC-1.0)", license_txt)
+        self.assertIn("SPDX-License-Identifier: LicenseRef-MITNC-1.0", license_txt)
+
+        dockerignore_lines = {
+            line.strip()
+            for line in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        self.assertIn("assets", dockerignore_lines)
+
+        # Verify PNG headers for all 3 README visual charts & reference tables doc:
+        png_magic = b"\x89PNG\r\n\x1a\n"
+        for png_rel in (
+            "assets/architecture_overview.png",
+            "assets/pareto_quality_vs_budget.png",
+            "assets/scaling_speed_and_vram.png",
+        ):
+            png_bytes = (REPO_ROOT / png_rel).read_bytes()
+            self.assertTrue(
+                png_bytes.startswith(png_magic),
+                f"Invalid PNG header in {png_rel}",
+            )
+            self.assertGreater(len(png_bytes), 50_000)
+
+        bench_doc_txt = (REPO_ROOT / "reports/benchmarks_and_configuration.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("MUSE_SPARSE_MODE", bench_doc_txt)
+        self.assertIn("MUSE_SPARSE_BUDGET", bench_doc_txt)
+        self.assertIn("| :--- |", bench_doc_txt)
 
         # Shell syntax validation (`bash -n`):
         for sh_rel in ("docker/entrypoint.sh", "scripts/run_vllm_docker.sh"):
@@ -150,8 +191,23 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             "8,192",
             "4,096",
             "2,048",
+            "MIT + NO CLAUDE License (MITNC-1.0)",
+            "LicenseRef-MITNC-1.0",
+            "Hybrid NoPE Sparse Attention Retrofit",
+            "reports/benchmarks_and_configuration.md",
+            "assets/architecture_overview.png",
+            "assets/pareto_quality_vs_budget.png",
+            "assets/scaling_speed_and_vram.png",
         ):
             self.assertIn(expected_section, readme_txt)
+
+        # Guarantee visual-first README.md contains zero Markdown data tables:
+        for line_no, line in enumerate(readme_txt.splitlines(), 1):
+            stripped = line.strip()
+            self.assertFalse(
+                stripped.startswith("|") or "| ---" in stripped or "| :---" in stripped,
+                f"Unexpected Markdown table row in README.md:{line_no}: {line}",
+            )
 
         # Verify `scripts/verify_openai_api.py` imports cleanly and generates >2,500-word/token haystack:
         spec = importlib.util.spec_from_file_location(

@@ -1,23 +1,71 @@
 # Muse-Glimmer-1.5-30B Sparse Attention (`H-NSAR` & `Tier-1` + One-Click `vLLM` Docker)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline**, bundled `12.01 MiB` `BF16` `Stage-3 H-NSAR` routers (`6,287,840` parameters across the **13 Global NoPE `32Q:2KV` layers**), and **one-click OpenAI-compatible `vLLM` Docker serving** for Meta's **`Muse-Glimmer-1.5-30B-NVFP4`**.
+
+- **Full Quantitative Tables & 14-Variable Serving Config Reference**: [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
+- **Full Research, Ablations, & Systems Report**: [`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
+- **Raw Machine-Readable Benchmark Artifacts**: [`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json)
 
 ---
 
 ## Highlights
 
-- **Targeted Hybrid Sparsity (`13` Global NoPE Layers Only)**: Leaves all **39 `sliding_attention` (`window = 2048`, RoPE)** layers 100% untouched (`78 MiB` fixed KV footprint at any context length) and compresses only the **13 Global NoPE (`rope_theta = 0`, `32Q:2KV` `16:1` GQA, `head_dim = 128`, `qk_norm = 3.87`, `output_gate_proj`)** layers (`3, 7, 11, ..., 51`).
-- **One-Click `vLLM` OpenAI Server (`docker compose up -d`)**: Native `vllm.general_plugins` integration (`muse_sparse`) over `vLLM V1`'s paged KV cache (`block_size = 16`, `torch.compile` + Piecewise CUDAGraphs, automatic short-context dense passthrough when `seq_len <= budget`, and `O(N/16)` incremental physical-block summaries) exposing `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`.
-- **Two Ready-to-Serve Aligned Sparse Modes (Bundled Out-of-the-Box)**:
-  1. **`Stage-3 H-NSAR` (`MUSE_SPARSE_MODE=hnsar`, Default)**: `6,287,840` self-replay-aligned router parameters (`0.0206%` of the frozen `30.5B` backbone, bundled in zero-pickle `BF16` format at [`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)) combining `SeerAttention-R AttnGate`, `H-NSAR-Fine16` (`Quest P=16` hybrid sub-page selection), retrofitted 2-branch dyadic `NSA/InfLLM-v2` `cmp` coarse compression, and **Convex Online-LSE Partition Merge** (`0` token double-counting).
+- **Targeted Hybrid Sparsity (`13` Global NoPE Layers Only)**: Leaves all **39 `sliding_attention` (`window = 2048`, RoPE)** layers 100% untouched (`78.0 MiB` fixed BF16 KV footprint at any context length) and compresses only the **13 Global NoPE (`rope_theta = 0`, `32Q:2KV` `16:1` GQA, `head_dim = 128`, `qk_norm = 3.87`, `output_gate_proj`)** layers (`3, 7, 11, ..., 51`).
+- **One-Click `vLLM` OpenAI Server (`docker compose up -d`)**: Native `vllm.general_plugins` integration (`muse_sparse`) over `vLLM V1`'s paged KV cache (`block_size = 16`, `torch.compile` + Piecewise CUDAGraphs, automatic short-context dense passthrough when `seq_len <= budget`, and `O(1)` incremental physical-block summaries) exposing `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`.
+- **Two Ready-to-Serve Self-Replay-Aligned Modes (Bundled Out-of-the-Box)**:
+  1. **`Stage-3 H-NSAR` (`MUSE_SPARSE_MODE=hnsar`, Default)**: `6,287,840` self-replay-aligned router parameters (`0.0206%` of the frozen `30.5B` backbone, bundled in zero-pickle `BF16` format at [`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)).
   2. **`Tier-1 Calibrated` (`MUSE_SPARSE_MODE=tier1_calibrated`)**: Ultra-lightweight `832`-scalar self-replay-calibrated NoPE Gate-Weighted `Quest/LServe P=16` + `XAttention B=64` baseline ([`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)), plus zero-parameter `tier1_free`.
-- **Strictly Monotonic `16k → 8k → 4k → 2k` Pareto Frontier & Single-32 GB GPU `256k–1M` Scaling**:
-  - At **`B = 8,192`** (`16×` BF16 / **`56.9×` NVFP4 Global KV read compression** at `128k`), `Stage-3 H-NSAR` retains **`96.81%` (`BF16`) / `96.75%` (`NVFP4`)** next-token Top-1 agreement with the dense reference (`vs 97.01%` Dense) and Forward Softcapped KL **`0.02330` (`-55.2%` lower KL than training-free Quest/XAttention)**.
-  - At **`B = 4,096`** (`32×` BF16 / **`113.8×` NVFP4 KV compression** at `128k`), `Stage-3 H-NSAR` achieves **`100%` `8-needle` & `100%` `3-hop`** retrieval (BF16) and accelerates end-to-end 52-layer `256k` prefill TTFT by **`1.53×` (`2.17×` faster tail `4k` chunk)** while fitting **`1,048,576` (`1M`) tokens in `19.97 GiB` resident VRAM** on a single 32 GB Blackwell GPU.
 
 ---
 
-## 1. Quickstart: One-Click `vLLM` Docker Serving
+## 1. Architecture & `H-NSAR` Design Lineage
+
+![Architecture Overview](assets/architecture_overview.png)
+
+- **39 Untouched Local Layers + 13 Sparse Global NoPE Layers**: `Muse-Glimmer-1.5-30B-NVFP4` (`30.5B` parameters, `14.59 GiB` frozen text-only GPU footprint) stacks 52 decoder layers as `[Local, Local, Local, Global] × 13`. Empirical profiling over `262,144` self-replay tokens shows the 13 Global NoPE layers carry `42.94%` of attention probability mass strictly beyond `2,048` tokens with strong `KV0` vs `KV1` head specialization (`0.507` page Jaccard), motivating independent `2 × B` (`16Q:1KV`) page tables per Global layer.
+- **Zero Short-Context Tax**: Whenever `seq_len <= B_eff`, `muse_sparse` delegates directly to `vLLM`'s native FlashAttention kernel with zero routing overhead.
+- **Unified `P = 16` Paged KV & Incremental Summaries**: Supports both `BF16` (`1,024 B/tok/layer`) and QAT Unit-Scale `NVFP4` (`288 B/tok/layer`, `3.56×` smaller physical HBM) Global KV pages with `O(1)` slot-mapped `(k_min, k_max)`, `AttnGate`, and dyadic `cmp` summaries.
+
+### What is `H-NSAR`? (Design Lineage & Attribution)
+
+**`H-NSAR` (*Hybrid NoPE Sparse Attention Retrofit*)** is this project's composite engineering architecture for retrofitting frozen hybrid `SWA + Global NoPE` models without full-backbone retraining. Rather than claiming a new standalone attention primitive, `H-NSAR` systematically combines four mature published sparse-attention mechanisms with two project-specific adaptations tailored to frozen `Muse-Glimmer-1.5-30B`:
+
+- **Reused Mature Foundations**:
+  - **Quest / LServe**: `P = 16` physical page channelwise `(k_min, k_max)` bounding-box upper-bound scoring over paged KV caches.
+  - **XAttention**: `B = 64` antidiagonal strided block-importance prefill scoring.
+  - **SeerAttention-R**: Post-training self-distilled `AttnGate` (`d_g = 64`) learned key-summary routing gates.
+  - **NSA / InfLLM-v2**: Multi-branch decomposition pairing fine token/page selection (`slc`) with a coarse block-compression summary branch (`cmp`, omitting NSA's 3rd sliding-window branch since 39 dedicated SWA-2048 layers already exist).
+- **Project-Specific Frozen-Backbone Adaptations**:
+  - **Convex Online-LSE Disjoint Partition Merging**: Replaces pretraining-style independent sigmoid branch gates (`nsa_sigmoid`, which double-count selected tokens and shift pre-`o_proj` norms on a frozen backbone) with an exact disjoint `Online-LSE` log-partition merge (`0` double-counting via remainder masks `n_rem = 0 -> -inf`, plus `scale_rem` horizon-remainder length-extrapolation stabilization), cutting 13-layer reconstruction error by `-11.1%` to `-38.9%` in controlled ablations.
+  - **`output_gate_proj`-Weighted `16:1` Per-KV-Head `Fine16` Sub-Page Refinement**: Uses the frozen backbone's own pre-`o_proj` sigmoid gate magnitudes (`r = +0.672` mean, `+0.940` at Layer 51 with true retrieval heads) to weight 16-query-head GQA page votes independently for `KV0` and `KV1`, dropping held-out `8,192`-budget Forward KL by `-62.7%` relative to `Block64` routing.
+
+---
+
+## 2. Visual Benchmark Results (`16k → 2k` Pareto & `64k → 1M` Scaling)
+
+### 2.1 Quality-vs-Sparsity Pareto Frontier (`16,384 → 8,192 → 4,096 → 2,048`)
+
+![Quality vs Sparsity Pareto Frontier](assets/pareto_quality_vs_budget.png)
+
+- **Near-Lossless `8,192` Default (`16×` BF16 / `56.9×` NVFP4 KV Compression @ `128k`)**: `Stage-3 H-NSAR` achieves Forward Softcapped KL **`0.0233`** (`BF16`) / **`0.0281`** (`NVFP4`) — **`-55.2%` lower KL** than training-free Quest/XAttention (`0.0520`) — while retaining **`96.81%` (`BF16`) / `96.75%` (`NVFP4`)** next-token Top-1 agreement with the dense model (`vs 97.01%` Dense reference).
+- **Aggressive `4,096` Budget (`32×` BF16 / `113.8×` NVFP4 KV Compression @ `128k`)**: `Stage-3 H-NSAR` maintains **`96.09%` (`BF16`) / `96.03%` (`NVFP4`)** Top-1 agreement, **`0.0487` NVFP4 KL**, and **`100%` `8-needle` + `100%` `3-hop` exact retrieval** (`BF16`; `87.5%` / `100%` `NVFP4`) while reading only `14.6 MiB` of Global KV per step at `128k` (vs `1,664 MiB` Dense BF16).
+- **Extreme `2,048` / `top 1%–2%` Knee (`64×` BF16 / `227.6×` NVFP4 KV Compression @ `128k`)**: `Tier-1 Calibrated` (`832` scalars, `NVFP4` KV) reaches **`0.0788` KL**, **`94.86%` Top-1 agreement**, and **`100%` `8-needle` & `100%` `3-hop` recall** at just `7.31 MiB` Global KV read per step.
+- **Full Numerical Pareto Tables**: See Section 1 of [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) and [`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md).
+
+### 2.2 Long-Context Prefill Speedup & Single-32 GB-GPU `1M`-Token VRAM Scaling
+
+![Long-Context Speed & 1M VRAM Scaling](assets/scaling_speed_and_vram.png)
+
+- **`1.52×` Faster 52-Layer `256k` Prefill TTFT (`1.53×` in BF16)**: `H-NSAR @ 4,096` cuts end-to-end 52-layer `256k` Time-To-First-Token from **`70.1 s` to `46.0 s`** (`NVFP4` KV; `45.7 s` `BF16` KV) and `128k` TTFT from **`26.1 s` to `22.6 s` (`1.15×`)**.
+- **Flat `O(1)` Tail `4k`-Chunk Latency (`2.13×` Faster at `256k`)**: While Dense FlashAttention-2 climbs quadratically across `64k → 128k → 256k` (`784 ms → 1,086 ms → 1,659 ms` per `4k` chunk), `H-NSAR @ 4,096` holds 52-layer tail-chunk latency flat at **`733 ms → 763 ms → 778 ms`**.
+- **Live `1,048,576` (`1M`) Tokens in `19.97 GiB` on a Single 32 GB GPU**: Allocating all 13 Global `NVFP4` paged KV sessions at `1,048,576` tokens alongside the loaded 52-layer `30.5B` backbone consumes **`19.97 GiB` resident VRAM (`20.53 GiB` peak decode)** — leaving **`12.0 GiB` headroom** below a `32.0 GiB` single-GPU ceiling while compressing Global KV traffic by **`910×` (`4,096`) to `1,820×` (`2,048`)** (`2.43 ms` 13-layer `CUDAGraph` decode with `Tier-1 @ 2,048`, `1.32×` faster than Dense `NVFP4`!).
+- **Full Scaling & Latency Tables (`32k → 1M`)**: See Section 2 of [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md).
+
+---
+
+## 3. Quickstart: One-Click `vLLM` Docker Serving
 
 ### Prerequisites
 
@@ -31,7 +79,7 @@ High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline*
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 docker compose up -d
 ```
 
-Or use the convenience wrapper script:
+Or use the convenience CLI wrapper:
 
 ```bash
 # Build (if needed) and start the detached OpenAI server on port 8000:
@@ -51,79 +99,53 @@ Alternatively, copy [`.env.example`](.env.example) to `.env`, set `MODEL_PATH`, 
 
 ---
 
-## 2. Configuration Presets & Environment Variables
+## 4. Serving Presets & Configuration
 
-Pass any preset inline to `docker compose up -d` or configure it in `.env`:
+Pass any preset inline to `docker compose up -d` or set variables in `.env` (full 14-variable specification table in [`reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference`](reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference)):
 
-### Preset A — Near-Lossless General & Multi-File Reasoning (`8k` Default)
+- **Preset A — Near-Lossless General & Multi-File Reasoning (`8,192` Default)**:
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=hnsar \
+  MUSE_SPARSE_BUDGET=8192 \
+  MAX_MODEL_LEN=65536 \
+  docker compose up -d
+  ```
+- **Preset B — Balanced Aggressive Long-Context Serving (`4,096`, `32×–114×` KV Compression)**:
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=hnsar \
+  MUSE_SPARSE_BUDGET=4096 \
+  MAX_MODEL_LEN=131072 \
+  docker compose up -d
+  ```
+- **Preset C — Extreme Bandwidth Knee (`2,048` or `top_1pct`, Lightweight `Tier-1 Calibrated`)**:
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=tier1_calibrated \
+  MUSE_SPARSE_BUDGET=2048 \
+  MAX_MODEL_LEN=131072 \
+  docker compose up -d
+  ```
+- **Preset D — Unmodified Dense `vLLM` Baseline (A/B Comparison Toggle)**:
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_ENABLE=0 \
+  docker compose up -d
+  ```
 
-```bash
-MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
-MUSE_SPARSE_MODE=hnsar \
-MUSE_SPARSE_BUDGET=8192 \
-MAX_MODEL_LEN=65536 \
-docker compose up -d
-```
-
-### Preset B — Balanced Aggressive Long-Context Serving (`4k`, `32×–114×` KV Compression)
-
-```bash
-MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
-MUSE_SPARSE_MODE=hnsar \
-MUSE_SPARSE_BUDGET=4096 \
-MAX_MODEL_LEN=131072 \
-docker compose up -d
-```
-
-### Preset C — Extreme Bandwidth Knee (`2k` or `top_1pct`, Lightweight `Tier-1 Calibrated`)
-
-```bash
-MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
-MUSE_SPARSE_MODE=tier1_calibrated \
-MUSE_SPARSE_BUDGET=2048 \
-MAX_MODEL_LEN=131072 \
-docker compose up -d
-```
-
-### Preset D — Vanilla Dense `vLLM` Baseline (A/B Comparison Toggle)
-
-```bash
-MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
-MUSE_SPARSE_ENABLE=0 \
-docker compose up -d
-```
-
-### Complete Serving Environment Variable Reference
-
-| Variable | Default | Supported Values & Description |
-| :--- | :--- | :--- |
-| `MODEL_PATH` | *(required on host)* | Host path to read-only `Muse-Glimmer-1.5-30B-NVFP4` directory (mounted `:ro`) |
-| `MUSE_SPARSE_ENABLE` | `1` | `1` activates the 13-layer Global NoPE sparse plugin; `0` runs unmodified dense `vLLM` |
-| `MUSE_SPARSE_MODE` | `hnsar` | `hnsar` (`Stage-3 H-NSAR` 6.29M-param routers), `tier1_calibrated` (`832` scalars), `tier1_free` |
-| `MUSE_SPARSE_BUDGET` | `8192` | `16384`, `8192`, `4096`, `2048` (or any integer `>= 16`), `top_2pct`, `top_1pct` |
-| `MUSE_SPARSE_LOG_EVERY` | `64` | Interval (in sparse Layer-51 steps) for `[muse_sparse]` active KV ratio telemetry logs |
-| `SERVED_MODEL_NAME` | `muse-glimmer-1.5-30b-sparse` | OpenAI model ID exposed on `/v1/models` and `/v1/chat/completions` |
-| `MAX_MODEL_LEN` | `65536` | Maximum context length allocated by `vLLM` (`65536` fits comfortably on 1× 32 GB GPU) |
-| `GPU_MEMORY_UTILIZATION` | `0.88` | Fraction of GPU VRAM allocated by `vLLM` (reserves ~3.5 GB headroom for sparse summaries & workspace) |
-| `MAX_NUM_SEQS` | `16` | Maximum concurrent sequences per batch |
-| `BLOCK_SIZE` | `16` | Paged KV block size (`16` tokens, matching `H-NSAR-Fine16` and `Quest P=16` pages) |
-| `LANGUAGE_MODEL_ONLY` | `1` | Skips multimodal vision tower weights for text-only `Muse-Glimmer-1.5-30B-NVFP4` serving |
-| `PORT` | `8000` | HTTP listen port on host and container |
-| `VLLM_API_KEY` | *(empty)* | Optional Bearer token authentication key for OpenAI endpoints |
-| `VLLM_EXTRA_ARGS` | *(empty)* | Additional CLI flags forwarded directly to `vllm serve` |
+Key controls: `MUSE_SPARSE_MODE` (`hnsar`, `tier1_calibrated`, `tier1_free`), `MUSE_SPARSE_BUDGET` (`16384`, `8192`, `4096`, `2048`, `top_2pct`, `top_1pct`), `MUSE_SPARSE_ENABLE` (`1` or `0`), `MAX_MODEL_LEN` (default `65536`), `GPU_MEMORY_UTILIZATION` (default `0.88`), and `PORT` (default `8000`). See [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) for all 14 environment variables.
 
 ---
 
-## 3. Querying the OpenAI-Compatible API
+## 5. Querying the OpenAI-Compatible API
 
 ### `curl`
 
 ```bash
-# Health & model list
 curl -fsS http://localhost:8000/health
 curl -s http://localhost:8000/v1/models | python3 -m json.tool
 
-# Chat completion
 curl -s http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
@@ -155,78 +177,11 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### Built-In Zero-Dependency Verification & Long-Context Needle Test
+### Automated API & Long-Context Needle Verification
 
 ```bash
 python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test
 ```
-
----
-
-## 4. Architecture Overview
-
-`Muse-Glimmer-1.5-30B-NVFP4` (`30.5B` parameters, `14.59 GiB` frozen text-only GPU footprint) stacks 52 decoder layers in a `[Local, Local, Local, Global] × 13` pattern:
-
-- **39 Local Layers (`sliding_attention`, `window = 2048`, `RoPE θ = 500,000`)**: Bounded at `78.0 MiB` total BF16 KV cache across all 39 layers regardless of context length; left **100% untouched** on `vLLM`'s native sliding-window kernel.
-- **13 Global NoPE Layers (`3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51`)**: Strict NoPE (`rope_theta = 0`), `32 Q : 2 KV` (`16:1` GQA, `head_dim = 128`), weightless `qk_norm` with query pre-scale `3.87`, and pre-`o_proj` sigmoid `output_gate_proj`. Empirical profiling over `262,144` self-replay tokens shows these 13 layers carry `42.94%` of probability mass strictly beyond `2,048` tokens with strong `KV0` vs `KV1` specialization (`0.507` page Jaccard), motivating independent `2 × B` (`16Q:1KV`) page tables per Global layer.
-
-```mermaid
-flowchart LR
-    subgraph Backbone["Muse-Glimmer-1.5-30B-NVFP4 (52 Layers)"]
-        SWA["39 SWA-2048 RoPE Layers (Native vLLM SWA, 78 MiB Fixed KV)"]
-        GLOB["13 Global NoPE 32Q:2KV Layers (3, 7, ..., 51; qk_norm=3.87, gate_proj)"]
-    end
-    subgraph PagedKV["vLLM V1 Paged KV Cache (block_size = 16)"]
-        RAW["Physical 16-Token KV Pages"]
-        SUM["O(1) Slot-Mapped Page Summaries (k_min, k_max, k_avg, cmp_16)"]
-    end
-    subgraph SparseEngine["muse_sparse Global NoPE Execution"]
-        PASS["Short-Context Fastpath: seq_len <= B_eff -> Native vLLM Attention"]
-        HNSAR["Stage-3 H-NSAR (6.29M Params): AttnGate + Fine16 Hybrid + Dyadic cmp + Convex Online-LSE Merge"]
-        TIER1["Tier-1 Calibrated (832 Scalars): Gate-Weighted Quest P=16 + XAttention B=64"]
-    end
-    SWA --> GLOB
-    GLOB --> PagedKV
-    PagedKV --> PASS
-    PagedKV --> HNSAR
-    PagedKV --> TIER1
-```
-
----
-
-## 5. Benchmark Results (`16k → 2k` Pareto Frontier & `32k → 1M` Scaling)
-
-All quality metrics are evaluated on the 12-case held-out self-replay benchmark (`16k..128k` across Math CoT, Multi-File Code, Diffuse Synthesis, and Multi-Needle/Multi-Hop QA; `0` sequence overlap with the `2.29M`-token self-replay alignment set; full raw metrics in [`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json) and [`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)).
-
-### 5.1 Quality-vs-Sparsity Pareto Frontier (`BF16` & Unit-Scale `NVFP4` Global KV)
-
-| Active Global Budget | Method | `BF16 KV` Forward Softcap KL ↓ | `NVFP4 KV` Forward Softcap KL ↓ | `BF16` / `NVFP4` Top-1 Agree ↑ | `BF16` / `NVFP4` Mean NLL Drift ↓ | `BF16` `8-Needle` / `3-Hop` ↑ | Global KV Read @ `128k` (`BF16` / `NVFP4` vs Dense BF16) |
-| :---: | :--- | ---: | ---: | :---: | :---: | :---: | :---: |
-| **`Full` (`100%`)** | **Dense Reference** | **`0.011705`** | **`0.015818`** | **`97.01%` / `96.68%`** | `-0.00405` / `+0.00030` | **`100.0%` / `100.0%`** | `1,664 MiB` (`1.0×`) / `468 MiB` (`3.6×`) |
-| **`16,384` (`12.5%`)** | `tier1_free` | `0.037911` | — | `95.51%` / — | `+0.02227` / — | `50.0%` / `100.0%` | `208 MiB` (`8.0×`) / — |
-| **`16,384` (`12.5%`)** | `tier1_calibrated` | `0.037684` | **`0.018707`** | `95.25%` / **`96.48%`** | `+0.02408` / **`+0.00386`** | `50.0%` / `100.0%` | `208 MiB` (`8.0×`) / **`58.5 MiB` (`28.4×`)** |
-| **`16,384` (`12.5%`)** | **`hnsar` (`Stage-3`)** | **`0.021975`** | `0.023461` | **`96.35%`** / `96.16%` | **`+0.00475`** / `+0.00762` | **`100.0%` / `100.0%`** | `208 MiB` (`8.0×`) / **`58.5 MiB` (`28.4×`)** |
-| **`8,192` (`6.25%`)** | `tier1_free` | `0.052040` | — | `94.60%` / — | `+0.03584` / — | `43.75%` / `100.0%` | `104 MiB` (`16.0×`) / — |
-| **`8,192` (`6.25%`)** | `tier1_calibrated` | `0.055825` | **`0.027579`** | `94.40%` / **`96.88%`** | `+0.03779` / **`+0.00957`** | `43.75%` / `100.0%` | `104 MiB` (`16.0×`) / **`29.3 MiB` (`56.9×`)** |
-| **`8,192` (`6.25%`)** | **`hnsar` (`Fine16`)** | **`0.023301`** | `0.028083` | **`96.81%`** / `96.75%` | **`+0.00724`** / `+0.01195` | `81.25%` / **`100.0%`** | `104 MiB` (`16.0×`) / **`29.3 MiB` (`56.9×`)** |
-| **`4,096` (`3.13%`)** | `tier1_calibrated` | `0.066028` | **`0.047829`** | `94.60%` / `95.77%` | `+0.05602` / **`+0.02768`** | **`100.0%` / `100.0%`** | `52 MiB` (`32.0×`) / **`14.6 MiB` (`113.8×`)** |
-| **`4,096` (`3.13%`)** | **`hnsar` (`Fine16`)** | **`0.052981`** | `0.048664` | **`96.09%` / `96.03%`** | **`+0.03976`** / `+0.03352` | **`100.0%` / `100.0%`** | `52 MiB` (`32.0×`) / **`14.6 MiB` (`113.8×`)** |
-| **`2,048` (`1.56%`)** | **`tier1_calibrated`** | **`0.085757`** | **`0.078750`** | **`94.79%` / `94.86%`** | **`+0.06795` / `+0.06030`** | `81.25%` (`100%` NVFP4) / **`100.0%`** | `26 MiB` (`64.0×`) / **`7.3 MiB` (`227.6×`)** |
-| **`2,048` (`1.56%`)** | `hnsar` (`Fine16`) | `0.092995` | `0.099783` | `93.69%` / `93.36%` | `+0.08111` / `+0.08622` | `81.25%` / **`100.0%`** | `26 MiB` (`64.0×`) / **`7.3 MiB` (`227.6×`)** |
-| **`top 2%` (`min=2k`)** | `tier1_calib` / `hnsar` | **`0.08552`** / `0.09217` | **`0.08163`** / `0.09707` | **`94.79%`** / `93.69%` | **`+0.0678`** / `+0.0804` | `81.25%` (`100%` NVFP4) / **`100.0%`** | `33.1 MiB` (`50.3×`) / **`9.3 MiB` (`178×`)** |
-| **`top 1%` (`min=2k`)** | `tier1_calib` / `hnsar` | **`0.08576`** / `0.09300` | **`0.07875`** / `0.09978` | **`94.79%`** / `93.69%` | **`+0.0680`** / `+0.0811` | `81.25%` (`100%` NVFP4) / **`100.0%`** | `26.0 MiB` (`64.0×`) / **`7.3 MiB` (`227.6×`)** |
-
-### 5.2 Long-Context Wall-Clock & VRAM Scaling on Single 32 GB Blackwell GPU (`sm_120`)
-
-| Context Length | Configuration | 52-Layer Prefill TTFT | Tail `4k`-Chunk Latency | 13-Global-Layer `CUDAGraph` Decode | Resident VRAM (`30.5B` + KV) | Global KV Read Compression |
-| :---: | :--- | ---: | ---: | ---: | ---: | :---: |
-| **`64k`** | Dense (`BF16 KV`) | `11.02 s` | `784.1 ms` | `0.32 ms` | `15.87 GiB` | `1.0×` |
-| **`64k`** | **`H-NSAR @ 4k` (`NVFP4 KV`)** | `11.01 s` | **`733.3 ms`** | `4.10 ms` | **`17.11 GiB`** | **`56.9×`** |
-| **`128k`** | Dense (`BF16 KV`) | `26.09 s` | `1,085.7 ms` | `1.22 ms` | `16.68 GiB` | `1.0×` |
-| **`128k`** | **`H-NSAR @ 4k` (`NVFP4 KV`)** | **`22.60 s` (`1.15×`)** | **`763.1 ms` (`1.42×`)** | `4.68 ms` (`1.68 ms` `Tier-1`) | **`17.40 GiB`** | **`113.8×`** |
-| **`256k`** | Dense (`BF16 KV`) | `70.08 s` | `1,659.3 ms` | `2.26 ms` | `18.31 GiB` | `1.0×` |
-| **`256k`** | **`H-NSAR @ 4k` (`NVFP4 KV`)** | **`46.00 s` (`1.52×`)** | **`778.1 ms` (`2.13×`)** | `5.73 ms` (`1.74 ms` `Tier-1`) | **`17.99 GiB`** | **`227.6×`** |
-| **`1M` (`1,048,576`)** | **`Tier-1 @ 2k` / `H-NSAR @ 4k` (`NVFP4 KV`)** | — | — | **`2.43 ms` (`1.32×` > Dense NVFP4)** / `11.14 ms` | **`19.97 GiB`** (`20.53 GiB` peak) | **`1,820.4×` / `910.2×`** |
 
 ---
 
@@ -252,24 +207,21 @@ print(metadata["num_parameters"], metadata["fusion_mode"])  # 6287840 online_lse
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-### Reproduce Full Self-Replay Alignment & Pareto Benchmarks
+### Regenerate Visual README Charts & Reproduce Full Self-Replay Benchmarks
 
 ```bash
+# Regenerate assets/*.png directly from results/t10_final_pareto_metrics.json:
+python3 scripts/generate_readme_charts.py
+
+# Full Stage 0-3 self-replay alignment & Pareto evaluation suite:
 export MUSE_NVFP4_MODEL_PATH="/models/Muse-Glimmer-1.5-30B-NVFP4"
 export MUSE_BF16_MODEL_PATH="/models/Muse-Glimmer-1.5-30B"
 export MUSE_SPARSE_CACHE_DIR="./shared_cache"
 
-# 1. Verify read-only base model checkpoints:
 PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite --verify-readonly-only
-
-# 2. Generate 100% self-replay trajectory shards (Stage 0):
 PYTHONPATH=src python3 -m muse_sparse.replay.generate_trajectories
-
-# 3. Run Stage 1 AttnGate warmup, Stage 2 fusion ablation, and Stage 3 end-to-end GKD alignment:
 PYTHONPATH=src python3 -m muse_sparse.replay.train_stage12_hnsar
 PYTHONPATH=src python3 -m muse_sparse.replay.train_stage3_e2e_gkd
-
-# 4. Run full 16k -> 2k & 32k -> 1M Pareto evaluation suite:
 PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ```
 
@@ -281,8 +233,9 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ├── Dockerfile                             # Layered on vllm/vllm-openai:nightly with muse_sparse plugin
 ├── docker-compose.yml                     # One-click GPU OpenAI API deployment (read-only :ro model mount)
 ├── .env.example                           # Environment variable template for Docker Compose
-├── docker/entrypoint.sh                   # Container entrypoint launching vllm serve
+├── assets/                                # High-DPI visual architecture, Pareto, & 1M scaling charts
 ├── scripts/
+│   ├── generate_readme_charts.py          # Reproducible chart generator reading results/*.json
 │   ├── run_vllm_docker.sh                 # Helper CLI (up / build / down / logs / status / verify)
 │   └── verify_openai_api.py               # Zero-dependency /health, /v1/models, chat, & >2.5k needle verifier
 ├── weights/
@@ -291,15 +244,11 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ├── configs/
 │   ├── calibrated_qhead_weights.json      # 832 self-replay-calibrated Tier-1 Q-head weights & offsets
 │   └── selected_architecture_spec.json    # Complete H-NSAR & Tier-1 architectural specification
-├── src/muse_sparse/
-│   ├── serving/vllm_plugin.py             # Native vLLM general_plugins Global NoPE paged sparse engine
-│   ├── attention/                         # Stage-3 H-NSAR & Tier-1 Quest/XAttention/Loki implementations
-│   ├── kv_cache/                          # P=16 BF16 & unit-scale NVFP4 hierarchical paged KV engine
-│   ├── runtime/                           # Blackwell sm_120 NVFP4 linear kernels & standalone model loader
-│   ├── replay/                            # Stage 0 self-replay generator & Stage 1-3 alignment trainers
-│   └── eval/                              # Held-out long-contextKL/needle/multi-hop & scaling benchmarks
+├── src/muse_sparse/                       # vLLM V1 paged plugin, H-NSAR/Tier-1 kernels, replay & eval
 ├── results/                               # Quantitative Pareto & scaling metrics JSON artifacts
-├── reports/                               # Research surveys, ablations, & final technical report
+├── reports/
+│   ├── benchmarks_and_configuration.md    # Complete numerical Pareto/scaling tables & 14 env var specs
+│   └── final_sparse_attention_report.md   # Full research survey, ablations, & technical report
 └── tests/                                 # Read-only unit, parity, Docker-asset, & zero-leak hygiene tests
 ```
 
@@ -307,4 +256,4 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 
 ## License
 
-Released under the [MIT License](LICENSE). Base `Muse-Glimmer-1.5-30B` weights remain subject to their upstream model license.
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`; see [`https://github.com/LUOXIAO92/mitnc`](https://github.com/LUOXIAO92/mitnc)). Base `Muse-Glimmer-1.5-30B` weights remain subject to their upstream model license.
