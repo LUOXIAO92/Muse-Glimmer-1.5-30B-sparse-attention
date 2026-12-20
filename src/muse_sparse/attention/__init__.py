@@ -43,6 +43,7 @@ from .hnsar_attention import (
     compute_hnsar_budget_plan,
     count_trainable_parameters,
     make_hnsar_adapter_factory,
+    seed_hnsar_cores_from_calibrated_json,
 )
 
 __all__ = [
@@ -86,4 +87,5 @@ __all__ = [
     "make_tier1_adapter_factory",
     "score_loki_prefill_blocks",
     "score_xattention_blocks",
+    "seed_hnsar_cores_from_calibrated_json",
 ]
