@@ -4,18 +4,19 @@
 
 **[English](README.md)** | **简体中文** | **[日本語](README_ja.md)**
 
-面向 Meta **`Muse-Glimmer-1.5-30B-NVFP4`** 的高效稀疏注意力推理运行时、**100% 自回放对齐流水线（Self-Replay Alignment）**、内置 `12.01 MiB` `BF16` `H-NSAR` 路由器权重（覆盖全部 **13 个全局 NoPE `32Q:2KV` 层**，共 `6,287,840` 参数），以及**一键式 OpenAI 兼容 `vLLM` Docker 推理服务**。
+面向 Meta **`Muse-Glimmer-1.5-30B-NVFP4`** 的高效稀疏注意力推理运行时、**100% 自回放对齐流水线（Self-Replay Alignment）**、内置 `12.01 MiB` `BF16` `H-NSAR` 路由器权重（覆盖全部 **13 个全局 NoPE `32Q:2KV` 层**，共 `6,287,840` 参数），以及**默认开启完整视觉 + 文本多模态（`LANGUAGE_MODEL_ONLY=0`）的一键式 OpenAI 兼容 `vLLM` Docker 推理服务**。
 
-- **完整定量数据表与 14 项服务环境变量参考**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
+- **多模态实测端到端对比与 `16k–128k` 流式速度报告**：[`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)（[`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json)）
+- **完整定量数据表与 15 项服务环境变量参考**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
 - **完整研究调研、消融实验与系统技术报告**：[`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
-- **原始机器可读基准测试数据**：[`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json)
+- **原始帕累托与 `1M` 扩展性基准数据**：[`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json)
 
 ---
 
 ## 核心亮点
 
 - **精准混合稀疏（仅压缩 `13` 个全局 NoPE 层）**：完全保留全部 **39 个 `sliding_attention`（`window = 2048`，RoPE）** 局部滑动窗口层原样不变（任意上下文长度下均固定占用 `78.0 MiB` BF16 KV 显存），仅对 **13 个全局 NoPE 层（`rope_theta = 0`、`32Q:2KV` `16:1` GQA、`head_dim = 128`、`qk_norm = 3.87`、`output_gate_proj`）**（层号 `3, 7, 11, ..., 51`）实施稀疏路由与 KV 压缩。
-- **一键 `vLLM` OpenAI API 服务（`docker compose up -d`）**：通过 `vllm.general_plugins` 原生插件机制（`muse_sparse`）直接接入 `vLLM V1` 分页 KV 缓存（`block_size = 16`，兼容 `torch.compile` 与 Piecewise CUDAGraphs，当 `seq_len <= budget` 时自动零开销回退至原生稠密算子，并支持 `O(1)` 增量式物理块摘要更新），即刻提供 `/v1/chat/completions`、`/v1/completions`、`/v1/models` 与 `/health` 接口。
+- **一键多模态 `vLLM` OpenAI API 服务（`docker compose up -d`，默认 `LANGUAGE_MODEL_ONLY=0`）**：通过 `vllm.general_plugins` 原生插件机制（`muse_sparse`）直接接入 `vLLM V1` 分页 KV 缓存（`block_size = 16`，支持 `MXFP8` + `W4A16_NVFP4` 视觉编码器流式反量化至 `BF16` 以默认提供完整视觉 + 文本多模态推理，批处理稀疏解码在 `32k c=8` 下可达 **`100.0 tok/s`**，当 `seq_len <= budget` 时自动零开销回退至原生稠密算子，并支持 `O(1)` 增量式物理块摘要更新），即刻提供 `/v1/chat/completions`、`/v1/completions`、`/v1/models` 与 `/health` 接口；如需纯文本模式可设置 `LANGUAGE_MODEL_ONLY=1`。
 - **开箱即用的双模式服务架构**：
   1. **`H-NSAR`（`MUSE_SPARSE_MODE=hnsar`，默认模式）**：学习式稀疏路由 + 粗粒度摘要融合模式，包含 `6,287,840` 个经自回放对齐的参数（仅占冻结 `30.5B` 主干参数的 `0.0206%`，以无 pickle 的 `BF16` Safetensors 格式内置于 [`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)）。
   2. **`Quest-Calibrated`（`MUSE_SPARSE_MODE=quest_calibrated`）**：免路由网络的逐头校准 NoPE 门控加权 `Quest/LServe P=16` + `XAttention B=64` 模式（仅 `832` 个静态注意力头权重、`0` 层神经路由器；见 [`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)），同时支持零参数免训练基线 **`Quest-Free`**（`MUSE_SPARSE_MODE=quest_free`）。
@@ -45,9 +46,18 @@
 
 ---
 
-## 2. 可视化基准评测结果（`16k → 2k` 帕累托前沿与 `64k → 1M` 扩展性）
+## 2. 可视化基准评测结果（多模态端到端对比、`16k → 2k` 帕累托前沿与 `64k → 1M` 扩展性）
 
-### 2.1 质量-稀疏度帕累托前沿（`16,384 → 8,192 → 4,096 → 2,048`）
+### 2.1 多模态 `vLLM` 实测端到端精度与 `16k–128k` 流式吞吐速度
+
+![多模态端到端基准精度与 16k–128k 流式速度对比](assets/head_to_head_benchmarks.png)
+
+- **强推理能力与零短上下文损失（`H-NSAR @ 8,192`，全部 `9/9` 评测集共 `1,439` 题）**：在 `AIME 2025` 取得 **`93.33%`**（`30%` 样本触发 `>8k` 长思维链稀疏路由），在 `GPQA Diamond` 取得 **`85.86%`**（物理 `95.35%`，`17.2%` 触发稀疏路由），在 `IFEval` 取得 **`89.46%`** prompt-strict（`90.94%` prompt-loose），高于 `Full Attention NVFP4` 的 `88.35%`（`+1.11%`）。在全部 4 个短上下文评测集（`IFEval`、`OCRBench`、`MMMU`、`MathVista`）上，原生 FlashAttention 透传保持完全无损（相对 `Full Attention NVFP4` 平均差值仅 `+0.03%`）。
+- **长上下文与 `>8k` 多图视觉检索（`100%` 激活稀疏路由）**：在覆盖全部 13 类任务的 **`RULER 16k`** 上与 `Full Attention NVFP4` **完全打平（`97.69%` vs. `97.69%`，`+0.00%`）**；在平均 `14.7k` token 的 **`>8k` 多图 VQA** 上领先稠密基线（**`88.33%` vs. `86.67%`，`+1.66%`**）；在 `RULER 32k` 上有 `10 / 13` 子任务保持 `>= 90%`（总体 `88.85%` vs. `99.23%`，差距主要集中于随机 UUID `niah_single_3` 与全篇词频统计 `cwe`）。
+- **恒定 `O(1)` `16k → 128k` 解码与 `100.0 tok/s` 并发吞吐**：单张 `32 GB` GPU 在常驻 `1.8B` 视觉编码器（`LANGUAGE_MODEL_ONLY=0`）的实测服务下，`H-NSAR @ 8,192` 的单流解码速度在 `16k → 128k` 区间保持平直 `O(1)`（**`18.7 → 18.6 → 19.8 → 18.5 tok/s`**），并发批处理可达 **`91.2 tok/s`（`16k c=8`）** 与 **`100.0 tok/s`（`32k c=8`）**（`64k c=4` 达 `54.5 tok/s`，`128k c=2` 达 `30.5 tok/s`），同时冷启动 Prefill TTFT 呈平滑 `O(N)` 线性增长（`4.86 s → 12.78 s → 25.89 s → 54.21 s`）。
+- **官方模型卡审计与完整子任务表**：Meta 官方 `NVFP4` 模型卡直接照抄了 `BF16` 基准表（包含 `MMMU-Pro = 80.0%`）并在正文中披露了约 `-1.3%` 的 `NVFP4` 平均量化折损；完整子任务明细与正在进行的 `Full Attention NVFP4` 长思维链追踪见 [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)。
+
+### 2.2 质量-稀疏度帕累托前沿（`16,384 → 8,192 → 4,096 → 2,048`）
 
 ![质量与稀疏度帕累托前沿](assets/pareto_quality_vs_budget.png)
 
@@ -56,7 +66,7 @@
 - **极限 `2,048` / `top 1%–2%` 拐点（`128k` 下 `64×` BF16 / `227.6×` NVFP4 KV 压缩）**：采用 `Quest-Calibrated`（`832` 个静态头权重 + `NVFP4` KV）在每步仅读取 `7.31 MiB` 全局 KV 的极端带宽约束下，达到 **`0.0788` KL**、**`94.86%` Top-1 一致率**，并取得 **`100%` `8-needle` 与 `100%` `3-hop`** 召回率。
 - **完整定量帕累托数据表**：请参阅 [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) 第 1 节与 [`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)。
 
-### 2.2 长上下文 Prefill 加速与单张 32 GB GPU 的 `1M` Token 显存扩展
+### 2.3 长上下文 Prefill 加速与单张 32 GB GPU 的 `1M` Token 显存扩展
 
 ![长上下文加速与 1M 显存扩展](assets/scaling_speed_and_vram.png)
 
@@ -90,7 +100,7 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
 # 实时查看启动日志与全局 NoPE 层稀疏遥测信息：
 ./scripts/run_vllm_docker.sh logs
 
-# 自动执行 /health、/v1/models、/v1/chat/completions 及 >2.5k-token 大海捞针校验：
+# 自动执行 /health、/v1/models、/v1/chat/completions、>2.5k-token 大海捞针及视觉+文本多模态校验：
 ./scripts/run_vllm_docker.sh verify
 
 # 停止并清理容器：
@@ -103,7 +113,7 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
 
 ## 4. 服务预设与配置参数
 
-可通过命令行环境变量或 `.env` 文件切换任意预设（全部 14 个环境变量的完整说明见 [`reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference`](reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference)）：
+可通过命令行环境变量或 `.env` 文件切换任意预设（全部 15 个环境变量的完整说明见 [`reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference`](reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference)）：
 
 - **预设 A — 近无损通用对话与多文件推理（默认 `8,192`）**：
   ```bash
@@ -136,7 +146,7 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
   docker compose up -d
   ```
 
-核心控制项：`MUSE_SPARSE_MODE`（`hnsar`、`quest_calibrated`、`quest_free`）、`MUSE_SPARSE_BUDGET`（`16384`、`8192`、`4096`、`2048`、`top_2pct`、`top_1pct`）、`MUSE_SPARSE_ENABLE`（`1` 或 `0`）、`MAX_MODEL_LEN`（默认 `65536`）、`GPU_MEMORY_UTILIZATION`（默认 `0.88`）及 `PORT`（默认 `8000`）。完整 14 项环境变量规范请参阅 [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)。
+核心控制项：`MUSE_SPARSE_MODE`（`hnsar`、`quest_calibrated`、`quest_free`）、`MUSE_SPARSE_BUDGET`（`16384`、`8192`、`4096`、`2048`、`top_2pct`、`top_1pct`）、`MUSE_SPARSE_ENABLE`（`1` 或 `0`）、`LANGUAGE_MODEL_ONLY`（默认 `0` 开启完整视觉 + 文本多模态服务；设为 `1` 可切换纯文本模式）、`LIMIT_MM_PER_PROMPT`（默认 `{"image":8,"video":0}`）、`MAX_MODEL_LEN`（默认 `65536`）、`GPU_MEMORY_UTILIZATION`（默认 `0.88`）及 `PORT`（默认 `8000`）。完整 15 项环境变量规范请参阅 [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)。
 
 ---
 
@@ -179,10 +189,10 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### 自动化 API 与长上下文大海捞针校验
+### 自动化 API、长上下文大海捞针与多模态视觉校验
 
 ```bash
-python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test
+python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test --multimodal-test
 ```
 
 ---
@@ -235,21 +245,23 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ├── Dockerfile                             # 基于 vllm/vllm-openai:nightly 构建，集成 muse_sparse 插件
 ├── docker-compose.yml                     # 一键 GPU OpenAI API 部署配置（严格 :ro 只读模型挂载）
 ├── .env.example                           # Docker Compose 环境变量配置模板
-├── assets/                                # 高分辨率架构图、帕累托前沿图与 1M 扩展性可视化图表
+├── assets/                                # 高分辨率架构图、端到端对比与流式速度图、帕累托图与 1M 扩展性图表
 ├── scripts/
 │   ├── generate_readme_charts.py          # 基于 results/*.json 的可复现图表生成脚本
+│   ├── run_head_to_head_benchmarks.py     # 可断点续跑的 9 项端到端精度与 16k–128k 流式速度评测脚本
 │   ├── run_vllm_docker.sh                 # 便捷管理脚本（up / build / down / logs / status / verify）
-│   └── verify_openai_api.py               # 零外部依赖的 /health、/v1/models、对话与 >2.5k 大海捞针校验脚本
+│   └── verify_openai_api.py               # 零外部依赖的 /health、/v1/models、对话、大海捞针与多模态校验脚本
 ├── weights/
 │   ├── hnsar_stage3_routers_bf16.safetensors  # 内置 12.01 MiB BF16 H-NSAR 路由器权重（6.29M 参数）
 │   └── router_manifest.json               # SHA-256 校验和与路由器超参数清单
 ├── configs/
 │   ├── calibrated_qhead_weights.json      # 832 个自回放校准的 Quest-Calibrated Q 头权重与偏置
 │   └── selected_architecture_spec.json    # 完整 H-NSAR 与 Quest-Calibrated 架构规格定义
-├── src/muse_sparse/                       # vLLM V1 分页插件、H-NSAR 与 Quest 算子、自回放与评测代码
-├── results/                               # 定量帕累托与长上下文扩展性 JSON 指标产物
+├── src/muse_sparse/                       # vLLM V1 分页插件、多模态视觉反量化、H-NSAR 与 Quest 算子
+├── results/                               # 端到端基准、流式速度、帕累托与长上下文扩展性 JSON 产物
 ├── reports/
-│   ├── benchmarks_and_configuration.md    # 完整数值帕累托/扩展性数据表与 14 项环境变量规范
+│   ├── head_to_head_benchmarks.md         # 多模态 9 项端到端精度与 16k–128k 流式速度实测报告
+│   ├── benchmarks_and_configuration.md    # 完整数值帕累托/扩展性数据表与 15 项环境变量规范
 │   └── final_sparse_attention_report.md   # 完整文献调研、消融实验与系统研究报告
 └── tests/                                 # 只读单元测试、数值一致性、Docker 资产与零泄露发布检查
 ```

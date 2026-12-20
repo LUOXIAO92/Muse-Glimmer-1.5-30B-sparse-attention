@@ -2,7 +2,8 @@
 
 This document provides the full numerical tables behind the visual charts in [`../README.md`](../README.md), along with the complete environment-variable reference for one-click `vLLM` Docker serving.
 
-- **Raw Machine-Readable Metrics**: [`../results/t10_final_pareto_metrics.json`](../results/t10_final_pareto_metrics.json)
+- **Raw Machine-Readable Metrics**: [`../results/t10_final_pareto_metrics.json`](../results/t10_final_pareto_metrics.json) & [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json)
+- **Live Multimodal Head-to-Head & `16k–128k` Speed Report**: [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md)
 - **Full Research & Ablation Report**: [`./final_sparse_attention_report.md`](./final_sparse_attention_report.md)
 - **Reproducible Chart Generator**: [`../scripts/generate_readme_charts.py`](../scripts/generate_readme_charts.py)
 
@@ -54,7 +55,7 @@ Measured on a single `32 GB` Blackwell GPU (`sm_120`, `14.59 GiB` frozen `Muse-G
 
 ## 3. Complete `vLLM` Docker Serving Environment Variable Reference
 
-All 14 environment variables supported by [`../docker-compose.yml`](../docker-compose.yml), [`../.env.example`](../.env.example), and [`../docker/entrypoint.sh`](../docker/entrypoint.sh):
+All 15 environment variables supported by [`../docker-compose.yml`](../docker-compose.yml), [`../.env.example`](../.env.example), and [`../docker/entrypoint.sh`](../docker/entrypoint.sh):
 
 | Variable | Default | Supported Values & Description |
 | :--- | :--- | :--- |
@@ -68,7 +69,37 @@ All 14 environment variables supported by [`../docker-compose.yml`](../docker-co
 | `GPU_MEMORY_UTILIZATION` | `0.88` | Fraction of GPU VRAM allocated by `vLLM` (reserves ~3.5 GB headroom for sparse page summaries & workspace) |
 | `MAX_NUM_SEQS` | `16` | Maximum concurrent sequences per batch |
 | `BLOCK_SIZE` | `16` | Paged KV block size (`16` tokens, matching `P=16` sub-page routing in `H-NSAR` and `Quest`) |
-| `LANGUAGE_MODEL_ONLY` | `1` | Skips multimodal vision tower weights for text-only `Muse-Glimmer-1.5-30B-NVFP4` serving |
+| `LANGUAGE_MODEL_ONLY` | `0` | `0` enables full Vision + Text multimodal serving by default (streaming `MXFP8` + `W4A16_NVFP4` vision tower dequantization to `BF16`); set `1` for optional text-only serving |
+| `LIMIT_MM_PER_PROMPT` | `{"image":8,"video":0}` | Per-prompt multimodal item limits when `LANGUAGE_MODEL_ONLY=0` (prevents 65k-token dummy video profiling on 32 GB GPUs; override to enable video) |
 | `PORT` | `8000` | HTTP listen port on host and container |
 | `VLLM_API_KEY` | *(empty)* | Optional Bearer token authentication key for OpenAI endpoints |
 | `VLLM_EXTRA_ARGS` | *(empty)* | Additional CLI flags forwarded directly to `vllm serve` |
+
+---
+
+## 4. Live Multimodal `vLLM` Head-to-Head Accuracy & `16k–128k` Streaming Speed Snapshot
+
+Full per-subtask tables (13-task `RULER`, `IFEval` strict/loose, `AIME 2025` & `GPQA Diamond` trace stratification, `>8k` Multi-Image VQA, and official `BF16` Model Card audit) are published in [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md) and [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json).
+
+### 4.1 9-Suite Accuracy Summary (`H-NSAR @ 8,192` vs. `Full Attention NVFP4`, `LANGUAGE_MODEL_ONLY=0`)
+
+| Suite | `N` | `H-NSAR @ 8,192` | `Full Attention NVFP4` | Delta | Sparse-Active (`>8k`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **`AIME 2025`** (`xhigh` CoT) | `30` | **`93.33%`** | *(Running)* | — | `30.0%` |
+| **`GPQA Diamond`** (`high` CoT) | `198` | **`85.86%`** | *(Queued)* | — | `17.2%` |
+| **`IFEval`** *(Prompt-Strict / Loose)* | `541` | **`89.46%`** (`90.94%`) | `88.35%` (`89.83%`) | **`+1.11%`** | `0.0%` |
+| **`RULER 16k`** *(13 tasks)* | `130` | **`97.69%`** | **`97.69%`** | **`+0.00%`** | **`100.0%`** |
+| **`RULER 32k`** *(13 tasks)* | `130` | `88.85%` | **`99.23%`** | `-10.38%` | **`100.0%`** |
+| **`>8k Multi-Image VQA`** | `60` | **`88.33%`** | `86.67%` | **`+1.66%`** | **`100.0%`** |
+| **`OCRBench`** *(10 types)* | `100` | **`85.00%`** | `83.00%` | **`+2.00%`** | `0.0%` |
+| **`MMMU`** *(val, 30 subjects)* | `150` | `81.33%` | **`83.33%`** | `-2.00%` | `0.0%` |
+| **`MathVista`** *(5 tasks)* | `100` | `78.00%` | **`79.00%`** | `-1.00%` | `0.0%` |
+
+### 4.2 `H-NSAR @ 8,192` `16k → 128k` Live Multimodal Streaming Speed (`stream=True`, 1× 32 GB GPU)
+
+| Context Horizon | `c=1` Cold Prefill TTFT ↓ | `c=1` Decode (`O(1)` Flat) ↑ | `c=4` Aggregate Decode ↑ | Peak Concurrent Decode ↑ |
+| :---: | ---: | ---: | ---: | :--- |
+| **`16k`** (`16,235` tok) | **`4.86 s`** (`3,347 tok/s`) | **`18.73 tok/s`** (`53.4 ms/tok`) | **`57.87 tok/s`** | **`91.19 tok/s`** (`c=8`) |
+| **`32k`** (`32,499` tok) | **`12.78 s`** (`2,544 tok/s`) | **`18.58 tok/s`** (`54.2 ms/tok`) | **`58.34 tok/s`** | **`100.03 tok/s`** (`c=8`) |
+| **`64k`** (`65,082` tok) | **`25.89 s`** (`2,514 tok/s`) | **`19.81 tok/s`** (`50.5 ms/tok`) | **`54.52 tok/s`** | **`54.52 tok/s`** (`c=4`) |
+| **`128k`** (`129,227` tok) | **`54.21 s`** (`2,384 tok/s`) | **`18.53 tok/s`** (`54.0 ms/tok`) | — | **`30.49 tok/s`** (`c=2`) |

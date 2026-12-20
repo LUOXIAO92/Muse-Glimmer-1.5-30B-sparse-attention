@@ -29,6 +29,7 @@ README_SWITCHERS: dict[str, str] = {
 
 REQUIRED_CHARTS: tuple[str, ...] = (
     "assets/architecture_overview.png",
+    "assets/head_to_head_benchmarks.png",
     "assets/pareto_quality_vs_budget.png",
     "assets/scaling_speed_and_vram.png",
 )
@@ -139,6 +140,8 @@ class TestMultilingualReadmes(unittest.TestCase):
             "LicenseRef-MITNC-1.0",
             "https://github.com/LUOXIAO92/mitnc",
             "(LICENSE)",
+            "reports/head_to_head_benchmarks.md",
+            "results/head_to_head_benchmarks.json",
             "reports/benchmarks_and_configuration.md",
             "reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference",
             "reports/final_sparse_attention_report.md",
@@ -154,6 +157,8 @@ class TestMultilingualReadmes(unittest.TestCase):
             "Online-LSE",
             "output_gate_proj",
             "docker compose up -d",
+            "LANGUAGE_MODEL_ONLY=0",
+            "LIMIT_MM_PER_PROMPT",
             "MUSE_SPARSE_MODE",
             "MUSE_SPARSE_BUDGET",
             "MUSE_SPARSE_ENABLE",

@@ -26,6 +26,7 @@ Environment overrides:
                         | quest_calibrated (router-free head-calibrated Quest + XAttention, 832 static head weights)
                         | quest_free (training-free Quest + XAttention baseline, 0 parameters)
   MUSE_SPARSE_BUDGET      8192 (default) | 16384 | 4096 | 2048 | top_2pct | top_1pct
+  LANGUAGE_MODEL_ONLY     0 (default, full Vision + Text multimodal) | 1 (text-only)
   MAX_MODEL_LEN           Maximum context length (default: 65536)
   GPU_MEMORY_UTILIZATION  vLLM GPU memory fraction (default: 0.88)
 EOF
@@ -48,7 +49,7 @@ case "${ACTION}" in
     docker compose up -d
     echo "[run_vllm_docker.sh] Started ${CONTAINER_NAME} on http://localhost:${PORT}"
     echo "[run_vllm_docker.sh] Follow startup logs: docker logs -f ${CONTAINER_NAME}"
-    echo "[run_vllm_docker.sh] Verify endpoints   : python3 scripts/verify_openai_api.py --base-url http://localhost:${PORT} --needle-test"
+    echo "[run_vllm_docker.sh] Verify endpoints   : python3 scripts/verify_openai_api.py --base-url http://localhost:${PORT} --needle-test --multimodal-test"
     ;;
   down|stop)
     docker compose down --remove-orphans || docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
@@ -60,7 +61,11 @@ case "${ACTION}" in
     docker ps -a --filter "name=${CONTAINER_NAME}"
     ;;
   verify)
-    python3 "${REPO_ROOT}/scripts/verify_openai_api.py" --base-url "http://localhost:${PORT}" --needle-test
+    if [[ "${LANGUAGE_MODEL_ONLY:-0}" == "1" || "${LANGUAGE_MODEL_ONLY:-0}" == "true" ]]; then
+      python3 "${REPO_ROOT}/scripts/verify_openai_api.py" --base-url "http://localhost:${PORT}" --needle-test
+    else
+      python3 "${REPO_ROOT}/scripts/verify_openai_api.py" --base-url "http://localhost:${PORT}" --needle-test --multimodal-test
+    fi
     ;;
   help|--help|-h)
     usage

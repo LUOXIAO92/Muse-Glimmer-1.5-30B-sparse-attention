@@ -30,7 +30,10 @@ BLOCK_SIZE="${BLOCK_SIZE:-16}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.88}"
-LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-1}"
+LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
+if [[ -z "${LIMIT_MM_PER_PROMPT:-}" ]]; then
+  LIMIT_MM_PER_PROMPT='{"image":8,"video":0}'
+fi
 ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
 
 CMD=(
@@ -51,6 +54,8 @@ fi
 
 if [[ "${LANGUAGE_MODEL_ONLY}" == "1" || "${LANGUAGE_MODEL_ONLY}" == "true" ]]; then
   CMD+=(--language-model-only)
+elif [[ -n "${LIMIT_MM_PER_PROMPT}" && "${LIMIT_MM_PER_PROMPT}" != "none" ]]; then
+  CMD+=(--limit-mm-per-prompt "${LIMIT_MM_PER_PROMPT}")
 fi
 
 if [[ "${ENFORCE_EAGER}" == "1" || "${ENFORCE_EAGER}" == "true" ]]; then
@@ -80,6 +85,7 @@ echo " Sparse Plugin Enabled  : ${MUSE_SPARSE_ENABLE:-1}"
 echo " Sparse Mode            : ${MUSE_SPARSE_MODE:-hnsar}"
 echo " Active Global Budget   : ${MUSE_SPARSE_BUDGET:-8192}"
 echo " Max Context Length     : ${MAX_MODEL_LEN}"
+echo " Multimodal Vision      : $( [[ "${LANGUAGE_MODEL_ONLY}" == "1" || "${LANGUAGE_MODEL_ONLY}" == "true" ]] && echo "disabled (LANGUAGE_MODEL_ONLY=1)" || echo "enabled (Vision + Text)" )"
 echo " GPU Memory Utilization : ${GPU_MEMORY_UTILIZATION}"
 echo " Paged KV Block Size    : ${BLOCK_SIZE}"
 echo " Listen Address         : http://${HOST}:${PORT}"

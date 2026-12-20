@@ -4,18 +4,19 @@
 
 **English** | **[简体中文](README_zh.md)** | **[日本語](README_ja.md)**
 
-High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline**, bundled `12.01 MiB` `BF16` `H-NSAR` routers (`6,287,840` parameters across the **13 Global NoPE `32Q:2KV` layers**), and **one-click OpenAI-compatible `vLLM` Docker serving** for Meta's **`Muse-Glimmer-1.5-30B-NVFP4`**.
+High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline**, bundled `12.01 MiB` `BF16` `H-NSAR` routers (`6,287,840` parameters across the **13 Global NoPE `32Q:2KV` layers**), and **one-click full Vision + Text multimodal OpenAI-compatible `vLLM` Docker serving** (`LANGUAGE_MODEL_ONLY=0` default) for Meta's **`Muse-Glimmer-1.5-30B-NVFP4`**.
 
-- **Full Quantitative Tables & 14-Variable Serving Config Reference**: [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
+- **Live Multimodal Head-to-Head & `16k–128k` Speed Report**: [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md) ([`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json))
+- **Full Quantitative Tables & 15-Variable Serving Config Reference**: [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
 - **Full Research, Ablations, & Systems Report**: [`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
-- **Raw Machine-Readable Benchmark Artifacts**: [`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json)
+- **Raw Pareto & `1M`-Token Scaling Metrics**: [`results/t10_final_pareto_metrics.json`](results/t10_final_pareto_metrics.json)
 
 ---
 
 ## Highlights
 
 - **Targeted Hybrid Sparsity (`13` Global NoPE Layers Only)**: Leaves all **39 `sliding_attention` (`window = 2048`, RoPE)** layers 100% untouched (`78.0 MiB` fixed BF16 KV footprint at any context length) and compresses only the **13 Global NoPE (`rope_theta = 0`, `32Q:2KV` `16:1` GQA, `head_dim = 128`, `qk_norm = 3.87`, `output_gate_proj`)** layers (`3, 7, 11, ..., 51`).
-- **One-Click `vLLM` OpenAI Server (`docker compose up -d`)**: Native `vllm.general_plugins` integration (`muse_sparse`) over `vLLM V1`'s paged KV cache (`block_size = 16`, `torch.compile` + Piecewise CUDAGraphs, automatic short-context dense passthrough when `seq_len <= budget`, and `O(1)` incremental physical-block summaries) exposing `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`.
+- **One-Click Multimodal `vLLM` OpenAI Server (`docker compose up -d`, `LANGUAGE_MODEL_ONLY=0` Default)**: Native `vllm.general_plugins` integration (`muse_sparse`) over `vLLM V1`'s paged KV cache (`block_size = 16`, streaming `MXFP8` + `W4A16_NVFP4` vision-tower dequantization to `BF16` for full Vision + Text serving, batched zero-copy sparse decode reaching **`100.0 tok/s` at `32k c=8`**, automatic short-context dense passthrough when `seq_len <= budget`, and `O(1)` incremental physical-block summaries) exposing `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`. Set `LANGUAGE_MODEL_ONLY=1` for optional text-only mode.
 - **Dual-Mode Serving Architecture (Bundled Out-of-the-Box)**:
   1. **`H-NSAR` (`MUSE_SPARSE_MODE=hnsar`, Default)**: Learned sparse router + coarse-summary merge with `6,287,840` self-replay-aligned parameters (`0.0206%` of the frozen `30.5B` backbone, bundled in zero-pickle `BF16` format at [`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)).
   2. **`Quest-Calibrated` (`MUSE_SPARSE_MODE=quest_calibrated`)**: Router-free head-calibrated NoPE Gate-Weighted `Quest/LServe P=16` + `XAttention B=64` mode (`832` static head weights, `0` neural router layers; [`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)), alongside zero-parameter **`Quest-Free`** (`MUSE_SPARSE_MODE=quest_free`).
@@ -45,9 +46,18 @@ High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline*
 
 ---
 
-## 2. Visual Benchmark Results (`16k → 2k` Pareto & `64k → 1M` Scaling)
+## 2. Visual Benchmark Results (Live Multimodal Head-to-Head, `16k → 2k` Pareto, & `64k → 1M` Scaling)
 
-### 2.1 Quality-vs-Sparsity Pareto Frontier (`16,384 → 8,192 → 4,096 → 2,048`)
+### 2.1 Live Multimodal `vLLM` Head-to-Head Accuracy & `16k–128k` Streaming Speed
+
+![Head-to-Head Benchmarks and Long-Context Streaming Speed](assets/head_to_head_benchmarks.png)
+
+- **Strong Reasoning & Zero Short-Context Tax (`H-NSAR @ 8,192`, `9/9` Suites / `1,439` Items)**: Achieves **`93.33%`** on `AIME 2025` (`30%` sparse-active on `>8k` Long-CoT traces), **`85.86%`** on `GPQA Diamond` (`Physics 95.35%`, `17.2%` sparse-active), and **`89.46%`** prompt-strict (`90.94%` prompt-loose) on `IFEval` vs. `88.35%` for `Full Attention NVFP4` (`+1.11%`). Across all four short-context suites (`IFEval`, `OCRBench`, `MMMU`, `MathVista`), native FlashAttention passthrough preserves exact dense fidelity (`+0.03%` mean delta vs. `Full Attention NVFP4`).
+- **Long-Context & `>8k` Multimodal Retrieval (`100%` Active Sparse Routing)**: Ties `Full Attention NVFP4` identically on **`RULER 16k` (`97.69%` vs. `97.69%`, `+0.00%`)** across all 13 canonical tasks, leads `Full Attention NVFP4` on **`>8k` Multi-Image VQA (`88.33%` vs. `86.67%`, `+1.66%`, `14.7k` avg tokens)**, and holds `>= 90%` on `10 / 13` tasks on `RULER 32k` (`88.85%` vs. `99.23%`, with variance isolated to synthetic UUID `niah_single_3` and `cwe`).
+- **Flat `O(1)` `16k → 128k` Decode & `100.0 tok/s` Batched Throughput**: On a single `32 GB` GPU with the `1.8B` Vision encoder loaded (`LANGUAGE_MODEL_ONLY=0`), `H-NSAR @ 8,192` sustains flat `O(1)` single-stream decode (**`18.7 → 18.6 → 19.8 → 18.5 tok/s`** from `16k` to `128k`), scales to **`91.2 tok/s` (`16k c=8`)** and **`100.0 tok/s` (`32k c=8`)** in concurrent batches (`54.5 tok/s` at `64k c=4`; `30.5 tok/s` at `128k c=2`), and delivers clean `O(N)` linear cold prefill TTFT (`4.86 s → 12.78 s → 25.89 s → 54.21 s`).
+- **Official Model Card Audit & Full Subtask Tables**: Meta's `NVFP4` model card copies `BF16` benchmark scores verbatim (including `MMMU-Pro = 80.0%`) while disclosing `-1.3%` average `NVFP4` quantization loss; see [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md) for all per-subtask breakdowns and `Full Attention NVFP4` Long-CoT completion tracking.
+
+### 2.2 Quality-vs-Sparsity Pareto Frontier (`16,384 → 8,192 → 4,096 → 2,048`)
 
 ![Quality vs Sparsity Pareto Frontier](assets/pareto_quality_vs_budget.png)
 
@@ -56,7 +66,7 @@ High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline*
 - **Extreme `2,048` / `top 1%–2%` Knee (`64×` BF16 / `227.6×` NVFP4 KV Compression @ `128k`)**: `Quest-Calibrated` (`832` static head weights, `NVFP4` KV) reaches **`0.0788` KL**, **`94.86%` Top-1 agreement**, and **`100%` `8-needle` & `100%` `3-hop` recall** at just `7.31 MiB` Global KV read per step.
 - **Full Numerical Pareto Tables**: See Section 1 of [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) and [`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md).
 
-### 2.2 Long-Context Prefill Speedup & Single-32 GB-GPU `1M`-Token VRAM Scaling
+### 2.3 Long-Context Prefill Speedup & Single-32 GB-GPU `1M`-Token VRAM Scaling
 
 ![Long-Context Speed & 1M VRAM Scaling](assets/scaling_speed_and_vram.png)
 
@@ -90,7 +100,7 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
 # Stream startup & sparse Global NoPE telemetry logs:
 ./scripts/run_vllm_docker.sh logs
 
-# Run automated /health, /v1/models, /v1/chat/completions, and >2.5k-token needle check:
+# Run automated /health, /v1/models, /v1/chat/completions, >2.5k-token needle, and Vision + Text multimodal checks:
 ./scripts/run_vllm_docker.sh verify
 
 # Stop and remove the container cleanly:
@@ -103,7 +113,7 @@ Alternatively, copy [`.env.example`](.env.example) to `.env`, set `MODEL_PATH`, 
 
 ## 4. Serving Presets & Configuration
 
-Pass any preset inline to `docker compose up -d` or set variables in `.env` (full 14-variable specification table in [`reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference`](reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference)):
+Pass any preset inline to `docker compose up -d` or set variables in `.env` (full 15-variable specification table in [`reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference`](reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference)):
 
 - **Preset A — Near-Lossless General & Multi-File Reasoning (`8,192` Default)**:
   ```bash
@@ -136,7 +146,7 @@ Pass any preset inline to `docker compose up -d` or set variables in `.env` (ful
   docker compose up -d
   ```
 
-Key controls: `MUSE_SPARSE_MODE` (`hnsar`, `quest_calibrated`, `quest_free`), `MUSE_SPARSE_BUDGET` (`16384`, `8192`, `4096`, `2048`, `top_2pct`, `top_1pct`), `MUSE_SPARSE_ENABLE` (`1` or `0`), `MAX_MODEL_LEN` (default `65536`), `GPU_MEMORY_UTILIZATION` (default `0.88`), and `PORT` (default `8000`). See [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) for all 14 environment variables.
+Key controls: `MUSE_SPARSE_MODE` (`hnsar`, `quest_calibrated`, `quest_free`), `MUSE_SPARSE_BUDGET` (`16384`, `8192`, `4096`, `2048`, `top_2pct`, `top_1pct`), `MUSE_SPARSE_ENABLE` (`1` or `0`), `LANGUAGE_MODEL_ONLY` (`0` default for full Vision + Text multimodal serving; `1` for optional text-only), `LIMIT_MM_PER_PROMPT` (default `{"image":8,"video":0}`), `MAX_MODEL_LEN` (default `65536`), `GPU_MEMORY_UTILIZATION` (default `0.88`), and `PORT` (default `8000`). See [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) for all 15 environment variables.
 
 ---
 
@@ -179,10 +189,10 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### Automated API & Long-Context Needle Verification
+### Automated API, Long-Context Needle, & Multimodal Vision Verification
 
 ```bash
-python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test
+python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test --multimodal-test
 ```
 
 ---
@@ -235,21 +245,23 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ├── Dockerfile                             # Layered on vllm/vllm-openai:nightly with muse_sparse plugin
 ├── docker-compose.yml                     # One-click GPU OpenAI API deployment (read-only :ro model mount)
 ├── .env.example                           # Environment variable template for Docker Compose
-├── assets/                                # High-DPI visual architecture, Pareto, & 1M scaling charts
+├── assets/                                # High-DPI architecture, head-to-head + streaming speed, Pareto, & 1M charts
 ├── scripts/
 │   ├── generate_readme_charts.py          # Reproducible chart generator reading results/*.json
+│   ├── run_head_to_head_benchmarks.py     # Resumable 9-suite accuracy + 16k-128k streaming speed harness
 │   ├── run_vllm_docker.sh                 # Helper CLI (up / build / down / logs / status / verify)
-│   └── verify_openai_api.py               # Zero-dependency /health, /v1/models, chat, & >2.5k needle verifier
+│   └── verify_openai_api.py               # Zero-dependency /health, /v1/models, chat, needle, & multimodal verifier
 ├── weights/
 │   ├── hnsar_stage3_routers_bf16.safetensors  # Bundled 12.01 MiB BF16 H-NSAR routers (6.29M params)
 │   └── router_manifest.json               # SHA-256 checksum and router hyper-parameter manifest
 ├── configs/
 │   ├── calibrated_qhead_weights.json      # 832 self-replay-calibrated Quest-Calibrated Q-head weights & offsets
 │   └── selected_architecture_spec.json    # Complete H-NSAR & Quest-Calibrated architectural specification
-├── src/muse_sparse/                       # vLLM V1 paged plugin, H-NSAR & Quest kernels, replay & eval
-├── results/                               # Quantitative Pareto & scaling metrics JSON artifacts
+├── src/muse_sparse/                       # vLLM V1 paged plugin, multimodal vision dequant, H-NSAR & Quest kernels
+├── results/                               # Quantitative head-to-head, streaming speed, Pareto, & scaling JSONs
 ├── reports/
-│   ├── benchmarks_and_configuration.md    # Complete numerical Pareto/scaling tables & 14 env var specs
+│   ├── head_to_head_benchmarks.md         # Live multimodal 9-suite head-to-head & 16k-128k streaming speed report
+│   ├── benchmarks_and_configuration.md    # Complete numerical Pareto/scaling tables & 15 env var specs
 │   └── final_sparse_attention_report.md   # Full research survey, ablations, & technical report
 └── tests/                                 # Read-only unit, parity, Docker-asset, & zero-leak hygiene tests
 ```

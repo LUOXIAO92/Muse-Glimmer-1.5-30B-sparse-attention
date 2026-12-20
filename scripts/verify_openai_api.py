@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Zero-dependency OpenAI API health, chat, and long-context needle verifier for Muse-Glimmer vLLM."""
+"""Zero-dependency OpenAI API health, chat, long-context needle, and multimodal verifier for Muse-Glimmer vLLM."""
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import struct
 import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 from typing import Any
 
 
@@ -84,12 +87,70 @@ def build_needle_haystack_prompt(
     )
 
 
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def build_deterministic_quadrant_png_bytes(size: int = 256) -> bytes:
+    """Generate a deterministic RGB PNG in stdlib zlib (zero external deps).
+
+    Layout (with a thick black cross divider):
+      * Top-Left:     solid RED    (#E61919)
+      * Top-Right:    solid BLUE   (#1952E6)
+      * Bottom-Left:  solid GREEN  (#19B832)
+      * Bottom-Right: solid YELLOW (#F5D619)
+    """
+    dim = max(64, int(size))
+    half = dim // 2
+    border = max(4, dim // 32)
+    red = bytes((230, 25, 25))
+    blue = bytes((25, 82, 230))
+    green = bytes((25, 184, 50))
+    yellow = bytes((245, 214, 25))
+    black = bytes((0, 0, 0))
+
+    raw_rows = bytearray()
+    for y in range(dim):
+        raw_rows.append(0)  # PNG filter type 0 (None)
+        in_h_bar = abs(y - half) < border
+        if in_h_bar:
+            raw_rows.extend(black * dim)
+            continue
+        left_rgb = red if y < half else green
+        right_rgb = blue if y < half else yellow
+        left_w = max(0, half - border)
+        bar_w = min(dim - left_w, 2 * border)
+        right_w = max(0, dim - left_w - bar_w)
+        raw_rows.extend(left_rgb * left_w)
+        raw_rows.extend(black * bar_w)
+        raw_rows.extend(right_rgb * right_w)
+
+    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def build_multimodal_test_data_url(size: int = 256) -> str:
+    """Return a ``data:image/png;base64,...`` URL for the deterministic 4-quadrant test image."""
+    b64 = base64.b64encode(build_deterministic_quadrant_png_bytes(size=size)).decode(
+        "ascii"
+    )
+    return f"data:image/png;base64,{b64}"
+
+
 def verify_server(
     base_url: str,
     api_key: str | None = None,
     model_name: str | None = None,
     wait_seconds: int = 300,
     run_needle_test: bool = False,
+    run_multimodal_test: bool = False,
     passkey: str = "MUSE-SPARSE-7F3A9C2E",
     needle_paragraphs: int = 85,
     min_needle_prompt_tokens: int = 2500,
@@ -121,6 +182,7 @@ def verify_server(
         ],
         "temperature": 0.0,
         "max_tokens": 128,
+        "chat_template_kwargs": {"reasoning_effort": "low"},
     }
     status_chat, raw_chat = _http_request(
         f"{root}/v1/chat/completions",
@@ -164,6 +226,7 @@ def verify_server(
             "messages": [{"role": "user", "content": needle_prompt}],
             "temperature": 0.0,
             "max_tokens": 256,
+            "chat_template_kwargs": {"reasoning_effort": "low"},
         }
         status_ndl, raw_ndl = _http_request(
             f"{root}/v1/chat/completions",
@@ -201,6 +264,65 @@ def verify_server(
             }
         )
 
+    # 4. Optional multimodal Vision + Text image understanding verification:
+    if run_multimodal_test:
+        data_url = build_multimodal_test_data_url(size=256)
+        t_mm0 = time.monotonic()
+        mm_req = {
+            "model": active_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                        {
+                            "type": "text",
+                            "text": (
+                                "This image is divided into four colored quadrants by a black cross. "
+                                "State the color of the top-left quadrant and the color of the "
+                                "top-right quadrant in one short sentence."
+                            ),
+                        },
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "max_tokens": 256,
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+        }
+        status_mm, raw_mm = _http_request(
+            f"{root}/v1/chat/completions",
+            method="POST",
+            payload=mm_req,
+            api_key=api_key,
+            timeout=240.0,
+        )
+        mm_latency_ms = round((time.monotonic() - t_mm0) * 1000.0, 2)
+        if status_mm != 200:
+            raise RuntimeError(
+                f"Multimodal /v1/chat/completions returned HTTP {status_mm}: {raw_mm}"
+            )
+        mm_payload = json.loads(raw_mm)
+        mm_reply = str(mm_payload["choices"][0]["message"]["content"]).strip()
+        mm_usage = mm_payload.get("usage", {})
+        reply_lower = mm_reply.lower()
+        if "red" not in reply_lower or "blue" not in reply_lower:
+            raise AssertionError(
+                "Expected both 'red' (top-left) and 'blue' (top-right) in multimodal reply, "
+                f"got: {mm_reply!r}"
+            )
+        summary.update(
+            {
+                "multimodal_test_ok": True,
+                "multimodal_prompt_tokens": int(mm_usage.get("prompt_tokens", 0)),
+                "multimodal_completion_tokens": int(
+                    mm_usage.get("completion_tokens", 0)
+                ),
+                "multimodal_latency_ms": mm_latency_ms,
+                "multimodal_reply": mm_reply,
+            }
+        )
+
     return summary
 
 
@@ -235,6 +357,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Run >2,500-token long-context needle-in-a-haystack retrieval verification.",
     )
     parser.add_argument(
+        "--multimodal-test",
+        action="store_true",
+        help="Run Vision + Text multimodal image verification via base64 data URL.",
+    )
+    parser.add_argument(
         "--needle-paragraphs",
         type=int,
         default=85,
@@ -254,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         model_name=args.model,
         wait_seconds=args.wait_seconds,
         run_needle_test=args.needle_test,
+        run_multimodal_test=args.multimodal_test,
         needle_paragraphs=args.needle_paragraphs,
         min_needle_prompt_tokens=args.min_needle_prompt_tokens,
     )

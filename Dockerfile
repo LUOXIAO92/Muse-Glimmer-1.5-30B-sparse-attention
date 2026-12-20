@@ -33,7 +33,8 @@ ENV MUSE_SPARSE_HOME=/opt/muse-sparse \
     MAX_MODEL_LEN=65536 \
     MAX_NUM_SEQS=16 \
     GPU_MEMORY_UTILIZATION=0.88 \
-    LANGUAGE_MODEL_ONLY=1 \
+    LANGUAGE_MODEL_ONLY=0 \
+    LIMIT_MM_PER_PROMPT='{"image":8,"video":0}' \
     HOST=0.0.0.0 \
     PORT=8000
 

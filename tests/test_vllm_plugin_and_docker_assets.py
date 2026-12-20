@@ -41,6 +41,8 @@ from muse_sparse.serving import (  # noqa: E402
     PagedGlobalBlockSummaryCache,
     SparseServingConfig,
     VLLMPagedGlobalSparseRunner,
+    dequantize_mxfp8_weight,
+    dequantize_quantized_vision_weights_stream,
     is_sparse_plugin_enabled,
     parse_sparse_budget_spec,
     register_vllm_sparse_plugin,
@@ -114,10 +116,14 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             "docker/entrypoint.sh",
             "scripts/run_vllm_docker.sh",
             "scripts/verify_openai_api.py",
+            "scripts/run_head_to_head_benchmarks.py",
             "scripts/generate_readme_charts.py",
             "README.md",
+            "reports/head_to_head_benchmarks.md",
             "reports/benchmarks_and_configuration.md",
+            "results/head_to_head_benchmarks.json",
             "assets/architecture_overview.png",
+            "assets/head_to_head_benchmarks.png",
             "assets/pareto_quality_vs_budget.png",
             "assets/scaling_speed_and_vram.png",
             "weights/hnsar_stage3_routers_bf16.safetensors",
@@ -139,10 +145,11 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         }
         self.assertIn("assets", dockerignore_lines)
 
-        # Verify PNG headers for all 3 README visual charts & reference tables doc:
+        # Verify PNG headers for all 4 README visual charts & reference tables doc:
         png_magic = b"\x89PNG\r\n\x1a\n"
         for png_rel in (
             "assets/architecture_overview.png",
+            "assets/head_to_head_benchmarks.png",
             "assets/pareto_quality_vs_budget.png",
             "assets/scaling_speed_and_vram.png",
         ):
@@ -173,6 +180,8 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         self.assertIn("--no-deps", dockerfile_txt)
         self.assertIn("hnsar_stage3_routers_bf16.safetensors", dockerfile_txt)
         self.assertIn("calibrated_qhead_weights.json", dockerfile_txt)
+        self.assertIn("LANGUAGE_MODEL_ONLY=0", dockerfile_txt)
+        self.assertIn("LIMIT_MM_PER_PROMPT", dockerfile_txt)
         self.assertIn("ENTRYPOINT [\"/opt/muse-sparse/docker/entrypoint.sh\"]", dockerfile_txt)
 
         compose_txt = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
@@ -180,7 +189,17 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         self.assertIn("MUSE_SPARSE_ENABLE", compose_txt)
         self.assertIn("MUSE_SPARSE_MODE", compose_txt)
         self.assertIn("MUSE_SPARSE_BUDGET", compose_txt)
+        self.assertIn('LANGUAGE_MODEL_ONLY: "${LANGUAGE_MODEL_ONLY:-0}"', compose_txt)
+        self.assertIn("LIMIT_MM_PER_PROMPT", compose_txt)
         self.assertIn("/health", compose_txt)
+
+        env_txt = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("LANGUAGE_MODEL_ONLY=0", env_txt)
+        self.assertIn("LIMIT_MM_PER_PROMPT", env_txt)
+
+        entry_txt = (REPO_ROOT / "docker/entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn('LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"', entry_txt)
+        self.assertIn("--limit-mm-per-prompt", entry_txt)
 
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         for expected_section in (
@@ -197,8 +216,10 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             "MIT + NO CLAUDE License (MITNC-1.0)",
             "LicenseRef-MITNC-1.0",
             "Hybrid NoPE Sparse Attention Retrofit",
+            "reports/head_to_head_benchmarks.md",
             "reports/benchmarks_and_configuration.md",
             "assets/architecture_overview.png",
+            "assets/head_to_head_benchmarks.png",
             "assets/pareto_quality_vs_budget.png",
             "assets/scaling_speed_and_vram.png",
         ):
@@ -268,6 +289,11 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         )
         self.assertIn("MUSE-TEST-KEY-9911", haystack)
         self.assertGreater(len(haystack.split()), 2200)
+        mm_png = mod.build_deterministic_quadrant_png_bytes(size=128)
+        self.assertTrue(mm_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(mm_png), 200)
+        mm_url = mod.build_multimodal_test_data_url(size=128)
+        self.assertTrue(mm_url.startswith("data:image/png;base64,"))
 
     def test_03_env_config_parsing_across_modes_and_budgets(self) -> None:
         self.assertTrue(is_sparse_plugin_enabled({}))
@@ -545,6 +571,89 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             self.assertEqual(q_runner.telemetry.layer51_sparse_steps, 1)
             self.assertLess(q_runner.telemetry.avg_active_kv_ratio, 0.75)
 
+        # 5. Verify GPU-batched active sparse decode (`B=3` heterogeneous lengths) matches single-request (`cos > 0.9999`):
+        for b_mode in ("hnsar", "quest_calibrated"):
+            b_runner = VLLMPagedGlobalSparseRunner(
+                SparseServingConfig(
+                    enabled=True,
+                    mode=b_mode,  # type: ignore[arg-type]
+                    budget_label="512",
+                    budget_cap=512,
+                ),
+                device=dev,
+            )
+            s_lens_b = [1024, 1045, 1100]
+            max_p_b = max((s + 15) // 16 for s in s_lens_b)
+            n_blks_b = max_p_b * len(s_lens_b) + 8
+            kv_b = (
+                torch.randn((n_blks_b, 2, 16, 256), dtype=torch.bfloat16, device=dev) * 0.4
+            )
+            perm_b = torch.randperm(n_blks_b, device=dev, dtype=torch.int32)
+            bt_b = torch.zeros((len(s_lens_b), max_p_b), dtype=torch.int32, device=dev)
+            slots_b_all: list[int] = []
+            slots_b_last: list[int] = []
+            off_b = 0
+            for bi, sl in enumerate(s_lens_b):
+                np_i = (sl + 15) // 16
+                bt_b[bi, :np_i] = perm_b[off_b : off_b + np_i]
+                for t in range(sl):
+                    slots_b_all.append(int(bt_b[bi, t // 16].item()) * 16 + (t % 16))
+                slots_b_last.append(slots_b_all[-1])
+                off_b += np_i
+            sc_b = b_runner.get_layer_summary_cache(3, kv_b)
+            sc_b.update_from_slot_mapping(
+                kv_b,
+                torch.tensor(slots_b_all, dtype=torch.long, device=dev),
+                num_actual_tokens=len(slots_b_all),
+            )
+            q_bat = torch.randn((len(s_lens_b), 32, 128), dtype=torch.bfloat16, device=dev)
+            k_bat = torch.randn((len(s_lens_b), 2, 128), dtype=torch.bfloat16, device=dev)
+            v_bat = torch.randn((len(s_lens_b), 2, 128), dtype=torch.bfloat16, device=dev)
+            g_bat = torch.sigmoid(
+                torch.randn((len(s_lens_b), 32, 128), dtype=torch.bfloat16, device=dev)
+            )
+            u_singles: list[torch.Tensor] = []
+            for bi, sl in enumerate(s_lens_b):
+                np_i = (sl + 15) // 16
+                if b_mode == "hnsar":
+                    ui, _ = b_runner._forward_hnsar_decode_request(
+                        3, q_bat[bi : bi + 1], g_bat[bi : bi + 1], kv_b, sc_b, bt_b[bi, :np_i], sl
+                    )
+                else:
+                    ui, _ = b_runner._forward_tier1_decode_request(
+                        3, q_bat[bi : bi + 1], g_bat[bi : bi + 1], kv_b, sc_b, bt_b[bi, :np_i], sl
+                    )
+                u_singles.append(ui)
+            u_ref_b = torch.cat(u_singles, dim=0)
+            bat_meta = _MockFlashAttnMetadata(
+                num_actual_tokens=len(s_lens_b),
+                max_query_len=1,
+                query_start_loc=torch.arange(len(s_lens_b) + 1, dtype=torch.int32, device=dev),
+                max_seq_len=max(s_lens_b),
+                seq_lens=torch.tensor(s_lens_b, dtype=torch.int32, device=dev),
+                block_table=bt_b,
+                slot_mapping=torch.tensor(slots_b_last, dtype=torch.long, device=dev),
+            )
+            u_out_b = torch.empty_like(q_bat)
+            b_runner.forward_global_layer(
+                layer_idx=3,
+                attn_layer=mock_layer,
+                query=q_bat,
+                key=k_bat,
+                value=v_bat,
+                gate_sig=g_bat,
+                kv_cache=kv_b,
+                attn_metadata=bat_meta,
+                layer_slot_mapping=bat_meta.slot_mapping,
+                output=u_out_b,
+            )
+            cos_bat = float(
+                F.cosine_similarity(
+                    u_ref_b.float().reshape(1, -1), u_out_b.float().reshape(1, -1)
+                ).item()
+            )
+            self.assertGreater(cos_bat, 0.9999)
+
     def test_05_vllm_plugin_registration_and_13_global_vs_39_swa_layer_gating(self) -> None:
         self.assertEqual(len(GLOBAL_NOPE_LAYER_INDICES), 13)
         self.assertEqual(len(SLIDING_ROPE_LAYER_INDICES), 39)
@@ -571,6 +680,82 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             self.assertTrue(
                 getattr(mg_mod.MuseGlimmerAttention, "_muse_sparse_patched", False)
             )
+
+    def test_06_mxfp8_and_nvfp4_vision_stream_dequantizer_and_bench_harness(self) -> None:
+        # 1. Exact MXFP8 E4M3FN + E8M0 block-32 dequantization sanity:
+        w_fp8 = torch.full((4, 64), 2.0, dtype=torch.float8_e4m3fn)
+        # E8M0 exponent 125 -> 2^(125-127) = 0.25 -> 2.0 * 0.25 = 0.5
+        s_inv = torch.full((4, 2), 125, dtype=torch.uint8)
+        deq = dequantize_mxfp8_weight(w_fp8, s_inv, group_size=32, out_dtype=torch.bfloat16)
+        self.assertEqual(tuple(deq.shape), (4, 64))
+        self.assertEqual(deq.dtype, torch.bfloat16)
+        self.assertTrue(torch.allclose(deq.float(), torch.full((4, 64), 0.5)))
+
+        # 2. Streaming vision weight dequantizer (MXFP8 + W4A16_NVFP4 + passthrough + skip_vision):
+        w_u8 = torch.zeros((4, 16), dtype=torch.uint8)  # 4 x 32 zeros
+        s1 = torch.ones((4, 2), dtype=torch.float8_e4m3fn)
+        s2 = torch.tensor([1.0], dtype=torch.float32)
+        stream = [
+            ("model.language_model.layers.0.input_layernorm.weight", torch.ones((8,), dtype=torch.bfloat16)),
+            ("model.vision_tower.layers.0.attn.q_proj.weight", w_fp8),
+            ("model.vision_tower.layers.0.attn.q_proj.weight_scale_inv", s_inv),
+            ("model.vision_tower.layers.0.mlp.fc1.weight_scale_2", s2),
+            ("model.vision_tower.layers.0.mlp.fc1.weight", w_u8),
+            ("model.vision_tower.layers.0.mlp.fc1.weight_scale", s1),
+            ("model.vision_adapter.fc1.weight", torch.ones((4, 4), dtype=torch.bfloat16)),
+        ]
+        out_mm = dict(dequantize_quantized_vision_weights_stream(stream, skip_vision=False))
+        self.assertIn("model.language_model.layers.0.input_layernorm.weight", out_mm)
+        self.assertEqual(out_mm["model.vision_tower.layers.0.attn.q_proj.weight"].dtype, torch.bfloat16)
+        self.assertEqual(tuple(out_mm["model.vision_tower.layers.0.mlp.fc1.weight"].shape), (4, 32))
+        self.assertEqual(out_mm["model.vision_tower.layers.0.mlp.fc1.weight"].dtype, torch.bfloat16)
+        self.assertIn("model.vision_adapter.fc1.weight", out_mm)
+
+        out_text = dict(dequantize_quantized_vision_weights_stream(stream, skip_vision=True))
+        self.assertEqual(list(out_text.keys()), ["model.language_model.layers.0.input_layernorm.weight"])
+
+        # 3. Head-to-head benchmark harness parser, IFEval checker, & RULER scorer:
+        spec = importlib.util.spec_from_file_location(
+            "run_head_to_head_benchmarks",
+            str(REPO_ROOT / "scripts" / "run_head_to_head_benchmarks.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        h2h = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(h2h)
+
+        p1 = h2h.parse_muse_glimmer_response(
+            {
+                "finish_reason": "stop",
+                "message": {
+                    "content": " to=self<|message|>step1<|eom|><|start|>assistant to=user<|message|>\\boxed{42}<|eot|>"
+                },
+            }
+        )
+        self.assertEqual(p1["reasoning_text"], "step1")
+        self.assertEqual(p1["final_text"], "\\boxed{42}")
+        self.assertFalse(p1["truncated_in_reasoning"])
+
+        p2 = h2h.parse_muse_glimmer_response(
+            {
+                "finish_reason": "stop",
+                "message": {
+                    "content": "to=selfThink carefully.assistant to=userThe answer is red and blue."
+                },
+            }
+        )
+        self.assertEqual(p2["final_text"], "The answer is red and blue.")
+
+        ev = h2h.evaluate_ifeval_item(
+            "The *first* highlight and *second* highlight avoid that mark completely.",
+            ["punctuation:no_comma", "detectable_format:number_highlighted_sections"],
+            [{}, {"num_highlights": 2}],
+        )
+        self.assertTrue(ev["prompt_strict"])
+        self.assertEqual(ev["inst_strict_hits"], 2)
+        self.assertAlmostEqual(
+            h2h.score_ruler_item("Values are 1234567 and 7654321.", ["1234567", "7654321"]),
+            1.0,
+        )
 
 
 if __name__ == "__main__":

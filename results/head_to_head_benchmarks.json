@@ -1,0 +1,1442 @@
+{
+  "schema_version": "muse_head_to_head_v1",
+  "snapshot_status": "interim_public_release",
+  "model": "Muse-Glimmer-1.5-30B-NVFP4",
+  "serving_engine": "vLLM V1 (LANGUAGE_MODEL_ONLY=0, Vision + Text, MXFP8 + W4A16_NVFP4 streaming vision dequantization)",
+  "data_source_note": "Deduplicated per-item JSONL checkpoints under <CACHE_DIR>/benchmarks/ (keeping ok=True entries; zero incomplete suites counted as final).",
+  "model_card_quantization_audit": {
+    "official_nvfp4_vs_bf16_avg_accuracy_delta_pct": -1.3,
+    "official_int4_vs_bf16_avg_accuracy_delta_pct": -2.0,
+    "nvfp4_card_copies_bf16_table_verbatim": true,
+    "note": "Meta's official Muse-Glimmer-1.5-30B-NVFP4 model card copies the BF16 benchmark table verbatim while explicitly disclosing ~1.3% average accuracy degradation from BF16 to QAD NVFP4 (vs ~2.0% for INT4). Furthermore, the official card publishes MMMU-Pro (80.0%) and agentic suites rather than AIME 2025 / GPQA Diamond / IFEval / RULER / MathVista / OCRBench, so same-checkpoint Full Attention NVFP4 runs provide the exact apples-to-apples baseline."
+  },
+  "official_bf16_model_card_reference": {
+    "source": "Meta Muse-Glimmer-1.5-30B (BF16) Official Model Card (xhigh)",
+    "aa_intelligence_index_v5_0_2": 34,
+    "deepsearchqa_pct": 90.7,
+    "deepswe_v1_1_pct": 74.1,
+    "mmmu_pro_pct": 80.0,
+    "videomme_v2_pct": 66.0,
+    "omnilingual_gaia_en_pct": 84.0,
+    "hle_diamond_pct": 24.7,
+    "siren_agentdojo_benign_pass5_pct": 95.9,
+    "chartography_with_python_pct": 78.0,
+    "screenspot_pro_with_python_pct": 83.9
+  },
+  "suite_plan2_multimodal": [
+    "ifeval",
+    "ruler_16k",
+    "ruler_32k",
+    "gpqa_diamond",
+    "aime_2025",
+    "mmmu_val_150",
+    "mathvista_100",
+    "ocrbench_100",
+    "mm_long_multi_image_8k"
+  ],
+  "in_progress_or_queued": {
+    "full_attn_nvfp4": [
+      {
+        "benchmark": "aime_2025",
+        "completed_items": 4,
+        "expected_items": 30,
+        "status": "in_progress"
+      },
+      {
+        "benchmark": "gpqa_diamond",
+        "completed_items": 0,
+        "expected_items": 198,
+        "status": "queued"
+      }
+    ],
+    "full_attn_nvfp4_streaming_speed_sweep": "queued",
+    "hnsar_4096": "queued (full 9-suite + 16k-128k streaming speed sweep)"
+  },
+  "head_to_head_completed_deltas": {
+    "ifeval": {
+      "n": 541,
+      "hnsar_8192_pct": 89.46,
+      "full_attn_nvfp4_pct": 88.35,
+      "delta_pct": 1.11,
+      "hnsar_sparse_active_pct": 0.0
+    },
+    "ruler_16k": {
+      "n": 130,
+      "hnsar_8192_pct": 97.69,
+      "full_attn_nvfp4_pct": 97.69,
+      "delta_pct": 0.0,
+      "hnsar_sparse_active_pct": 100.0
+    },
+    "ruler_32k": {
+      "n": 130,
+      "hnsar_8192_pct": 88.85,
+      "full_attn_nvfp4_pct": 99.23,
+      "delta_pct": -10.38,
+      "hnsar_sparse_active_pct": 100.0
+    },
+    "mm_long_multi_image_8k": {
+      "n": 60,
+      "hnsar_8192_pct": 88.33,
+      "full_attn_nvfp4_pct": 86.67,
+      "delta_pct": 1.66,
+      "hnsar_sparse_active_pct": 100.0
+    },
+    "ocrbench_100": {
+      "n": 100,
+      "hnsar_8192_pct": 85.0,
+      "full_attn_nvfp4_pct": 83.0,
+      "delta_pct": 2.0,
+      "hnsar_sparse_active_pct": 0.0
+    },
+    "mmmu_val_150": {
+      "n": 150,
+      "hnsar_8192_pct": 81.33,
+      "full_attn_nvfp4_pct": 83.33,
+      "delta_pct": -2.0,
+      "hnsar_sparse_active_pct": 0.0
+    },
+    "mathvista_100": {
+      "n": 100,
+      "hnsar_8192_pct": 78.0,
+      "full_attn_nvfp4_pct": 79.0,
+      "delta_pct": -1.0,
+      "hnsar_sparse_active_pct": 0.0
+    }
+  },
+  "configurations": {
+    "hnsar_8192": {
+      "completed_suites": 9,
+      "total_suites": 9,
+      "completed_items": 1439,
+      "total_items": 1439,
+      "benchmarks": {
+        "aime_2025": {
+          "n": 30,
+          "mean_score_pct": 93.33,
+          "mean_prompt_tokens": 355.2,
+          "mean_completion_tokens": 7290.4,
+          "median_completion_tokens": 4952.5,
+          "p90_completion_tokens": 16833.0,
+          "mean_total_tokens": 7645.6,
+          "max_total_tokens": 24891,
+          "pct_crossed_4096": 60.0,
+          "pct_crossed_8192": 30.0,
+          "pct_sparse_active": 30.0,
+          "pct_truncated_in_reasoning": 6.67,
+          "mean_latency_ms": 423567.1,
+          "length_stratified": {
+            "le_4096": {
+              "n": 12,
+              "pct_of_items": 40.0,
+              "score_pct": 100.0
+            },
+            "4097_to_8192": {
+              "n": 9,
+              "pct_of_items": 30.0,
+              "score_pct": 100.0
+            },
+            "gt_8192": {
+              "n": 9,
+              "pct_of_items": 30.0,
+              "score_pct": 77.78
+            }
+          }
+        },
+        "gpqa_diamond": {
+          "n": 198,
+          "mean_score_pct": 85.86,
+          "mean_prompt_tokens": 376.4,
+          "mean_completion_tokens": 4483.4,
+          "median_completion_tokens": 3075.0,
+          "p90_completion_tokens": 9358.0,
+          "mean_total_tokens": 4859.8,
+          "max_total_tokens": 17284,
+          "pct_crossed_4096": 37.88,
+          "pct_crossed_8192": 17.17,
+          "pct_sparse_active": 17.17,
+          "pct_truncated_in_reasoning": 5.56,
+          "mean_latency_ms": 334312.2,
+          "length_stratified": {
+            "le_4096": {
+              "n": 123,
+              "pct_of_items": 62.12,
+              "score_pct": 95.12
+            },
+            "4097_to_8192": {
+              "n": 41,
+              "pct_of_items": 20.71,
+              "score_pct": 85.37
+            },
+            "gt_8192": {
+              "n": 34,
+              "pct_of_items": 17.17,
+              "score_pct": 52.94
+            }
+          },
+          "subtasks": {
+            "Biology": {
+              "n": 19,
+              "score_pct": 73.68
+            },
+            "Chemistry": {
+              "n": 93,
+              "score_pct": 79.57
+            },
+            "Physics": {
+              "n": 86,
+              "score_pct": 95.35
+            }
+          }
+        },
+        "ifeval": {
+          "n": 541,
+          "mean_score_pct": 89.46,
+          "mean_prompt_tokens": 197.5,
+          "mean_completion_tokens": 486.7,
+          "median_completion_tokens": 391.0,
+          "p90_completion_tokens": 941.0,
+          "mean_total_tokens": 684.2,
+          "max_total_tokens": 1763,
+          "pct_crossed_4096": 0.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 0.74,
+          "mean_latency_ms": 8957.7,
+          "ifeval_metrics": {
+            "prompt_strict_pct": 89.46,
+            "instruction_strict_pct": 92.09,
+            "prompt_loose_pct": 90.94,
+            "instruction_loose_pct": 93.17,
+            "total_instructions": 834
+          },
+          "length_stratified": {
+            "le_4096": {
+              "n": 541,
+              "pct_of_items": 100.0,
+              "score_pct": 89.46
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          }
+        },
+        "ruler_16k": {
+          "n": 130,
+          "mean_score_pct": 97.69,
+          "mean_prompt_tokens": 16728.2,
+          "mean_completion_tokens": 116.7,
+          "median_completion_tokens": 76.0,
+          "p90_completion_tokens": 226.0,
+          "mean_total_tokens": 16844.9,
+          "max_total_tokens": 20807,
+          "pct_crossed_4096": 100.0,
+          "pct_crossed_8192": 100.0,
+          "pct_sparse_active": 100.0,
+          "pct_truncated_in_reasoning": 2.31,
+          "mean_latency_ms": 36543.8,
+          "length_stratified": {
+            "le_4096": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 130,
+              "pct_of_items": 100.0,
+              "score_pct": 97.69
+            }
+          },
+          "subtasks": {
+            "cwe": {
+              "n": 10,
+              "score_pct": 80.0
+            },
+            "fwe": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multiquery": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multivalue": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_3": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "qa_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "vt": {
+              "n": 10,
+              "score_pct": 100.0
+            }
+          }
+        },
+        "ruler_32k": {
+          "n": 130,
+          "mean_score_pct": 88.85,
+          "mean_prompt_tokens": 33603.4,
+          "mean_completion_tokens": 136.2,
+          "median_completion_tokens": 80.5,
+          "p90_completion_tokens": 270.0,
+          "mean_total_tokens": 33739.6,
+          "max_total_tokens": 41986,
+          "pct_crossed_4096": 100.0,
+          "pct_crossed_8192": 100.0,
+          "pct_sparse_active": 100.0,
+          "pct_truncated_in_reasoning": 4.62,
+          "mean_latency_ms": 68788.4,
+          "length_stratified": {
+            "le_4096": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 130,
+              "pct_of_items": 100.0,
+              "score_pct": 88.85
+            }
+          },
+          "subtasks": {
+            "cwe": {
+              "n": 10,
+              "score_pct": 60.0
+            },
+            "fwe": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_1": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "niah_multikey_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_3": {
+              "n": 10,
+              "score_pct": 80.0
+            },
+            "niah_multiquery": {
+              "n": 10,
+              "score_pct": 97.5
+            },
+            "niah_multivalue": {
+              "n": 10,
+              "score_pct": 97.5
+            },
+            "niah_single_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_2": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "niah_single_3": {
+              "n": 10,
+              "score_pct": 40.0
+            },
+            "qa_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "vt": {
+              "n": 10,
+              "score_pct": 100.0
+            }
+          }
+        },
+        "mm_long_multi_image_8k": {
+          "n": 60,
+          "mean_score_pct": 88.33,
+          "mean_prompt_tokens": 14722.1,
+          "mean_completion_tokens": 186.6,
+          "median_completion_tokens": 110.5,
+          "p90_completion_tokens": 352.0,
+          "mean_total_tokens": 14908.6,
+          "max_total_tokens": 23268,
+          "pct_crossed_4096": 100.0,
+          "pct_crossed_8192": 100.0,
+          "pct_sparse_active": 100.0,
+          "pct_truncated_in_reasoning": 0.0,
+          "mean_latency_ms": 44514.5,
+          "length_stratified": {
+            "le_4096": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 60,
+              "pct_of_items": 100.0,
+              "score_pct": 88.33
+            }
+          },
+          "subtasks": {
+            "long8k_mathvista": {
+              "n": 20,
+              "score_pct": 80.0
+            },
+            "long8k_mmmu": {
+              "n": 20,
+              "score_pct": 90.0
+            },
+            "long8k_ocrbench": {
+              "n": 20,
+              "score_pct": 95.0
+            }
+          }
+        },
+        "ocrbench_100": {
+          "n": 100,
+          "mean_score_pct": 85.0,
+          "mean_prompt_tokens": 623.3,
+          "mean_completion_tokens": 111.8,
+          "median_completion_tokens": 85.0,
+          "p90_completion_tokens": 215.0,
+          "mean_total_tokens": 735.0,
+          "max_total_tokens": 4359,
+          "pct_crossed_4096": 4.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 1.0,
+          "mean_latency_ms": 3239.3,
+          "length_stratified": {
+            "le_4096": {
+              "n": 96,
+              "pct_of_items": 96.0,
+              "score_pct": 84.38
+            },
+            "4097_to_8192": {
+              "n": 4,
+              "pct_of_items": 4.0,
+              "score_pct": 100.0
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          },
+          "subtasks": {
+            "Artistic Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Digit String Recognition": {
+              "n": 10,
+              "score_pct": 80.0
+            },
+            "Doc-oriented VQA": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Handwriting Recognition": {
+              "n": 10,
+              "score_pct": 60.0
+            },
+            "Handwritten Mathematical Expression Recognition": {
+              "n": 10,
+              "score_pct": 40.0
+            },
+            "Irregular Text Recognition": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "Key Information Extraction": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "Non-Semantic Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Regular Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Scene Text-centric VQA": {
+              "n": 10,
+              "score_pct": 90.0
+            }
+          }
+        },
+        "mmmu_val_150": {
+          "n": 150,
+          "mean_score_pct": 81.33,
+          "mean_prompt_tokens": 873.7,
+          "mean_completion_tokens": 794.1,
+          "median_completion_tokens": 533.0,
+          "p90_completion_tokens": 1690.0,
+          "mean_total_tokens": 1667.8,
+          "max_total_tokens": 5393,
+          "pct_crossed_4096": 6.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 5.33,
+          "mean_latency_ms": 16097.0,
+          "length_stratified": {
+            "le_4096": {
+              "n": 141,
+              "pct_of_items": 94.0,
+              "score_pct": 85.82
+            },
+            "4097_to_8192": {
+              "n": 9,
+              "pct_of_items": 6.0,
+              "score_pct": 11.11
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          },
+          "subtasks": {
+            "Accounting": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Agriculture": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Architecture_and_Engineering": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Art": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Art_Theory": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Basic_Medical_Science": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Biology": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Chemistry": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Clinical_Medicine": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Computer_Science": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Design": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Diagnostics_and_Laboratory_Medicine": {
+              "n": 5,
+              "score_pct": 20.0
+            },
+            "Economics": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Electronics": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Energy_and_Power": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Finance": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Geography": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "History": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Literature": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Manage": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Marketing": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Materials": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Math": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Mechanical_Engineering": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Music": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Pharmacy": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Physics": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Psychology": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Public_Health": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Sociology": {
+              "n": 5,
+              "score_pct": 80.0
+            }
+          }
+        },
+        "mathvista_100": {
+          "n": 100,
+          "mean_score_pct": 78.0,
+          "mean_prompt_tokens": 633.9,
+          "mean_completion_tokens": 311.2,
+          "median_completion_tokens": 211.5,
+          "p90_completion_tokens": 627.0,
+          "mean_total_tokens": 945.1,
+          "max_total_tokens": 4448,
+          "pct_crossed_4096": 2.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 1.0,
+          "mean_latency_ms": 6614.9,
+          "length_stratified": {
+            "le_4096": {
+              "n": 98,
+              "pct_of_items": 98.0,
+              "score_pct": 77.55
+            },
+            "4097_to_8192": {
+              "n": 2,
+              "pct_of_items": 2.0,
+              "score_pct": 100.0
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          },
+          "subtasks": {
+            "figure question answering": {
+              "n": 20,
+              "score_pct": 70.0
+            },
+            "geometry problem solving": {
+              "n": 20,
+              "score_pct": 100.0
+            },
+            "math word problem": {
+              "n": 20,
+              "score_pct": 80.0
+            },
+            "textbook question answering": {
+              "n": 20,
+              "score_pct": 85.0
+            },
+            "visual question answering": {
+              "n": 20,
+              "score_pct": 55.0
+            }
+          }
+        }
+      }
+    },
+    "full_attn_nvfp4": {
+      "completed_suites": 7,
+      "total_suites": 9,
+      "completed_items": 1211,
+      "total_items": 1439,
+      "benchmarks": {
+        "ifeval": {
+          "n": 541,
+          "mean_score_pct": 88.35,
+          "mean_prompt_tokens": 197.5,
+          "mean_completion_tokens": 498.7,
+          "median_completion_tokens": 392.0,
+          "p90_completion_tokens": 1003.0,
+          "mean_total_tokens": 696.2,
+          "max_total_tokens": 1763,
+          "pct_crossed_4096": 0.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 1.11,
+          "mean_latency_ms": 7906.9,
+          "ifeval_metrics": {
+            "prompt_strict_pct": 88.35,
+            "instruction_strict_pct": 91.13,
+            "prompt_loose_pct": 89.83,
+            "instruction_loose_pct": 92.33,
+            "total_instructions": 834
+          },
+          "length_stratified": {
+            "le_4096": {
+              "n": 541,
+              "pct_of_items": 100.0,
+              "score_pct": 88.35
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          }
+        },
+        "ruler_16k": {
+          "n": 130,
+          "mean_score_pct": 97.69,
+          "mean_prompt_tokens": 16728.2,
+          "mean_completion_tokens": 111.7,
+          "median_completion_tokens": 73.0,
+          "p90_completion_tokens": 207.0,
+          "mean_total_tokens": 16839.9,
+          "max_total_tokens": 20929,
+          "pct_crossed_4096": 100.0,
+          "pct_crossed_8192": 100.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 2.31,
+          "mean_latency_ms": 8087.1,
+          "length_stratified": {
+            "le_4096": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 130,
+              "pct_of_items": 100.0,
+              "score_pct": 97.69
+            }
+          },
+          "subtasks": {
+            "cwe": {
+              "n": 10,
+              "score_pct": 70.0
+            },
+            "fwe": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multiquery": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multivalue": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "vt": {
+              "n": 10,
+              "score_pct": 100.0
+            }
+          }
+        },
+        "ruler_32k": {
+          "n": 130,
+          "mean_score_pct": 99.23,
+          "mean_prompt_tokens": 33603.4,
+          "mean_completion_tokens": 109.7,
+          "median_completion_tokens": 74.5,
+          "p90_completion_tokens": 200.0,
+          "mean_total_tokens": 33713.1,
+          "max_total_tokens": 41845,
+          "pct_crossed_4096": 100.0,
+          "pct_crossed_8192": 100.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 0.77,
+          "mean_latency_ms": 16187.0,
+          "length_stratified": {
+            "le_4096": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 130,
+              "pct_of_items": 100.0,
+              "score_pct": 99.23
+            }
+          },
+          "subtasks": {
+            "cwe": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "fwe": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multiquery": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multivalue": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "vt": {
+              "n": 10,
+              "score_pct": 100.0
+            }
+          }
+        },
+        "mm_long_multi_image_8k": {
+          "n": 60,
+          "mean_score_pct": 86.67,
+          "mean_prompt_tokens": 14722.1,
+          "mean_completion_tokens": 189.0,
+          "median_completion_tokens": 108.5,
+          "p90_completion_tokens": 365.0,
+          "mean_total_tokens": 14911.0,
+          "max_total_tokens": 23290,
+          "pct_crossed_4096": 100.0,
+          "pct_crossed_8192": 100.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 0.0,
+          "mean_latency_ms": 10244.1,
+          "length_stratified": {
+            "le_4096": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 60,
+              "pct_of_items": 100.0,
+              "score_pct": 86.67
+            }
+          },
+          "subtasks": {
+            "long8k_mathvista": {
+              "n": 20,
+              "score_pct": 80.0
+            },
+            "long8k_mmmu": {
+              "n": 20,
+              "score_pct": 85.0
+            },
+            "long8k_ocrbench": {
+              "n": 20,
+              "score_pct": 95.0
+            }
+          }
+        },
+        "ocrbench_100": {
+          "n": 100,
+          "mean_score_pct": 83.0,
+          "mean_prompt_tokens": 623.3,
+          "mean_completion_tokens": 104.1,
+          "median_completion_tokens": 82.0,
+          "p90_completion_tokens": 189.0,
+          "mean_total_tokens": 727.4,
+          "max_total_tokens": 4359,
+          "pct_crossed_4096": 4.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 0.0,
+          "mean_latency_ms": 2771.7,
+          "length_stratified": {
+            "le_4096": {
+              "n": 96,
+              "pct_of_items": 96.0,
+              "score_pct": 82.29
+            },
+            "4097_to_8192": {
+              "n": 4,
+              "pct_of_items": 4.0,
+              "score_pct": 100.0
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          },
+          "subtasks": {
+            "Artistic Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Digit String Recognition": {
+              "n": 10,
+              "score_pct": 60.0
+            },
+            "Doc-oriented VQA": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Handwriting Recognition": {
+              "n": 10,
+              "score_pct": 60.0
+            },
+            "Handwritten Mathematical Expression Recognition": {
+              "n": 10,
+              "score_pct": 40.0
+            },
+            "Irregular Text Recognition": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "Key Information Extraction": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "Non-Semantic Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Regular Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Scene Text-centric VQA": {
+              "n": 10,
+              "score_pct": 90.0
+            }
+          }
+        },
+        "mmmu_val_150": {
+          "n": 150,
+          "mean_score_pct": 83.33,
+          "mean_prompt_tokens": 873.7,
+          "mean_completion_tokens": 796.6,
+          "median_completion_tokens": 537.0,
+          "p90_completion_tokens": 1792.0,
+          "mean_total_tokens": 1670.3,
+          "max_total_tokens": 5170,
+          "pct_crossed_4096": 6.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 4.67,
+          "mean_latency_ms": 14122.4,
+          "length_stratified": {
+            "le_4096": {
+              "n": 141,
+              "pct_of_items": 94.0,
+              "score_pct": 87.23
+            },
+            "4097_to_8192": {
+              "n": 9,
+              "pct_of_items": 6.0,
+              "score_pct": 22.22
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          },
+          "subtasks": {
+            "Accounting": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Agriculture": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Architecture_and_Engineering": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Art": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Art_Theory": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Basic_Medical_Science": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Biology": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Chemistry": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Clinical_Medicine": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Computer_Science": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Design": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Diagnostics_and_Laboratory_Medicine": {
+              "n": 5,
+              "score_pct": 40.0
+            },
+            "Economics": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Electronics": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Energy_and_Power": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Finance": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Geography": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "History": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Literature": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Manage": {
+              "n": 5,
+              "score_pct": 80.0
+            },
+            "Marketing": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Materials": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Math": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Mechanical_Engineering": {
+              "n": 5,
+              "score_pct": 60.0
+            },
+            "Music": {
+              "n": 5,
+              "score_pct": 40.0
+            },
+            "Pharmacy": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Physics": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Psychology": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Public_Health": {
+              "n": 5,
+              "score_pct": 100.0
+            },
+            "Sociology": {
+              "n": 5,
+              "score_pct": 80.0
+            }
+          }
+        },
+        "mathvista_100": {
+          "n": 100,
+          "mean_score_pct": 79.0,
+          "mean_prompt_tokens": 633.9,
+          "mean_completion_tokens": 299.8,
+          "median_completion_tokens": 232.0,
+          "p90_completion_tokens": 527.0,
+          "mean_total_tokens": 933.7,
+          "max_total_tokens": 4452,
+          "pct_crossed_4096": 2.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 1.0,
+          "mean_latency_ms": 5673.6,
+          "length_stratified": {
+            "le_4096": {
+              "n": 98,
+              "pct_of_items": 98.0,
+              "score_pct": 78.57
+            },
+            "4097_to_8192": {
+              "n": 2,
+              "pct_of_items": 2.0,
+              "score_pct": 100.0
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          },
+          "subtasks": {
+            "figure question answering": {
+              "n": 20,
+              "score_pct": 70.0
+            },
+            "geometry problem solving": {
+              "n": 20,
+              "score_pct": 100.0
+            },
+            "math word problem": {
+              "n": 20,
+              "score_pct": 80.0
+            },
+            "textbook question answering": {
+              "n": 20,
+              "score_pct": 80.0
+            },
+            "visual question answering": {
+              "n": 20,
+              "score_pct": 65.0
+            }
+          }
+        }
+      }
+    }
+  },
+  "streaming_speed_sweep": {
+    "hnsar_8192": {
+      "16k": {
+        "c1": {
+          "ok": true,
+          "horizon": "16k",
+          "concurrency": 1,
+          "repeats": 2,
+          "mean_prompt_tokens": 16234.5,
+          "mean_completion_tokens": 128.0,
+          "mean_ttft_s": 4.858,
+          "max_ttft_s": 4.858,
+          "mean_prefill_tok_per_s": 3347.4,
+          "mean_per_stream_decode_tok_per_s": 18.73,
+          "aggregate_decode_tok_per_s": 18.73,
+          "mean_tpot_ms": 53.4,
+          "total_wall_s": 11.64
+        },
+        "c4": {
+          "ok": true,
+          "horizon": "16k",
+          "concurrency": 4,
+          "repeats": 1,
+          "mean_prompt_tokens": 16236.2,
+          "mean_completion_tokens": 256.0,
+          "mean_ttft_s": 13.001,
+          "max_ttft_s": 20.434,
+          "mean_prefill_tok_per_s": 1595.6,
+          "mean_per_stream_decode_tok_per_s": 14.47,
+          "aggregate_decode_tok_per_s": 57.87,
+          "mean_tpot_ms": 69.12,
+          "total_wall_s": 37.464
+        },
+        "c8": {
+          "ok": true,
+          "horizon": "16k",
+          "concurrency": 8,
+          "repeats": 1,
+          "mean_prompt_tokens": 16237.5,
+          "mean_completion_tokens": 256.0,
+          "mean_ttft_s": 23.529,
+          "max_ttft_s": 41.529,
+          "mean_prefill_tok_per_s": 1048.8,
+          "mean_per_stream_decode_tok_per_s": 11.4,
+          "aggregate_decode_tok_per_s": 91.19,
+          "mean_tpot_ms": 87.73,
+          "total_wall_s": 62.248
+        }
+      },
+      "32k": {
+        "c1": {
+          "ok": true,
+          "horizon": "32k",
+          "concurrency": 1,
+          "repeats": 2,
+          "mean_prompt_tokens": 32499.0,
+          "mean_completion_tokens": 128.0,
+          "mean_ttft_s": 12.776,
+          "max_ttft_s": 12.776,
+          "mean_prefill_tok_per_s": 2543.9,
+          "mean_per_stream_decode_tok_per_s": 18.58,
+          "aggregate_decode_tok_per_s": 18.58,
+          "mean_tpot_ms": 54.24,
+          "total_wall_s": 19.664
+        },
+        "c4": {
+          "ok": true,
+          "horizon": "32k",
+          "concurrency": 4,
+          "repeats": 1,
+          "mean_prompt_tokens": 32499.0,
+          "mean_completion_tokens": 256.0,
+          "mean_ttft_s": 32.04,
+          "max_ttft_s": 51.281,
+          "mean_prefill_tok_per_s": 1327.5,
+          "mean_per_stream_decode_tok_per_s": 14.58,
+          "aggregate_decode_tok_per_s": 58.34,
+          "mean_tpot_ms": 68.57,
+          "total_wall_s": 68.221
+        },
+        "c8": {
+          "ok": true,
+          "horizon": "32k",
+          "concurrency": 8,
+          "repeats": 1,
+          "mean_prompt_tokens": 32499.0,
+          "mean_completion_tokens": 256.0,
+          "mean_ttft_s": 56.955,
+          "max_ttft_s": 101.706,
+          "mean_prefill_tok_per_s": 879.2,
+          "mean_per_stream_decode_tok_per_s": 12.5,
+          "aggregate_decode_tok_per_s": 100.03,
+          "mean_tpot_ms": 79.98,
+          "total_wall_s": 120.176
+        }
+      },
+      "64k": {
+        "c1": {
+          "ok": true,
+          "horizon": "64k",
+          "concurrency": 1,
+          "repeats": 2,
+          "mean_prompt_tokens": 65082.0,
+          "mean_completion_tokens": 128.0,
+          "mean_ttft_s": 25.894,
+          "max_ttft_s": 25.894,
+          "mean_prefill_tok_per_s": 2513.8,
+          "mean_per_stream_decode_tok_per_s": 19.81,
+          "aggregate_decode_tok_per_s": 19.81,
+          "mean_tpot_ms": 50.51,
+          "total_wall_s": 32.308
+        },
+        "c4": {
+          "ok": true,
+          "horizon": "64k",
+          "concurrency": 4,
+          "repeats": 1,
+          "mean_prompt_tokens": 65082.5,
+          "mean_completion_tokens": 256.0,
+          "mean_ttft_s": 67.769,
+          "max_ttft_s": 108.044,
+          "mean_prefill_tok_per_s": 1253.2,
+          "mean_per_stream_decode_tok_per_s": 13.63,
+          "aggregate_decode_tok_per_s": 54.52,
+          "mean_tpot_ms": 73.37,
+          "total_wall_s": 125.424
+        }
+      },
+      "128k": {
+        "c1": {
+          "ok": true,
+          "horizon": "128k",
+          "concurrency": 1,
+          "repeats": 1,
+          "mean_prompt_tokens": 129227.0,
+          "mean_completion_tokens": 128.0,
+          "mean_ttft_s": 54.213,
+          "max_ttft_s": 54.213,
+          "mean_prefill_tok_per_s": 2383.7,
+          "mean_per_stream_decode_tok_per_s": 18.53,
+          "aggregate_decode_tok_per_s": 18.53,
+          "mean_tpot_ms": 53.96,
+          "total_wall_s": 61.066
+        },
+        "c2": {
+          "ok": true,
+          "horizon": "128k",
+          "concurrency": 2,
+          "repeats": 1,
+          "mean_prompt_tokens": 129231.0,
+          "mean_completion_tokens": 256.0,
+          "mean_ttft_s": 81.29,
+          "max_ttft_s": 108.905,
+          "mean_prefill_tok_per_s": 1797.1,
+          "mean_per_stream_decode_tok_per_s": 15.25,
+          "aggregate_decode_tok_per_s": 30.49,
+          "mean_tpot_ms": 65.59,
+          "total_wall_s": 124.621
+        }
+      }
+    }
+  }
+}
