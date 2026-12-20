@@ -58,7 +58,7 @@ import flashinfer
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from flash_attn import flash_attn_func
+from ..runtime.env import compat_flash_attn_func as flash_attn_func
 from transformers.cache_utils import DynamicCache
 
 from ..attention.baseline_quest_xattention import (

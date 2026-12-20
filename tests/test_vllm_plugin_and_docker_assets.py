@@ -1,0 +1,457 @@
+"""Read-only unit tests for vLLM sparse-attention plugin, Docker serving assets, and public README.
+
+Operational invariants:
+1. Strictly read-only inside the repository (`git status` stays 100% clean).
+2. Peak CUDA VRAM stays strictly `<= 2.0 GiB` (never loads the 30B base checkpoint).
+3. Verifies both vLLM V1 `[num_blocks, 2, 16, 256]` and legacy `[2, num_blocks, 16, 2, 128]`
+   paged KV layouts, scrambled physical `block_table` + `slot_mapping`, dummy warmup safety,
+   short-context dense passthrough, exact `H-NSAR` (`cos > 0.9999`) & `Tier-1` execution,
+   13-Global-vs-39-SWA layer gating, Docker asset validity, and `README.md` completeness.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import gc
+import importlib.util
+import os
+import subprocess
+import sys
+import tomllib
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+
+from muse_sparse.attention.hnsar_attention import HNSARKVSession  # noqa: E402
+from muse_sparse.runtime.env import (  # noqa: E402
+    GLOBAL_NOPE_LAYER_INDICES,
+    SLIDING_ROPE_LAYER_INDICES,
+)
+from muse_sparse.serving import (  # noqa: E402
+    PagedGlobalBlockSummaryCache,
+    SparseServingConfig,
+    VLLMPagedGlobalSparseRunner,
+    is_sparse_plugin_enabled,
+    parse_sparse_budget_spec,
+    register_vllm_sparse_plugin,
+)
+
+
+@dataclass
+class _MockFlashAttnMetadata:
+    num_actual_tokens: int
+    max_query_len: int
+    query_start_loc: torch.Tensor
+    max_seq_len: int
+    seq_lens: torch.Tensor
+    block_table: torch.Tensor
+    slot_mapping: torch.Tensor
+
+
+class _MockNativeAttnImpl:
+    def __init__(self) -> None:
+        self.calls: int = 0
+
+    def forward(
+        self,
+        layer: object,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: object,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        del layer, key, value, kv_cache, attn_metadata
+        self.calls += 1
+        output.copy_(query * 0.5)
+        return output
+
+
+class _MockVLLMAttnLayer:
+    def __init__(self) -> None:
+        self.impl = _MockNativeAttnImpl()
+
+
+class TestVLLMPluginAndDockerAssets(unittest.TestCase):
+    def tearDown(self) -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+
+    def test_01_pyproject_vllm_general_plugins_entrypoint(self) -> None:
+        pyproject_path = REPO_ROOT / "pyproject.toml"
+        self.assertTrue(pyproject_path.is_file())
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        eps = data.get("project", {}).get("entry-points", {})
+        self.assertIn("vllm.general_plugins", eps)
+        vllm_eps = eps["vllm.general_plugins"]
+        self.assertEqual(
+            vllm_eps.get("muse_sparse"),
+            "muse_sparse.serving.vllm_plugin:register_vllm_sparse_plugin",
+        )
+
+    def test_02_docker_assets_scripts_and_readme_validity(self) -> None:
+        required_files = (
+            "Dockerfile",
+            ".dockerignore",
+            "docker-compose.yml",
+            ".env.example",
+            "docker/entrypoint.sh",
+            "scripts/run_vllm_docker.sh",
+            "scripts/verify_openai_api.py",
+            "README.md",
+            "weights/hnsar_stage3_routers_bf16.safetensors",
+            "configs/calibrated_qhead_weights.json",
+        )
+        for rel in required_files:
+            path = REPO_ROOT / rel
+            self.assertTrue(path.is_file(), f"Missing required release asset: {rel}")
+
+        # Shell syntax validation (`bash -n`):
+        for sh_rel in ("docker/entrypoint.sh", "scripts/run_vllm_docker.sh"):
+            subprocess.run(
+                ["bash", "-n", str(REPO_ROOT / sh_rel)],
+                cwd=str(REPO_ROOT),
+                check=True,
+            )
+
+        dockerfile_txt = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM vllm/vllm-openai:nightly", dockerfile_txt)
+        self.assertIn("--no-deps", dockerfile_txt)
+        self.assertIn("hnsar_stage3_routers_bf16.safetensors", dockerfile_txt)
+        self.assertIn("calibrated_qhead_weights.json", dockerfile_txt)
+        self.assertIn("ENTRYPOINT [\"/opt/muse-sparse/docker/entrypoint.sh\"]", dockerfile_txt)
+
+        compose_txt = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn(":/models/Muse-Glimmer-1.5-30B-NVFP4:ro", compose_txt)
+        self.assertIn("MUSE_SPARSE_ENABLE", compose_txt)
+        self.assertIn("MUSE_SPARSE_MODE", compose_txt)
+        self.assertIn("MUSE_SPARSE_BUDGET", compose_txt)
+        self.assertIn("/health", compose_txt)
+
+        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        for expected_section in (
+            "docker compose up -d",
+            "/v1/chat/completions",
+            "MUSE_SPARSE_MODE",
+            "MUSE_SPARSE_BUDGET",
+            "hnsar_stage3_routers_bf16.safetensors",
+            "tier1_calibrated",
+            "8,192",
+            "4,096",
+            "2,048",
+        ):
+            self.assertIn(expected_section, readme_txt)
+
+        # Verify `scripts/verify_openai_api.py` imports cleanly and generates >2,500-word/token haystack:
+        spec = importlib.util.spec_from_file_location(
+            "verify_openai_api", str(REPO_ROOT / "scripts" / "verify_openai_api.py")
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        haystack = mod.build_needle_haystack_prompt(
+            passkey="MUSE-TEST-KEY-9911", num_paragraphs=85
+        )
+        self.assertIn("MUSE-TEST-KEY-9911", haystack)
+        self.assertGreater(len(haystack.split()), 2200)
+
+    def test_03_env_config_parsing_across_modes_and_budgets(self) -> None:
+        self.assertTrue(is_sparse_plugin_enabled({}))
+        self.assertTrue(is_sparse_plugin_enabled({"MUSE_SPARSE_ENABLE": "1"}))
+        self.assertFalse(is_sparse_plugin_enabled({"MUSE_SPARSE_ENABLE": "0"}))
+        self.assertFalse(is_sparse_plugin_enabled({"MUSE_SPARSE_ENABLE": "false"}))
+
+        for raw_b, exp_cap, exp_rat in (
+            ("16384", 16384, None),
+            ("8192", 8192, None),
+            ("4096", 4096, None),
+            ("2048", 2048, None),
+            ("top_2pct", None, 0.02),
+            ("top_1pct", None, 0.01),
+        ):
+            cap, rat, min_b, hard_c, _ = parse_sparse_budget_spec(raw_b)
+            self.assertEqual(cap, exp_cap)
+            self.assertEqual(rat, exp_rat)
+            self.assertEqual(min_b, 2048)
+            self.assertEqual(hard_c, 16384)
+
+        for mode_in, exp_mode in (
+            ("hnsar", "hnsar"),
+            ("stage3_hnsar", "hnsar"),
+            ("tier1_calibrated", "tier1_calibrated"),
+            ("tier1_free", "tier1_free"),
+        ):
+            cfg = SparseServingConfig.from_env(
+                {
+                    "MUSE_SPARSE_ENABLE": "1",
+                    "MUSE_SPARSE_MODE": mode_in,
+                    "MUSE_SPARSE_BUDGET": "4096",
+                }
+            )
+            self.assertTrue(cfg.enabled)
+            self.assertEqual(cfg.mode, exp_mode)
+            self.assertEqual(cfg.budget_cap, 4096)
+            self.assertTrue(cfg.is_dense_passthrough_for_len(4096))
+            self.assertFalse(cfg.is_dense_passthrough_for_len(4097))
+
+    def test_04_scrambled_vllm_paged_kv_parity_and_telemetry(self) -> None:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        cfg = SparseServingConfig(
+            enabled=True,
+            mode="hnsar",
+            budget_label="512",
+            budget_cap=512,
+        )
+        runner = VLLMPagedGlobalSparseRunner(cfg, device=dev)
+        assert runner.hnsar_cores is not None
+        core = runner.hnsar_cores["3"]
+        mock_layer = _MockVLLMAttnLayer()
+
+        # 1. Dummy profiling warmup (`attn_metadata is None`):
+        q_dummy = torch.ones((8, 32, 128), dtype=torch.bfloat16, device=dev)
+        k_dummy = torch.ones((8, 2, 128), dtype=torch.bfloat16, device=dev)
+        v_dummy = torch.ones((8, 2, 128), dtype=torch.bfloat16, device=dev)
+        g_dummy = torch.full((8, 32, 128), 0.5, dtype=torch.bfloat16, device=dev)
+        out_dummy = torch.ones_like(q_dummy)
+        empty_kv = torch.empty((0,), dtype=torch.bfloat16, device=dev)
+
+        runner.forward_global_layer(
+            layer_idx=3,
+            attn_layer=mock_layer,
+            query=q_dummy,
+            key=k_dummy,
+            value=v_dummy,
+            gate_sig=g_dummy,
+            kv_cache=empty_kv,
+            attn_metadata=None,
+            layer_slot_mapping=None,
+            output=out_dummy,
+        )
+        self.assertEqual(runner.telemetry.profiling_dummy_calls, 1)
+        self.assertEqual(float(out_dummy.abs().max().item()), 0.0)
+
+        # 2. Short-context dense passthrough (`seq_len <= 512`) & legacy 5D KV shape support:
+        kv_5d = torch.randn((2, 12, 16, 2, 128), dtype=torch.bfloat16, device=dev)
+        k_v, v_v = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(kv_5d)
+        self.assertEqual(tuple(k_v.shape), (12, 2, 16, 128))
+        self.assertEqual(tuple(v_v.shape), (12, 2, 16, 128))
+
+        kv_short = torch.zeros((40, 2, 16, 256), dtype=torch.bfloat16, device=dev)
+        short_meta = _MockFlashAttnMetadata(
+            num_actual_tokens=64,
+            max_query_len=64,
+            query_start_loc=torch.tensor([0, 64], dtype=torch.int32, device=dev),
+            max_seq_len=64,
+            seq_lens=torch.tensor([64], dtype=torch.int32, device=dev),
+            block_table=torch.tensor([[3, 1, 7, 2]], dtype=torch.int32, device=dev),
+            slot_mapping=torch.arange(64, dtype=torch.long, device=dev),
+        )
+        q_short = torch.ones((64, 32, 128), dtype=torch.bfloat16, device=dev)
+        k_short = torch.ones((64, 2, 128), dtype=torch.bfloat16, device=dev)
+        v_short = torch.ones((64, 2, 128), dtype=torch.bfloat16, device=dev)
+        g_short = torch.full((64, 32, 128), 0.5, dtype=torch.bfloat16, device=dev)
+        out_short = torch.zeros_like(q_short)
+
+        runner.forward_global_layer(
+            layer_idx=3,
+            attn_layer=mock_layer,
+            query=q_short,
+            key=k_short,
+            value=v_short,
+            gate_sig=g_short,
+            kv_cache=kv_short,
+            attn_metadata=short_meta,
+            layer_slot_mapping=short_meta.slot_mapping,
+            output=out_short,
+        )
+        self.assertEqual(mock_layer.impl.calls, 1)
+        self.assertEqual(runner.telemetry.dense_passthrough_calls, 1)
+        self.assertTrue(torch.allclose(out_short, q_short * 0.5))
+
+        # 3. Exact scrambled paged-KV sparse prefill + decode parity (`seq_len = 1024` & partial `1045`):
+        for seq_len in (1024, 1045):
+            torch.manual_seed(202612 + seq_len)
+            k = F.normalize(
+                torch.randn(1, 2, seq_len, 128, device=dev), dim=-1
+            ).to(torch.bfloat16)
+            v = (torch.randn(1, 2, seq_len, 128, device=dev) * 0.5).to(torch.bfloat16)
+            q = (
+                F.normalize(torch.randn(1, 32, seq_len, 128, device=dev), dim=-1)
+                * 3.87
+            ).to(torch.bfloat16)
+            g = torch.sigmoid(
+                torch.randn(1, 32, seq_len, 128, device=dev, dtype=torch.bfloat16)
+            )
+
+            num_pages = (seq_len + 15) // 16
+            num_blocks = num_pages + 13
+            perm = torch.randperm(num_blocks, device=dev)[:num_pages].to(torch.int32)
+            kv_cache = torch.zeros(
+                (num_blocks, 2, 16, 256), dtype=torch.bfloat16, device=dev
+            )
+            slots_list: list[int] = []
+            for t in range(seq_len):
+                lp, off = t // 16, t % 16
+                pb = int(perm[lp].item())
+                kv_cache[pb, :, off, :128] = k[0, :, t, :]
+                kv_cache[pb, :, off, 128:] = v[0, :, t, :]
+                slots_list.append(pb * 16 + off)
+            slot_mapping = torch.tensor(slots_list, dtype=torch.long, device=dev)
+
+            pf_meta = _MockFlashAttnMetadata(
+                num_actual_tokens=seq_len,
+                max_query_len=seq_len,
+                query_start_loc=torch.tensor(
+                    [0, seq_len], dtype=torch.int32, device=dev
+                ),
+                max_seq_len=seq_len,
+                seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=dev),
+                block_table=perm.unsqueeze(0),
+                slot_mapping=slot_mapping,
+            )
+            out_pf = torch.zeros((seq_len, 32, 128), dtype=torch.bfloat16, device=dev)
+            runner.forward_global_layer(
+                layer_idx=3,
+                attn_layer=mock_layer,
+                query=q[0].transpose(0, 1).contiguous(),
+                key=k[0].transpose(0, 1).contiguous(),
+                value=v[0].transpose(0, 1).contiguous(),
+                gate_sig=g[0].transpose(0, 1).contiguous(),
+                kv_cache=kv_cache,
+                attn_metadata=pf_meta,
+                layer_slot_mapping=slot_mapping,
+                output=out_pf,
+            )
+            self.assertTrue(bool(torch.isfinite(out_pf).all().item()))
+
+            if dev.type == "cuda":
+                with torch.no_grad():
+                    sess = HNSARKVSession(
+                        batch_size=1, max_seq_len=2048, kv_mode="bfloat16", device=dev
+                    )
+                    sess.append(k, v, core)
+                    u_ref_pf = core.forward_prefill(
+                        q,
+                        k,
+                        v,
+                        g,
+                        budget_cap=512,
+                        backend="reference",
+                        kv_session=sess,
+                        session_already_updated=True,
+                    ).u_fused
+                cos_pf = float(
+                    F.cosine_similarity(
+                        u_ref_pf[0].transpose(0, 1).float().reshape(1, -1),
+                        out_pf.float().reshape(1, -1),
+                    ).item()
+                )
+                self.assertGreater(cos_pf, 0.9999)
+
+                # Decode step parity via forward_global_layer:
+                dec_meta = _MockFlashAttnMetadata(
+                    num_actual_tokens=1,
+                    max_query_len=1,
+                    query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=dev),
+                    max_seq_len=seq_len,
+                    seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=dev),
+                    block_table=perm.unsqueeze(0),
+                    slot_mapping=slot_mapping[-1:],
+                )
+                out_dec = torch.zeros((1, 32, 128), dtype=torch.bfloat16, device=dev)
+                runner.forward_global_layer(
+                    layer_idx=3,
+                    attn_layer=mock_layer,
+                    query=q[:, :, -1, :],
+                    key=k[:, :, -1, :],
+                    value=v[:, :, -1, :],
+                    gate_sig=g[:, :, -1, :],
+                    kv_cache=kv_cache,
+                    attn_metadata=dec_meta,
+                    layer_slot_mapping=slot_mapping[-1:],
+                    output=out_dec,
+                )
+                u_ref_dec = core.forward_decode_paged(
+                    q[:, :, -1, :], g[:, :, -1, :], sess, budget_cap=512
+                ).u_fused
+                cos_dec = float(
+                    F.cosine_similarity(
+                        u_ref_dec.float().reshape(1, -1),
+                        out_dec.float().reshape(1, -1),
+                    ).item()
+                )
+                self.assertGreater(cos_dec, 0.9999)
+                del sess
+
+        self.assertGreaterEqual(runner.telemetry.sparse_prefill_calls, 2)
+        self.assertLess(runner.telemetry.avg_active_kv_ratio, 0.75)
+
+        # 4. Also verify Tier-1 Calibrated & Tier-1 Free runners execute cleanly:
+        for t1_mode in ("tier1_calibrated", "tier1_free"):
+            t1_runner = VLLMPagedGlobalSparseRunner(
+                SparseServingConfig(
+                    enabled=True,
+                    mode=t1_mode,  # type: ignore[arg-type]
+                    budget_label="512",
+                    budget_cap=512,
+                ),
+                device=dev,
+            )
+            out_t1 = torch.zeros((seq_len, 32, 128), dtype=torch.bfloat16, device=dev)
+            t1_runner.forward_global_layer(
+                layer_idx=51,
+                attn_layer=mock_layer,
+                query=q[0].transpose(0, 1).contiguous(),
+                key=k[0].transpose(0, 1).contiguous(),
+                value=v[0].transpose(0, 1).contiguous(),
+                gate_sig=g[0].transpose(0, 1).contiguous(),
+                kv_cache=kv_cache,
+                attn_metadata=pf_meta,
+                layer_slot_mapping=slot_mapping,
+                output=out_t1,
+            )
+            self.assertTrue(bool(torch.isfinite(out_t1).all().item()))
+            self.assertEqual(t1_runner.telemetry.layer51_sparse_steps, 1)
+            self.assertLess(t1_runner.telemetry.avg_active_kv_ratio, 0.75)
+
+    def test_05_vllm_plugin_registration_and_13_global_vs_39_swa_layer_gating(self) -> None:
+        self.assertEqual(len(GLOBAL_NOPE_LAYER_INDICES), 13)
+        self.assertEqual(len(SLIDING_ROPE_LAYER_INDICES), 39)
+
+        with mock.patch.dict(os.environ, {"MUSE_SPARSE_ENABLE": "0"}):
+            self.assertFalse(register_vllm_sparse_plugin())
+
+        try:
+            import vllm.model_executor.models.muse_glimmer as mg_mod
+        except ImportError:
+            # Host Python without vLLM installed still validated all pure-PyTorch runner tests above.
+            return
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MUSE_SPARSE_ENABLE": "1",
+                "MUSE_SPARSE_MODE": "hnsar",
+                "MUSE_SPARSE_BUDGET": "8192",
+            },
+        ):
+            self.assertTrue(register_vllm_sparse_plugin())
+            self.assertTrue(register_vllm_sparse_plugin())  # idempotent
+            self.assertTrue(
+                getattr(mg_mod.MuseGlimmerAttention, "_muse_sparse_patched", False)
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,5 +10,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = { file = "LICENSE" }
 
+[project.entry-points."vllm.general_plugins"]
+muse_sparse = "muse_sparse.serving.vllm_plugin:register_vllm_sparse_plugin"
+
 [tool.setuptools.packages.find]
 where = ["src"]

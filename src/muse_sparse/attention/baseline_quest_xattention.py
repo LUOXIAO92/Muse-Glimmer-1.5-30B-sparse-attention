@@ -49,7 +49,7 @@ import flashinfer
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from flash_attn import flash_attn_func
+from ..runtime.env import compat_flash_attn_func as flash_attn_func
 
 from ..kv_cache.hierarchical_paged_kv import HierarchicalPagedKVCache, KVCacheMode
 from .hnsar_attention import (

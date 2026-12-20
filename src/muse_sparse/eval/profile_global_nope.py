@@ -1630,7 +1630,7 @@ def benchmark_sm120_tier1_attention_kernels(
     1. Dense `FlashAttention-2` full prefill vs `XAttention + FlashInfer BSR` vs `XAttention + FlexAttention`
     2. Dense `2*B xqa` paged decode vs `Quest P=16 + 2*B xqa` sparse decode (`BF16` & `NVFP4` KV)
     """
-    from flash_attn import flash_attn_func
+    from ..runtime.env import compat_flash_attn_func as flash_attn_func
 
     from ..attention.baseline_quest_xattention import (
         _SharedTier1KernelWorkspaces,

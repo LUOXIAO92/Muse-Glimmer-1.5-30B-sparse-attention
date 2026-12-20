@@ -1,0 +1,38 @@
+FROM vllm/vllm-openai:nightly
+
+LABEL org.opencontainers.image.title="muse-glimmer-sparse-vllm" \
+      org.opencontainers.image.description="One-click vLLM OpenAI-compatible sparse-attention server (Stage-3 H-NSAR & Tier-1 Calibrated) for Muse-Glimmer-1.5-30B-NVFP4"
+
+WORKDIR /opt/muse-sparse
+
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+COPY weights ./weights
+COPY configs/calibrated_qhead_weights.json ./configs/calibrated_qhead_weights.json
+COPY docker ./docker
+COPY scripts ./scripts
+
+RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
+    && chmod +x /opt/muse-sparse/docker/entrypoint.sh /opt/muse-sparse/scripts/run_vllm_docker.sh
+
+ENV MUSE_SPARSE_HOME=/opt/muse-sparse \
+    MUSE_SPARSE_ENABLE=1 \
+    MUSE_SPARSE_MODE=hnsar \
+    MUSE_SPARSE_BUDGET=8192 \
+    MUSE_SPARSE_WEIGHTS_PATH=/opt/muse-sparse/weights/hnsar_stage3_routers_bf16.safetensors \
+    MUSE_SPARSE_CALIBRATED_PATH=/opt/muse-sparse/configs/calibrated_qhead_weights.json \
+    MODEL_CONTAINER_PATH=/models/Muse-Glimmer-1.5-30B-NVFP4 \
+    SERVED_MODEL_NAME=muse-glimmer-1.5-30b-sparse \
+    QUANTIZATION=modelopt_mixed \
+    DTYPE=bfloat16 \
+    BLOCK_SIZE=16 \
+    MAX_MODEL_LEN=65536 \
+    MAX_NUM_SEQS=16 \
+    GPU_MEMORY_UTILIZATION=0.88 \
+    LANGUAGE_MODEL_ONLY=1 \
+    HOST=0.0.0.0 \
+    PORT=8000
+
+EXPOSE 8000
+
+ENTRYPOINT ["/opt/muse-sparse/docker/entrypoint.sh"]

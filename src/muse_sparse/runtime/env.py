@@ -31,17 +31,27 @@ DEFAULT_SPARSE_CACHE_DIR: Path = Path(
 SPARSE_CACHE_PLACEHOLDER: str = "<SPARSE_CACHE_DIR>"
 
 _PACKAGE_REPO_ROOT: Path = Path(__file__).resolve().parents[3]
-DEFAULT_BUNDLED_HNSAR_SAFETENSORS: Path = (
-    _PACKAGE_REPO_ROOT / "weights" / "hnsar_stage3_routers_bf16.safetensors"
-    if (
-        _PACKAGE_REPO_ROOT / "weights" / "hnsar_stage3_routers_bf16.safetensors"
-    ).is_file()
-    else Path("weights/hnsar_stage3_routers_bf16.safetensors")
+_CONTAINER_SPARSE_HOME: Path = Path(
+    os.environ.get("MUSE_SPARSE_HOME", "/opt/muse-sparse")
 )
-DEFAULT_BUNDLED_HNSAR_MANIFEST: Path = (
-    _PACKAGE_REPO_ROOT / "weights" / "router_manifest.json"
-    if (_PACKAGE_REPO_ROOT / "weights" / "router_manifest.json").is_file()
-    else Path("weights/router_manifest.json")
+
+
+def _resolve_bundled_asset(rel_path: str) -> Path:
+    for base in (_PACKAGE_REPO_ROOT, _CONTAINER_SPARSE_HOME):
+        cand = base / rel_path
+        if cand.is_file():
+            return cand
+    return Path(rel_path)
+
+
+DEFAULT_BUNDLED_HNSAR_SAFETENSORS: Path = _resolve_bundled_asset(
+    "weights/hnsar_stage3_routers_bf16.safetensors"
+)
+DEFAULT_BUNDLED_HNSAR_MANIFEST: Path = _resolve_bundled_asset(
+    "weights/router_manifest.json"
+)
+DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON: Path = _resolve_bundled_asset(
+    "configs/calibrated_qhead_weights.json"
 )
 
 GLOBAL_NOPE_LAYER_INDICES: tuple[int, ...] = (
@@ -132,3 +142,59 @@ def assert_not_inside_readonly_models(target_path: str | os.PathLike[str]) -> Pa
 
 # Execute immediately on import so all downstream modules see ninja and nvcc on PATH.
 ensure_runtime_path()
+
+
+def compat_flash_attn_func(
+    q_bshd: Any,
+    k_bshd: Any,
+    v_bshd: Any,
+    causal: bool = True,
+    softmax_scale: float | None = None,
+) -> Any:
+    """Drop-in ``flash_attn_func`` using ``flash_attn`` or ``vllm.vllm_flash_attn`` (`varlen`)."""
+    try:
+        from flash_attn import flash_attn_func as _fa_func
+
+        return _fa_func(q_bshd, k_bshd, v_bshd, causal=causal, softmax_scale=softmax_scale)
+    except ImportError:
+        pass
+
+    import torch
+
+    bsz, sq, hq, dim = q_bshd.shape
+    _, sk, hkv, _ = k_bshd.shape
+    try:
+        from vllm.vllm_flash_attn import flash_attn_varlen_func as _vfa_varlen
+
+        cu_q = torch.arange(0, (bsz + 1) * sq, sq, device=q_bshd.device, dtype=torch.int32)
+        cu_k = torch.arange(0, (bsz + 1) * sk, sk, device=k_bshd.device, dtype=torch.int32)
+        out_flat = _vfa_varlen(
+            q_bshd.reshape(bsz * sq, hq, dim),
+            k_bshd.reshape(bsz * sk, hkv, dim),
+            v_bshd.reshape(bsz * sk, hkv, dim),
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=sq,
+            max_seqlen_k=sk,
+            causal=causal,
+            softmax_scale=softmax_scale,
+        )
+        return out_flat.view(bsz, sq, hq, dim)
+    except ImportError:
+        import torch.nn.functional as F
+
+        q_bhsd = q_bshd.transpose(1, 2)
+        k_bhsd = k_bshd.transpose(1, 2)
+        v_bhsd = v_bshd.transpose(1, 2)
+        if causal and sq != sk:
+            q_pos = torch.arange(sk - sq, sk, device=q_bshd.device).unsqueeze(1)
+            k_pos = torch.arange(sk, device=k_bshd.device).unsqueeze(0)
+            mask = k_pos <= q_pos
+            u_bhsd = F.scaled_dot_product_attention(
+                q_bhsd, k_bhsd, v_bhsd, attn_mask=mask, scale=softmax_scale, enable_gqa=True
+            )
+        else:
+            u_bhsd = F.scaled_dot_product_attention(
+                q_bhsd, k_bhsd, v_bhsd, is_causal=causal, scale=softmax_scale, enable_gqa=True
+            )
+        return u_bhsd.transpose(1, 2)

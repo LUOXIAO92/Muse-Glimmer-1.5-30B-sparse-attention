@@ -53,7 +53,7 @@ import flashinfer
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from flash_attn import flash_attn_func
+from ..runtime.env import compat_flash_attn_func as flash_attn_func
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from torch.utils.checkpoint import checkpoint as _torch_ckpt
 
