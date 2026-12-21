@@ -39,6 +39,7 @@ TEXT_DARK = "#0F172A"
 TEXT_MUTED = "#475569"
 
 C_HNSAR_BF16 = "#1D4ED8"   # Deep Indigo / Royal Blue
+C_HNSAR_16K = "#7C3AED"    # Rich Violet (H-NSAR @ 16,384 max budget cap)
 C_HNSAR_FP4 = "#0D9488"    # Teal
 C_QUEST_FP4 = "#D97706"    # Amber
 C_QUEST_BF16 = "#EA580C"   # Burnt Orange
@@ -1100,20 +1101,23 @@ def generate_scaling_speed_and_vram(metrics: dict[str, Any], out_path: Path) -> 
 def generate_head_to_head_benchmarks(
     h2h_metrics: dict[str, Any], out_path: Path
 ) -> None:
-    """Render dual-panel head-to-head accuracy + 4-config 12-point 2k-to-256k FULL CUDAGraph speed figure (220 DPI)."""
+    """Render dual-panel 11-suite head-to-head accuracy + 4-config 12-point 2k-to-256k FULL CUDAGraph speed figure (220 DPI)."""
     configs = h2h_metrics.get("configurations", {})
     hnsar_b = configs.get("hnsar_8192", {}).get("benchmarks", {})
+    hnsar16_b = configs.get("hnsar_16384", {}).get("benchmarks", {})
     full_b = configs.get("full_attn_nvfp4", {}).get("benchmarks", {})
     bf16_card = h2h_metrics.get("official_bf16_model_card_reference", {})
     sweeps = h2h_metrics.get("streaming_speed_sweep", {})
 
-    # 9 benchmarks ordered across 3 clear domain groups
+    # All 11 completed benchmarks ordered across 3 clear domain groups
     bench_specs: list[tuple[str, str, str]] = [
         ("aime_2025", "AIME\n2025", "reasoning"),
         ("gpqa_diamond", "GPQA\nDiamond", "reasoning"),
         ("ifeval", "IFEval\n(Strict)", "reasoning"),
         ("ruler_16k", "RULER\n16k*", "longctx"),
         ("ruler_32k", "RULER\n32k*", "longctx"),
+        ("ruler_64k", "RULER\n64k*", "longctx"),
+        ("ruler_128k", "RULER\n128k*", "longctx"),
         ("mm_long_multi_image_8k", ">8k Multi-\nImg VQA*", "multimodal"),
         ("ocrbench_100", "OCR\nBench", "multimodal"),
         ("mmmu_val_150", "MMMU\n(val)", "multimodal"),
@@ -1123,22 +1127,22 @@ def generate_head_to_head_benchmarks(
     x_b = np.arange(len(bench_specs), dtype=float)
     x_labels_b = [lbl for _, lbl, _ in bench_specs]
     hnsar_vals = [float(hnsar_b[bid]["mean_score_pct"]) for bid, _, _ in bench_specs]
-    full_vals: list[float | None] = [
-        float(full_b[bid]["mean_score_pct"]) if bid in full_b else None
+    hnsar16_vals: list[float | None] = [
+        float(hnsar16_b[bid]["mean_score_pct"]) if bid in hnsar16_b else None
         for bid, _, _ in bench_specs
     ]
-    n_full_done = sum(1 for v in full_vals if v is not None)
+    full_vals = [float(full_b[bid]["mean_score_pct"]) for bid, _, _ in bench_specs]
 
-    fig = plt.figure(figsize=(16.8, 7.4), dpi=220)
+    fig = plt.figure(figsize=(18.6, 7.9), dpi=220)
     fig.patch.set_facecolor(FIG_BG)
     gs = GridSpec(
         2,
         2,
         figure=fig,
-        width_ratios=[1.26, 1.24],
+        width_ratios=[1.48, 1.18],
         height_ratios=[1.08, 0.92],
         hspace=0.40,
-        wspace=0.17,
+        wspace=0.145,
     )
 
     ax_acc = fig.add_subplot(gs[:, 0])
@@ -1150,75 +1154,142 @@ def generate_head_to_head_benchmarks(
     _style_axis(ax_pf)
 
     fig.suptitle(
-        "Muse-Glimmer-1.5-30B-NVFP4  ·  Multimodal vLLM Accuracy & 2k–256k FULL CUDAGraph Streaming Speed",
-        fontsize=13.8,
+        "Muse-Glimmer-1.5-30B-NVFP4  ·  Multimodal vLLM Accuracy (11 Suites) & 2k–256k FULL CUDAGraph Streaming Speed",
+        fontsize=14.0,
         fontweight="bold",
         color=TEXT_DARK,
         y=0.968,
     )
     fig.text(
         0.50,
-        0.924,
-        f"Full Vision + Text Server (LANGUAGE_MODEL_ONLY=0, 1× 32 GB Blackwell GPU)  |  "
-        f"All 52 Layers Captured in FULL CUDAGraphs  |  12-Point 2k → 256k Sweep Across 4 Configs",
-        fontsize=9.5,
+        0.925,
+        "Full Vision + Text Server (LANGUAGE_MODEL_ONLY=0, 1× 32 GB Blackwell GPU)  |  "
+        "All 11 Benchmarks Complete (1,699 Items) + H-NSAR @ 16k Scaling (32k–128k)  |  12-Point 2k → 256k FULL CUDAGraph Sweep",
+        fontsize=9.4,
         color=TEXT_MUTED,
         ha="center",
         va="center",
     )
 
-    # ---------------- Panel A (Left): Head-to-Head Benchmark Accuracy ----------------
-    # Category shaded backdrop bands & separators
+    # ---------------- Panel A (Left): 11-Suite Head-to-Head Benchmark Accuracy ----------------
     band_specs = [
-        (-0.52, 2.50, "#F1F5F9", 0.65, "Reasoning & Instruction", "#334155"),
-        (2.50, 4.50, "#EFF6FF", 0.90, "Long-Context\n(100% Sparse)", C_HNSAR_BF16),
-        (4.50, 8.52, "#F0FDFA", 0.85, "Multimodal Vision (ViT-G/14)", C_HNSAR_FP4),
+        (-0.55, 2.50, "#F1F5F9", 0.65, "Reasoning & Instruction", "#334155"),
+        (2.50, 6.50, "#EFF6FF", 0.90, "Long-Context RULER (100% Sparse)", C_HNSAR_BF16),
+        (6.50, 10.55, "#F0FDFA", 0.85, "Multimodal Vision (ViT-G/14)", C_HNSAR_FP4),
     ]
     for x0, x1, bcol, balpha, blbl, tcol in band_specs:
         ax_acc.axvspan(x0, x1, color=bcol, alpha=balpha, zorder=0)
         ax_acc.text(
             0.5 * (x0 + x1),
-            109.2,
+            114.2,
             blbl,
-            fontsize=8.2,
+            fontsize=8.3,
             fontweight="bold",
             color=tcol,
             ha="center",
             va="center",
             bbox={
-                "boxstyle": "round,pad=0.26,rounding_size=0.16",
+                "boxstyle": "round,pad=0.28,rounding_size=0.16",
                 "facecolor": "#FFFFFF",
                 "edgecolor": tcol,
                 "linewidth": 0.95,
-                "alpha": 0.92,
+                "alpha": 0.94,
             },
             zorder=5,
         )
     ax_acc.axvline(2.50, color=SPINE_COLOR, linestyle="--", linewidth=1.1, zorder=1)
-    ax_acc.axvline(4.50, color=SPINE_COLOR, linestyle="--", linewidth=1.1, zorder=1)
+    ax_acc.axvline(6.50, color=SPINE_COLOR, linestyle="--", linewidth=1.1, zorder=1)
 
-    bar_w = 0.35
-    bar_off = 0.195
-    bars_h = ax_acc.bar(
-        x_b - bar_off,
-        hnsar_vals,
-        width=bar_w,
-        color=C_HNSAR_BF16,
-        edgecolor="#FFFFFF",
-        linewidth=0.6,
-        label="H-NSAR @ 8,192 (NVFP4)",
-        zorder=3,
-    )
-
+    h8_labeled = False
+    h16_labeled = False
     full_labeled = False
-    pending_labeled = False
-    for idx, fval in enumerate(full_vals):
-        bx = x_b[idx] + bar_off
-        if fval is not None:
+    w2 = 0.34
+    off2 = 0.185
+    w3 = 0.255
+    off3 = 0.27
+
+    for idx in range(len(bench_specs)):
+        hv = hnsar_vals[idx]
+        h16v = hnsar16_vals[idx]
+        fv = full_vals[idx]
+        cx = x_b[idx]
+
+        if h16v is not None:
+            # 3-bar cluster: H-NSAR @ 8,192 | H-NSAR @ 16,384 | Full Attention NVFP4
+            bx_h8 = cx - off3
+            bx_h16 = cx
+            bx_f = cx + off3
             ax_acc.bar(
-                bx,
-                fval,
-                width=bar_w,
+                bx_h8,
+                hv,
+                width=w3,
+                color=C_HNSAR_BF16,
+                edgecolor="#FFFFFF",
+                linewidth=0.55,
+                label="H-NSAR @ 8,192 (NVFP4)" if not h8_labeled else None,
+                zorder=3,
+            )
+            h8_labeled = True
+            ax_acc.bar(
+                bx_h16,
+                h16v,
+                width=w3,
+                color=C_HNSAR_16K,
+                edgecolor="#FFFFFF",
+                linewidth=0.55,
+                label="H-NSAR @ 16,384 (RULER 32k–128k)" if not h16_labeled else None,
+                zorder=3,
+            )
+            h16_labeled = True
+            ax_acc.bar(
+                bx_f,
+                fv,
+                width=w3,
+                color=C_DENSE_BAR,
+                alpha=0.90,
+                edgecolor="#FFFFFF",
+                linewidth=0.55,
+                label="Full Attention NVFP4" if not full_labeled else None,
+                zorder=3,
+            )
+            full_labeled = True
+
+            for bx, val, col in (
+                (bx_h8, hv, C_HNSAR_BF16),
+                (bx_h16, h16v, C_HNSAR_16K),
+                (bx_f, fv, C_DENSE_BAR),
+            ):
+                ax_acc.text(
+                    bx,
+                    val + 1.35,
+                    f"{val + 1e-9:.1f}%",
+                    ha="center",
+                    va="bottom",
+                    rotation=90,
+                    fontsize=7.0,
+                    fontweight="bold",
+                    color=col,
+                    zorder=6,
+                )
+        else:
+            # 2-bar pair: H-NSAR @ 8,192 | Full Attention NVFP4
+            bx_h8 = cx - off2
+            bx_f = cx + off2
+            ax_acc.bar(
+                bx_h8,
+                hv,
+                width=w2,
+                color=C_HNSAR_BF16,
+                edgecolor="#FFFFFF",
+                linewidth=0.6,
+                label="H-NSAR @ 8,192 (NVFP4)" if not h8_labeled else None,
+                zorder=3,
+            )
+            h8_labeled = True
+            ax_acc.bar(
+                bx_f,
+                fv,
+                width=w2,
                 color=C_DENSE_BAR,
                 alpha=0.90,
                 edgecolor="#FFFFFF",
@@ -1227,66 +1298,24 @@ def generate_head_to_head_benchmarks(
                 zorder=3,
             )
             full_labeled = True
-            hv = hnsar_vals[idx]
-            close_pair = abs(hv - fval) < 2.8
-            y_lbl_f = fval + (3.2 if (close_pair and fval >= hv) else 1.2)
-            ax_acc.text(
-                bx + (0.04 if close_pair else 0.015),
-                y_lbl_f,
-                f"{fval + 1e-9:.1f}%",
-                ha="center",
-                va="bottom",
-                fontsize=7.0,
-                fontweight="bold",
-                color=C_DENSE_BAR,
-                zorder=6,
-            )
-        else:
-            ax_acc.bar(
-                bx,
-                16.0,
-                width=bar_w,
-                facecolor="#E2E8F0",
-                edgecolor="#94A3B8",
-                linewidth=0.9,
-                hatch="////",
-                label="Full Attn NVFP4 (Running)" if not pending_labeled else None,
-                zorder=3,
-            )
-            pending_labeled = True
-            ax_acc.text(
-                bx,
-                18.2,
-                "Running",
-                ha="center",
-                va="bottom",
-                rotation=90,
-                fontsize=7.2,
-                fontweight="bold",
-                color="#64748B",
-                zorder=6,
-            )
 
-    for idx, rect in enumerate(bars_h):
-        hv = hnsar_vals[idx]
-        fval = full_vals[idx]
-        close_pair = (fval is not None) and (abs(hv - fval) < 2.8)
-        y_lbl_h = hv + (3.2 if (close_pair and hv > (fval or 0.0)) else 1.2)
-        ax_acc.text(
-            rect.get_x() + rect.get_width() / 2.0 - (0.04 if close_pair else 0.015),
-            y_lbl_h,
-            f"{hv + 1e-9:.1f}%",
-            ha="center",
-            va="bottom",
-            fontsize=7.1,
-            fontweight="bold",
-            color=C_HNSAR_BF16,
-            zorder=6,
-        )
+            for bx, val, col in ((bx_h8, hv, C_HNSAR_BF16), (bx_f, fv, C_DENSE_BAR)):
+                ax_acc.text(
+                    bx,
+                    val + 1.35,
+                    f"{val + 1e-9:.1f}%",
+                    ha="center",
+                    va="bottom",
+                    rotation=90,
+                    fontsize=7.1,
+                    fontweight="bold",
+                    color=col,
+                    zorder=6,
+                )
 
-    # Official BF16 Model Card reference marker (MMMU-Pro = 80.0% on MMMU slot)
+    # Official BF16 Model Card reference marker (MMMU-Pro = 80.0% on MMMU slot, index 9)
     mmmu_pro_ref = float(bf16_card.get("mmmu_pro_pct", 80.0))
-    mmmu_idx = 7
+    mmmu_idx = 9
     ax_acc.scatter(
         [mmmu_idx],
         [mmmu_pro_ref],
@@ -1301,7 +1330,7 @@ def generate_head_to_head_benchmarks(
     ax_acc.annotate(
         f"BF16 Card\nMMMU-Pro: {mmmu_pro_ref:.0f}%",
         xy=(mmmu_idx, mmmu_pro_ref),
-        xytext=(6.95, 55.0),
+        xytext=(8.85, 52.0),
         fontsize=7.5,
         fontweight="bold",
         color=C_DENSE_REF,
@@ -1323,39 +1352,39 @@ def generate_head_to_head_benchmarks(
     )
 
     ax_acc.set_title(
-        "A. Head-to-Head Benchmark Accuracy (%) ↑",
+        "A. Head-to-Head Benchmark Accuracy across All 11 Suites (%) ↑",
         fontsize=11.3,
         fontweight="bold",
         pad=10,
     )
     ax_acc.set_xticks(x_b)
-    ax_acc.set_xticklabels(x_labels_b, fontsize=8.4)
+    ax_acc.set_xticklabels(x_labels_b, fontsize=8.3)
     ax_acc.set_ylabel("Accuracy / Exact-Match Score (%) ↑", fontsize=9.8)
-    ax_acc.set_xlim(-0.52, 8.52)
-    ax_acc.set_ylim(0.0, 124.0)
+    ax_acc.set_xlim(-0.55, 10.55)
+    ax_acc.set_ylim(0.0, 131.5)
     ax_acc.set_yticks([0, 20, 40, 60, 80, 100])
     ax_acc.set_yticklabels(["0%", "20%", "40%", "60%", "80%", "100%"], fontsize=8.8)
     ax_acc.grid(axis="x", visible=False)
     ax_acc.legend(
         loc="upper center",
         bbox_to_anchor=(0.50, 0.995),
-        ncol=2 if pending_labeled else 3,
+        ncol=2,
         fontsize=7.9,
         frameon=True,
         facecolor="#FFFFFF",
         edgecolor=SPINE_COLOR,
         framealpha=0.97,
-        columnspacing=1.1,
+        columnspacing=1.2,
         handletextpad=0.5,
     )
 
     # Clean full-width footer note centered on figure (zero edge clipping)
     fig.text(
         0.50,
-        0.020,
-        "*100% sparse-active (>8,192 tokens); AIME 2025 (30%) & GPQA Diamond (17%) trigger sparse routing on >8k CoT traces.  "
-        "Note: Official NVFP4 model card copies BF16 benchmarks verbatim while disclosing -1.3% avg NVFP4 quantization delta.",
-        fontsize=7.9,
+        0.019,
+        "*100% sparse-active (>8,192 tokens; H-NSAR @ 16,384 adds +10.6% at 64k and +22.1% at 128k).  AIME 2025 (30%) & GPQA Diamond (17%) trigger sparse routing on >8k CoT traces.  "
+        "Official NVFP4 card copies BF16 benchmarks while disclosing -1.3% avg quantization delta.",
+        fontsize=7.8,
         color=TEXT_MUTED,
         ha="center",
         va="center",

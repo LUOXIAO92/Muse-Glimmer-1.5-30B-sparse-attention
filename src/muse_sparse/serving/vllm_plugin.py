@@ -609,19 +609,47 @@ class PagedGlobalBlockSummaryCache:
             k_sub = k_pages.index_select(0, blocks)  # [T, 2, 16, 128]
             if k_sub.dtype != torch.bfloat16:
                 k_sub = k_sub.to(torch.bfloat16)
+            fin_sub = torch.isfinite(k_sub)
+            has_fin = fin_sub.any(dim=2)
+            k_min_raw = torch.where(
+                has_fin,
+                torch.where(
+                    fin_sub,
+                    k_sub.float(),
+                    torch.full_like(k_sub, float("inf"), dtype=torch.float32),
+                ).amin(dim=2),
+                torch.zeros_like(k_sub[:, :, 0, :], dtype=torch.float32),
+            ).to(torch.bfloat16)
+            k_max_raw = torch.where(
+                has_fin,
+                torch.where(
+                    fin_sub,
+                    k_sub.float(),
+                    torch.full_like(k_sub, float("-inf"), dtype=torch.float32),
+                ).amax(dim=2),
+                torch.zeros_like(k_sub[:, :, 0, :], dtype=torch.float32),
+            ).to(torch.bfloat16)
             valid_3d = valid_1d.view(n_slots, 1, 1)
             k_min = torch.where(
-                valid_3d, k_sub.amin(dim=2), self.page_k_min.index_select(0, blocks)
+                valid_3d, k_min_raw, self.page_k_min.index_select(0, blocks)
             )
             k_max = torch.where(
-                valid_3d, k_sub.amax(dim=2), self.page_k_max.index_select(0, blocks)
+                valid_3d, k_max_raw, self.page_k_max.index_select(0, blocks)
             )
             self.page_k_min.index_copy_(0, blocks, k_min)
             self.page_k_max.index_copy_(0, blocks, k_max)
             if self.page_k_avg is not None:
+                k_avg_raw = (
+                    torch.where(
+                        fin_sub,
+                        k_sub.float(),
+                        torch.zeros_like(k_sub, dtype=torch.float32),
+                    ).sum(dim=2)
+                    / fin_sub.sum(dim=2).clamp_min(1).float()
+                ).to(torch.bfloat16)
                 k_avg = torch.where(
                     valid_3d,
-                    k_sub.float().mean(dim=2).to(torch.bfloat16),
+                    k_avg_raw,
                     self.page_k_avg.index_select(0, blocks),
                 )
                 self.page_k_avg.index_copy_(0, blocks, k_avg)
@@ -658,12 +686,38 @@ class PagedGlobalBlockSummaryCache:
         if k_sub.dtype != torch.bfloat16:
             k_sub = k_sub.to(torch.bfloat16)
 
-        self.page_k_min.index_copy_(0, touched_blocks, k_sub.amin(dim=2))
-        self.page_k_max.index_copy_(0, touched_blocks, k_sub.amax(dim=2))
+        fin_sub = torch.isfinite(k_sub)
+        has_fin = fin_sub.any(dim=2)
+        k_min_t = torch.where(
+            has_fin,
+            torch.where(
+                fin_sub,
+                k_sub.float(),
+                torch.full_like(k_sub, float("inf"), dtype=torch.float32),
+            ).amin(dim=2),
+            torch.zeros_like(k_sub[:, :, 0, :], dtype=torch.float32),
+        ).to(torch.bfloat16)
+        k_max_t = torch.where(
+            has_fin,
+            torch.where(
+                fin_sub,
+                k_sub.float(),
+                torch.full_like(k_sub, float("-inf"), dtype=torch.float32),
+            ).amax(dim=2),
+            torch.zeros_like(k_sub[:, :, 0, :], dtype=torch.float32),
+        ).to(torch.bfloat16)
+        self.page_k_min.index_copy_(0, touched_blocks, k_min_t)
+        self.page_k_max.index_copy_(0, touched_blocks, k_max_t)
         if self.page_k_avg is not None:
-            self.page_k_avg.index_copy_(
-                0, touched_blocks, k_sub.float().mean(dim=2).to(torch.bfloat16)
-            )
+            k_avg_t = (
+                torch.where(
+                    fin_sub,
+                    k_sub.float(),
+                    torch.zeros_like(k_sub, dtype=torch.float32),
+                ).sum(dim=2)
+                / fin_sub.sum(dim=2).clamp_min(1).float()
+            ).to(torch.bfloat16)
+            self.page_k_avg.index_copy_(0, touched_blocks, k_avg_t)
         if self.page_cmp_quadrant is not None:
             self.page_cmp_quadrant.index_fill_(0, touched_blocks, -1)
         if self.blk64_tag is not None:
@@ -1181,9 +1235,13 @@ class VLLMPagedGlobalSparseRunner:
         num_blocks = int(k_pages.shape[0])
         page_size = int(k_pages.shape[2])
         existing = self._summary_caches.get(layer_idx)
+        # Never reallocate when kv_cache shrinks after vLLM ExtensibleKVCache.extend_kv_cache
+        # commits fewer blocks than the initial virtual reservation; FULL CUDAGraphs captured
+        # during warmup hold raw GPU pointers to `existing`'s buffers, so reallocating on shrink
+        # would cause a CUDAGraph use-after-free!
         if (
             existing is None
-            or existing.num_blocks != num_blocks
+            or existing.num_blocks < num_blocks
             or existing.device != kv_cache.device
         ):
             existing = PagedGlobalBlockSummaryCache(
@@ -1204,7 +1262,7 @@ class VLLMPagedGlobalSparseRunner:
         device: torch.device,
     ) -> StaticSparseDecodeScratch:
         """Return pre-allocated static decode scratch buffers shared across all 13 Global layers."""
-        req_b = max(16, int(batch_size))
+        req_b = max(32, int(batch_size))
         req_blk = max(1, int(max_blocks))
         existing = self._decode_scratch
         if (
@@ -1285,13 +1343,16 @@ class VLLMPagedGlobalSparseRunner:
             .permute(1, 0, 2, 3)
             .reshape(self.num_kv_heads, -1, self.head_dim)
         )
+        rem = seq_len % 16
+        if rem != 0 and has_tail:
+            k_anc = k_anc.clone()
+            k_anc[:, -(16 - rem) :, :] = 0.0
         q_bf16 = q_bhd.to(torch.bfloat16).view(
             self.num_kv_heads, self.gqa_group_size, self.head_dim
         )
         logits = (
             torch.bmm(q_bf16, k_anc.transpose(1, 2)).float() * self.sm_scale
         )  # [2, 16, P_anc * 16]
-        rem = seq_len % 16
         if rem != 0 and has_tail:
             logits[:, :, -(16 - rem) :] = float("-inf")
         return torch.logsumexp(logits, dim=-1, keepdim=True)
@@ -1432,6 +1493,18 @@ class VLLMPagedGlobalSparseRunner:
             .reshape(self.num_kv_heads, k_cnt * 16, self.head_dim)
         )
 
+        rem = seq_len % 16
+        invalid_tok: torch.Tensor | None = None
+        if rem != 0:
+            last_log_page = seq_len // 16
+            invalid_tok_2k = (
+                (sel_logical_2kv == last_log_page).unsqueeze(-1)
+                & (self._intra16 >= rem)
+            ).reshape(self.num_kv_heads, k_cnt * 16)
+            k_sel = k_sel.masked_fill(invalid_tok_2k.unsqueeze(-1), 0.0)
+            v_sel = v_sel.masked_fill(invalid_tok_2k.unsqueeze(-1), 0.0)
+            invalid_tok = invalid_tok_2k.unsqueeze(1)
+
         q_bf16 = q_bhd.to(torch.bfloat16).view(
             self.num_kv_heads, self.gqa_group_size, self.head_dim
         )
@@ -1439,13 +1512,7 @@ class VLLMPagedGlobalSparseRunner:
             torch.bmm(q_bf16, k_sel.transpose(1, 2)).float() * self.sm_scale
         )  # [2, 16, K_pages * 16]
 
-        rem = seq_len % 16
-        if rem != 0:
-            last_log_page = seq_len // 16
-            invalid_tok = (
-                (sel_logical_2kv == last_log_page).unsqueeze(-1)
-                & (self._intra16 >= rem)
-            ).reshape(self.num_kv_heads, 1, k_cnt * 16)
+        if invalid_tok is not None:
             logits.masked_fill_(invalid_tok, float("-inf"))
 
         lse_grp = torch.logsumexp(logits, dim=-1)  # [2, 16]
@@ -1537,6 +1604,10 @@ class VLLMPagedGlobalSparseRunner:
                 k_pos_r = (sel_pages.unsqueeze(1) * 16 + intra16).reshape(
                     1, 1, np_sel * 16
                 )
+                invalid_k_1d = k_pos_r.reshape(-1) >= seq_len
+                if bool(invalid_k_1d.any().item()):
+                    k_cat = k_cat.masked_fill(invalid_k_1d.unsqueeze(-1), 0.0)
+                    v_cat = v_cat.masked_fill(invalid_k_1d.unsqueeze(-1), 0.0)
 
                 q_sub = q_bf16[g, :, loc0:loc1, :].reshape(
                     self.gqa_group_size * tq, dim
@@ -2337,9 +2408,7 @@ class VLLMPagedGlobalSparseRunner:
                 .permute(0, 2, 1, 3, 4)
                 .reshape(b2, anc_p * 16, self.head_dim)
             )
-            logits_anc = (
-                torch.bmm(q_bf16_b2, k_anc_b2.transpose(1, 2)).float() * self.sm_scale
-            )  # [B*2, 16, anc_p * 16]
+            inv_tail_b2: torch.Tensor | None = None
             if tail_p > 0:
                 rems_t = s_lens_t % 16  # [B]
                 has_rem = rems_t != 0
@@ -2348,12 +2417,19 @@ class VLLMPagedGlobalSparseRunner:
                     inv_tail16 = (
                         has_rem.unsqueeze(1) & (intra_anc >= rems_t.unsqueeze(1))
                     )  # [B, 16]
-                    inv_tail_b2 = (
+                    inv_tail_2d = (
                         inv_tail16.unsqueeze(1)
                         .expand(bsz, self.num_kv_heads, 16)
-                        .reshape(b2, 1, 16)
+                        .reshape(b2, 16)
                     )
-                    logits_anc[:, :, -16:].masked_fill_(inv_tail_b2, float("-inf"))
+                    k_anc_b2 = k_anc_b2.clone()
+                    k_anc_b2[:, -16:, :].masked_fill_(inv_tail_2d.unsqueeze(-1), 0.0)
+                    inv_tail_b2 = inv_tail_2d.unsqueeze(1)
+            logits_anc = (
+                torch.bmm(q_bf16_b2, k_anc_b2.transpose(1, 2)).float() * self.sm_scale
+            )  # [B*2, 16, anc_p * 16]
+            if inv_tail_b2 is not None:
+                logits_anc[:, :, -16:].masked_fill_(inv_tail_b2, float("-inf"))
             anc_lse_b2 = torch.logsumexp(logits_anc, dim=-1, keepdim=True)  # [B*2, 16, 1]
             head_shift_b2 = head_bias - anc_lse_b2  # [B*2, 16, 1]
 
@@ -2437,18 +2513,23 @@ class VLLMPagedGlobalSparseRunner:
             .to(torch.bfloat16)
             .reshape(b2, k_cnt * 16, self.head_dim)
         )
+        rems_t = s_lens_t % 16
+        inv_slc: torch.Tensor | None = None
+        if bool((rems_t != 0).any()):
+            last_log_p = (s_lens_t // 16).view(bsz, 1, 1, 1)
+            inv_slc_2d = (
+                (rems_t.view(bsz, 1, 1, 1) != 0)
+                & (sel_logical_b.unsqueeze(-1) == last_log_p)
+                & (self._intra16.unsqueeze(0) >= rems_t.view(bsz, 1, 1, 1))
+            ).reshape(b2, k_cnt * 16)
+            k_sel_b2 = k_sel_b2.masked_fill(inv_slc_2d.unsqueeze(-1), 0.0)
+            v_sel_b2 = v_sel_b2.masked_fill(inv_slc_2d.unsqueeze(-1), 0.0)
+            inv_slc = inv_slc_2d.unsqueeze(1)
         logits_slc = (
             torch.bmm(q_bf16_b2, k_sel_b2.transpose(1, 2)).float() * self.sm_scale
         )  # [B*2, 16, k_cnt * 16]
 
-        rems_t = s_lens_t % 16
-        if bool((rems_t != 0).any()):
-            last_log_p = (s_lens_t // 16).view(bsz, 1, 1, 1)
-            inv_slc = (
-                (rems_t.view(bsz, 1, 1, 1) != 0)
-                & (sel_logical_b.unsqueeze(-1) == last_log_p)
-                & (self._intra16.unsqueeze(0) >= rems_t.view(bsz, 1, 1, 1))
-            ).reshape(b2, 1, k_cnt * 16)
+        if inv_slc is not None:
             logits_slc.masked_fill_(inv_slc, float("-inf"))
 
         lse_slc_b2 = torch.logsumexp(logits_slc, dim=-1)  # [B*2, 16]
@@ -2977,14 +3058,19 @@ class VLLMPagedGlobalSparseRunner:
             .permute(0, 2, 1, 3, 4)
             .reshape(b2, anc_p * 16, self.head_dim)
         )
-        logits_anc = torch.bmm(q_bf16_b2, k_anc_b2.transpose(1, 2)).float() * self.sm_scale
         rems_t = s_lens_t % 16
+        inv_tail_b2: torch.Tensor | None = None
         if loc_p > 0 and bool((rems_t != 0).any()):
             inv_tail16 = (rems_t != 0).unsqueeze(1) & (arange_l[:16].unsqueeze(0) >= rems_t.unsqueeze(1))
-            logits_anc[:, :, -16:].masked_fill_(
-                inv_tail16.unsqueeze(1).expand(bsz, self.num_kv_heads, 16).reshape(b2, 1, 16),
-                float("-inf"),
+            inv_tail_2d = (
+                inv_tail16.unsqueeze(1).expand(bsz, self.num_kv_heads, 16).reshape(b2, 16)
             )
+            k_anc_b2 = k_anc_b2.clone()
+            k_anc_b2[:, -16:, :].masked_fill_(inv_tail_2d.unsqueeze(-1), 0.0)
+            inv_tail_b2 = inv_tail_2d.unsqueeze(1)
+        logits_anc = torch.bmm(q_bf16_b2, k_anc_b2.transpose(1, 2)).float() * self.sm_scale
+        if inv_tail_b2 is not None:
+            logits_anc[:, :, -16:].masked_fill_(inv_tail_b2, float("-inf"))
         anc_lse_b2 = torch.logsumexp(logits_anc, dim=-1, keepdim=True)
         gamma_grp = (
             g_batch.float()
@@ -3046,14 +3132,19 @@ class VLLMPagedGlobalSparseRunner:
         )
         k_sel_b2 = k_pages[sel_phys_b, g_idx_b].to(torch.bfloat16).reshape(b2, k_cnt * 16, self.head_dim)
         v_sel_b2 = v_pages[sel_phys_b, g_idx_b].to(torch.bfloat16).reshape(b2, k_cnt * 16, self.head_dim)
-        logits_slc = torch.bmm(q_bf16_b2, k_sel_b2.transpose(1, 2)).float() * self.sm_scale
+        inv_slc: torch.Tensor | None = None
         if bool((rems_t != 0).any()):
             last_log_p = (s_lens_t // 16).view(bsz, 1, 1, 1)
-            inv_slc = (
+            inv_slc_2d = (
                 (rems_t.view(bsz, 1, 1, 1) != 0)
                 & (sel_logical_b.unsqueeze(-1) == last_log_p)
                 & (self._intra16.unsqueeze(0) >= rems_t.view(bsz, 1, 1, 1))
-            ).reshape(b2, 1, k_cnt * 16)
+            ).reshape(b2, k_cnt * 16)
+            k_sel_b2 = k_sel_b2.masked_fill(inv_slc_2d.unsqueeze(-1), 0.0)
+            v_sel_b2 = v_sel_b2.masked_fill(inv_slc_2d.unsqueeze(-1), 0.0)
+            inv_slc = inv_slc_2d.unsqueeze(1)
+        logits_slc = torch.bmm(q_bf16_b2, k_sel_b2.transpose(1, 2)).float() * self.sm_scale
+        if inv_slc is not None:
             logits_slc.masked_fill_(inv_slc, float("-inf"))
         lse_slc_b2 = torch.logsumexp(logits_slc, dim=-1)
         probs_slc = torch.exp(logits_slc - lse_slc_b2.unsqueeze(-1)).to(torch.bfloat16)
@@ -4100,6 +4191,85 @@ def _patch_muse_glimmer_attention(mg_mod: Any) -> None:
     attn_cls._muse_sparse_patched = True
 
 
+def _install_kv_cache_zero_init_hook() -> None:
+    """Zero freshly committed vLLM ``torch.empty`` KV cache buffers once at startup (defense-in-depth).
+
+    * When ``extensible_kv_cache`` is inactive, zeros ``runner.kv_caches`` right after
+      ``GPUModelRunner.initialize_kv_cache`` (when ``not is_profiling``).
+    * When ``extensible_kv_cache`` is active (vLLM >= 0.35 virtual-memory reservation), skips
+      uncommitted virtual pages during ``initialize_kv_cache`` and zeros the committed views right
+      after ``Worker.extend_kv_cache`` maps physical GPU pages (before any live request runs).
+    """
+    def _zero_committed_kv_caches(runner: Any, stage: str) -> None:
+        kv_caches = getattr(runner, "kv_caches", None) or ()
+        zeroed = 0
+        for cache in kv_caches:
+            if isinstance(cache, torch.Tensor) and cache.numel() > 0:
+                cache.zero_()
+                zeroed += 1
+        if zeroed > 0:
+            logger.info(
+                "[muse_sparse] Zero-initialized %d committed vLLM KV cache tensors (%s).",
+                zeroed,
+                stage,
+            )
+
+    try:
+        import vllm.v1.worker.gpu.model_runner as gmr_mod
+    except ImportError:
+        gmr_mod = None
+
+    if gmr_mod is not None:
+        runner_cls = getattr(gmr_mod, "GPUModelRunner", None)
+        if runner_cls is not None and not getattr(
+            runner_cls, "_muse_sparse_kv_zero_patched", False
+        ):
+            orig_init_kv = runner_cls.initialize_kv_cache
+
+            def _patched_initialize_kv_cache(
+                self: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                res = orig_init_kv(self, *args, **kwargs)
+                is_profiling = bool(
+                    kwargs.get("is_profiling", args[1] if len(args) > 1 else False)
+                )
+                if (
+                    not is_profiling
+                    and getattr(self, "extensible_kv_cache", None) is None
+                ):
+                    _zero_committed_kv_caches(self, "initialize_kv_cache")
+                return res
+
+            runner_cls.initialize_kv_cache = _patched_initialize_kv_cache
+            runner_cls._muse_sparse_kv_zero_patched = True
+
+    try:
+        import vllm.v1.worker.gpu_worker as gw_mod
+    except ImportError:
+        gw_mod = None
+
+    if gw_mod is not None:
+        worker_cls = getattr(gw_mod, "Worker", None)
+        if (
+            worker_cls is not None
+            and hasattr(worker_cls, "extend_kv_cache")
+            and not getattr(worker_cls, "_muse_sparse_kv_zero_patched", False)
+        ):
+            orig_extend_kv = worker_cls.extend_kv_cache
+
+            def _patched_extend_kv_cache(
+                self: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                res = orig_extend_kv(self, *args, **kwargs)
+                _zero_committed_kv_caches(
+                    getattr(self, "model_runner", None), "extend_kv_cache"
+                )
+                return res
+
+            worker_cls.extend_kv_cache = _patched_extend_kv_cache
+            worker_cls._muse_sparse_kv_zero_patched = True
+
+
 def register_vllm_sparse_plugin() -> bool:
     """Idempotent ``vllm.general_plugins`` entry point invoked by API server & EngineCore workers."""
     global _PLUGIN_REGISTERED, _ACTIVE_CONFIG
@@ -4120,6 +4290,7 @@ def register_vllm_sparse_plugin() -> bool:
     if _PLUGIN_REGISTERED:
         return True
 
+    _install_kv_cache_zero_init_hook()
     _register_vllm_custom_op_and_compilation_hooks()
     _patch_muse_glimmer_attention(mg_mod)
 

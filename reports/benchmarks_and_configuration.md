@@ -81,19 +81,21 @@ All 15 environment variables supported by [`../docker-compose.yml`](../docker-co
 
 Full per-subtask tables (13-task `RULER`, `IFEval` strict/loose, `AIME 2025` & `GPQA Diamond` trace stratification, `>8k` Multi-Image VQA, `SM120` `NVFP4` vs. `Marlin W4A16` backend audit, and complete 12-point `2k → 256k` single-stream + batched tables across all 4 configurations) are published in [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md) and [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json).
 
-### 4.1 9-Suite Accuracy Summary (`H-NSAR @ 8,192` vs. `Full Attention NVFP4`, `LANGUAGE_MODEL_ONLY=0`)
+### 4.1 11-Suite Accuracy Summary (`H-NSAR @ 8,192` & `16,384` vs. `Full Attention NVFP4`, `LANGUAGE_MODEL_ONLY=0`)
 
-| Suite | `N` | `H-NSAR @ 8,192` | `Full Attention NVFP4` | Delta | Sparse-Active (`>8k`) |
-| :--- | ---: | ---: | ---: | ---: | :---: |
-| **`AIME 2025`** (`xhigh` CoT) | `30` | **`93.33%`** | *(In Progress: 26/30)* | — | `30.0%` |
-| **`GPQA Diamond`** (`high` CoT) | `198` | **`85.86%`** | *(Queued)* | — | `17.2%` |
-| **`IFEval`** *(Prompt-Strict / Loose)* | `541` | **`89.46%`** (`90.94%`) | `88.35%` (`89.83%`) | **`+1.11%`** | `0.0%` |
-| **`RULER 16k`** *(13 tasks)* | `130` | **`97.69%`** | **`97.69%`** | **`+0.00%`** | **`100.0%`** |
-| **`RULER 32k`** *(13 tasks)* | `130` | `88.85%` | **`99.23%`** | `-10.38%` | **`100.0%`** |
-| **`>8k Multi-Image VQA`** | `60` | **`88.33%`** | `86.67%` | **`+1.66%`** | **`100.0%`** |
-| **`OCRBench`** *(10 types)* | `100` | **`85.00%`** | `83.00%` | **`+2.00%`** | `0.0%` |
-| **`MMMU`** *(val, 30 subjects)* | `150` | `81.33%` | **`83.33%`** | `-2.00%` | `0.0%` |
-| **`MathVista`** *(5 tasks)* | `100` | `78.00%` | **`79.00%`** | `-1.00%` | `0.0%` |
+| Suite | `N` | `H-NSAR @ 8,192` | `H-NSAR @ 16,384` | `Full Attention NVFP4` | Delta (`8k − Full`) | Sparse-Active (`>8k`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`AIME 2025`** (`xhigh` CoT) | `30` | **`93.33%`** | — | **`93.33%`** | **`+0.00%`** | `30.0%` |
+| **`GPQA Diamond`** (`high` CoT) | `198` | **`85.86%`** | — | `83.33%` | **`+2.53%`** | `17.2%` |
+| **`IFEval`** *(Prompt-Strict / Loose)* | `541` | **`89.46%`** (`90.94%`) | — | `88.35%` (`89.83%`) | **`+1.11%`** | `0.0%` |
+| **`RULER 16k`** *(13 tasks)* | `130` | **`97.69%`** | — | **`97.69%`** | **`+0.00%`** | **`100.0%`** |
+| **`RULER 32k`** *(13 tasks)* | `130` | `88.85%` | `87.69%` | **`99.23%`** | `-10.38%` | **`100.0%`** |
+| **`RULER 64k`** *(13 tasks)* | `130` | `68.46%` | **`79.04%`** (`+10.58%`) | **`96.15%`** | `-27.69%` (`-17.11%` @ `16k`) | **`100.0%`** |
+| **`RULER 128k`** *(13 tasks)* | `130` | `51.38%` | **`73.46%`** (`+22.08%`) | **`95.23%`** | `-43.85%` (`-21.77%` @ `16k`) | **`100.0%`** |
+| **`>8k Multi-Image VQA`** | `60` | **`88.33%`** | — | `86.67%` | **`+1.66%`** | **`100.0%`** |
+| **`OCRBench`** *(10 types)* | `100` | **`85.00%`** | — | `83.00%` | **`+2.00%`** | `0.0%` |
+| **`MMMU`** *(val, 30 subjects)* | `150` | `81.33%` | — | **`83.33%`** | `-2.00%` | `0.0%` |
+| **`MathVista`** *(5 tasks)* | `100` | `78.00%` | — | **`79.00%`** | `-1.00%` | `0.0%` |
 
 ### 4.2 Live Multimodal `vLLM` Zero-Copy Prefill & `FULL CUDAGraph` Decode Speed (`2k → 256k`, 4 Configs, 1× 32 GB GPU)
 

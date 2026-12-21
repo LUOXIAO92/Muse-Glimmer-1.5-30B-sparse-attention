@@ -140,7 +140,9 @@ def _triton_decode_slot_and_plan_kernel(
                 + phys_blk * sk_b
                 + g * sk_h
                 + p_offs[:, None] * sk_p
-                + d_offs[None, :] * sk_d
+                + d_offs[None, :] * sk_d,
+                mask=valid_p[:, None],
+                other=0.0,
             ).to(tl.float32)
 
             k_min = tl.min(tl.where(valid_p[:, None], k_tile, float("inf")), axis=0)
@@ -170,7 +172,9 @@ def _triton_decode_slot_and_plan_kernel(
                         + phys_blk * sv_b
                         + g * sv_h
                         + p_offs[:, None] * sv_p
-                        + d_offs[None, :] * sv_d
+                        + d_offs[None, :] * sv_d,
+                        mask=valid_p[:, None],
+                        other=0.0,
                     ).to(tl.float32)
 
                     w_dma = tl.load(w_dma_ptr + g * 128 + d_offs)
@@ -560,6 +564,7 @@ def _triton_decode_slot_and_plan_kernel(
     for lp0 in range(0, s_end, 4):
         lp = lp0 + sub_p
         p_in = lp < s_end
+        valid_t = p_in & ((lp < last_page) | (intra < last_rem))
         phys = tl.load(bt_ptr + b * bt_stride + lp, mask=p_in, other=0).to(tl.int64)
         k_64 = tl.load(
             k_ptr
@@ -567,11 +572,10 @@ def _triton_decode_slot_and_plan_kernel(
             + g * sk_h
             + intra[:, None] * sk_p
             + d_offs[None, :] * sk_d,
-            mask=p_in[:, None],
+            mask=valid_t[:, None],
             other=0.0,
         ).to(tl.bfloat16)
         lg = tl.dot(q_bf16, tl.trans(k_64)).to(tl.float32) * SM_SCALE_LOG2
-        valid_t = p_in & ((lp < last_page) | (intra < last_rem))
         lg = tl.where(valid_t[None, :], lg, float("-inf"))
         m_ij = tl.max(lg, axis=1)
         m_new = tl.maximum(m_a, m_ij)
@@ -584,6 +588,7 @@ def _triton_decode_slot_and_plan_kernel(
     for lp0 in range(tail_start, num_pages, 4):
         lp = lp0 + sub_p
         p_in = lp < num_pages
+        valid_t = p_in & ((lp < last_page) | (intra < last_rem))
         phys = tl.load(bt_ptr + b * bt_stride + lp, mask=p_in, other=0).to(tl.int64)
         k_64 = tl.load(
             k_ptr
@@ -591,11 +596,10 @@ def _triton_decode_slot_and_plan_kernel(
             + g * sk_h
             + intra[:, None] * sk_p
             + d_offs[None, :] * sk_d,
-            mask=p_in[:, None],
+            mask=valid_t[:, None],
             other=0.0,
         ).to(tl.bfloat16)
         lg = tl.dot(q_bf16, tl.trans(k_64)).to(tl.float32) * SM_SCALE_LOG2
-        valid_t = p_in & ((lp < last_page) | (intra < last_rem))
         lg = tl.where(valid_t[None, :], lg, float("-inf"))
         m_ij = tl.max(lg, axis=1)
         m_new = tl.maximum(m_a, m_ij)
@@ -1214,19 +1218,24 @@ def _triton_paged_sparse_gqa_and_cmp_splitk_kernel(
                 log_p = tl.load(sel_logical_ptr + sel_base + r).to(tl.int32)
             if (log_p >= 0) and (log_p < num_pages):
                 phys = tl.load(bt_ptr + b * bt_stride + log_p).to(tl.int64)
+                p_valid = (log_p < last_page) | (p_intra < last_rem)
                 k_p = tl.load(
                     k_ptr
                     + phys * sk_b
                     + g * sk_h
                     + p_intra[:, None] * sk_p
-                    + d_offs[None, :] * sk_d
+                    + d_offs[None, :] * sk_d,
+                    mask=p_valid[:, None],
+                    other=0.0,
                 ).to(tl.bfloat16)
                 v_p = tl.load(
                     v_ptr
                     + phys * sv_b
                     + g * sv_h
                     + p_intra[:, None] * sv_p
-                    + d_offs[None, :] * sv_d
+                    + d_offs[None, :] * sv_d,
+                    mask=p_valid[:, None],
+                    other=0.0,
                 ).to(tl.bfloat16)
 
                 qk = tl.dot(q_bf16, tl.trans(k_p)).to(tl.float32) * SM_SCALE_LOG2

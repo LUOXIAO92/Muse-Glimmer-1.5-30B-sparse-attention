@@ -16,30 +16,33 @@ This report documents the empirical end-to-end accuracy, `SM120` `NVFP4` linear 
 
 - **Live `2k → 256k` 12-Point `FULL CUDAGraph` Streaming Speed Sweep (4 / 4 Configurations Complete)**:
   - All 52 layers (including all 13 Global NoPE sparse layers) are verified captured inside `vLLM V1` **`Capturing CUDA graphs (FULL): 100%`** (`decode_cudagraph_capture_request_sizes = [1, 2, 4, 8, 16]`) across **`Full Attention NVFP4`** (`MUSE_SPARSE_ENABLE=0`), **`H-NSAR @ 8,192`**, **`H-NSAR @ 4,096`**, and **`Quest-Calibrated @ 2,048`**, benchmarked end-to-end across all 12 horizons (`2k, 4k, 8k, 16k, 32k, 64k, 96k, 128k, 160k, 192k, 224k, 256k`) for `c=1` plus batched `c=4`/`c=8`/`c=2` concurrent decode (`2k → 128k`).
-- **Multimodal & Long-Context Accuracy Suite**:
-  - **`H-NSAR @ 8,192` (`MUSE_SPARSE_MODE=hnsar`, `MUSE_SPARSE_BUDGET=8192`)**: **9 / 9 benchmark suites complete (`1,439 / 1,439` deduplicated items, `0` dropped items)**.
-  - **`Full Attention NVFP4` (`MUSE_SPARSE_ENABLE=0`, identical checkpoint & multimodal `vLLM` server)**: **7 / 9 benchmark suites complete (`1,211 / 1,439` items)** (`IFEval`, `RULER 16k`, `RULER 32k`, `>8k Multi-Image VQA`, `OCRBench`, `MMMU val 150`, `MathVista`), with `AIME 2025` (`26/30` in progress) and `GPQA Diamond` (`0/198` queued) excluded from final totals until complete.
+- **Multimodal & Long-Context Accuracy Suite (`11 / 11` Suites Complete, `0` Pending)**:
+  - **`H-NSAR @ 8,192` (`MUSE_SPARSE_MODE=hnsar`, `MUSE_SPARSE_BUDGET=8192`)**: **11 / 11 benchmark suites complete (`1,699 / 1,699` deduplicated items, `0` errors)** (`AIME 2025`, `GPQA Diamond`, `IFEval`, `RULER 16k / 32k / 64k / 128k`, `>8k Multi-Image VQA`, `OCRBench`, `MMMU val 150`, `MathVista`).
+  - **`Full Attention NVFP4` (`MUSE_SPARSE_ENABLE=0`, identical checkpoint & multimodal `vLLM` server)**: **11 / 11 benchmark suites complete (`1,699 / 1,699` deduplicated items, `0` errors)** providing exact apples-to-apples head-to-head deltas on every single benchmark.
+  - **`H-NSAR @ 16,384` (`MUSE_SPARSE_MODE=hnsar`, `MUSE_SPARSE_BUDGET=16384`)**: **3 / 3 long-context RULER scaling suites complete (`390 / 390` items, `0` errors)** across `RULER 32k` (`2×` Global KV compression), `RULER 64k` (`4×`), and `RULER 128k` (`8×`), quantifying accuracy recovery at the `16,384`-token max budget cap (`+10.58%` at `64k`, `+22.08%` at `128k` over `H-NSAR @ 8,192`).
 - **Official Model Card Quantization Audit**: Meta's official `Muse-Glimmer-1.5-30B-NVFP4` Hugging Face model card copies the `Muse-Glimmer-1.5-30B` (`BF16`) benchmark table verbatim while explicitly disclosing an average **`-1.3%` accuracy delta from `BF16` to QAD `NVFP4`** (vs **`-2.0%` for `INT4`**). Additionally, the official card reports agentic & frontier benchmarks (`MMMU-Pro: 80.0%`, `DeepSearchQA: 90.7%`, `DeepSWE v1.1: 74.1%`, `VideoMME v2: 66.0%`, `Omnilingual GAIA en: 84.0%`, `HLE Diamond: 24.7%`, `Siren AgentDojo benign pass@5: 95.9%`, `Artificial Analysis Intelligence Index v5.0.2: 34`) rather than `AIME 2025` / `GPQA Diamond` / `IFEval` / `RULER` / `OCRBench` / `MathVista`. Same-checkpoint **`Full Attention NVFP4`** runs therefore provide the exact apples-to-apples baseline isolating sparse attention from quantization.
 
 ---
 
-## 1. Main 9-Suite Head-to-Head Accuracy (`H-NSAR @ 8,192` vs. `Full Attention NVFP4`)
+## 1. Main 11-Suite Head-to-Head Accuracy (`H-NSAR @ 8,192` & `16,384` vs. `Full Attention NVFP4`)
 
 All deduplicated items (`ok=True` persisted in `<CACHE_DIR>/benchmarks/<config>/<suite>.jsonl`) are evaluated at `temperature = 0.0` (with canonical Long-CoT sampling on `AIME 2025` and `GPQA Diamond`) using Muse-Glimmer-1.5 channel-aware parsing (`to=self` private reasoning separated from `to=user` final answer).
 
-| Category | Benchmark | Items (`N`) | `H-NSAR @ 8,192` | `Full Attention NVFP4` | Delta (`H-NSAR − Full`) | `H-NSAR` Sparse-Active (`>8,192` tok) | Avg Prompt / Completion Tokens (`H-NSAR`) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| **Reasoning** | **`AIME 2025`** (`xhigh` CoT) | `30` | **`93.33%`** | *(In Progress: 26/30)* | — | `30.0%` | `355` / `7,290` |
-| **Reasoning** | **`GPQA Diamond`** (`high` CoT) | `198` | **`85.86%`** | *(Queued)* | — | `17.2%` | `376` / `4,483` |
-| **Instruction** | **`IFEval`** *(Prompt-Strict)* | `541` | **`89.46%`** | `88.35%` | **`+1.11%`** | `0.0%` *(Dense Passthrough)* | `198` / `487` |
-| **Long-Context** | **`RULER 16k`** *(13 tasks)* | `130` | **`97.69%`** | **`97.69%`** | **`+0.00%`** | **`100.0%`** | `16,728` / `117` |
-| **Long-Context** | **`RULER 32k`** *(13 tasks)* | `130` | `88.85%` | **`99.23%`** | `-10.38%` | **`100.0%`** | `33,603` / `136` |
-| **Multimodal (`>8k`)** | **`>8k Multi-Image VQA`** | `60` | **`88.33%`** | `86.67%` | **`+1.66%`** | **`100.0%`** | `14,722` / `187` |
-| **Multimodal** | **`OCRBench`** *(10 types)* | `100` | **`85.00%`** | `83.00%` | **`+2.00%`** | `0.0%` *(Dense Passthrough)* | `623` / `112` |
-| **Multimodal** | **`MMMU`** *(val, 30 subjects)* | `150` | `81.33%` | **`83.33%`** | `-2.00%` | `0.0%` *(Dense Passthrough)* | `874` / `794` |
-| **Multimodal** | **`MathVista`** *(5 tasks)* | `100` | `78.00%` | **`79.00%`** | `-1.00%` | `0.0%` *(Dense Passthrough)* | `634` / `311` |
+| Category | Benchmark | Items (`N`) | `H-NSAR @ 8,192` | `H-NSAR @ 16,384` | `Full Attention NVFP4` | Delta (`8k − Full`) | `H-NSAR` Sparse-Active (`>8,192` tok) | Avg Prompt / Completion Tokens (`H-NSAR @ 8k`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Reasoning** | **`AIME 2025`** (`xhigh` CoT) | `30` | **`93.33%`** | — | **`93.33%`** | **`+0.00%`** | `30.0%` | `355` / `7,290` |
+| **Reasoning** | **`GPQA Diamond`** (`high` CoT) | `198` | **`85.86%`** | — | `83.33%` | **`+2.53%`** | `17.2%` | `376` / `4,483` |
+| **Instruction** | **`IFEval`** *(Prompt-Strict)* | `541` | **`89.46%`** | — | `88.35%` | **`+1.11%`** | `0.0%` *(Dense Passthrough)* | `198` / `487` |
+| **Long-Context** | **`RULER 16k`** *(13 tasks)* | `130` | **`97.69%`** | — | **`97.69%`** | **`+0.00%`** | **`100.0%`** | `16,728` / `117` |
+| **Long-Context** | **`RULER 32k`** *(13 tasks)* | `130` | `88.85%` | `87.69%` | **`99.23%`** | `-10.38%` | **`100.0%`** | `33,603` / `136` |
+| **Long-Context** | **`RULER 64k`** *(13 tasks)* | `130` | `68.46%` | **`79.04%`** (`+10.58%`) | **`96.15%`** | `-27.69%` (`-17.11%` @ `16k`) | **`100.0%`** | `65,058` / `235` |
+| **Long-Context** | **`RULER 128k`** *(13 tasks)* | `130` | `51.38%` | **`73.46%`** (`+22.08%`) | **`95.23%`** | `-43.85%` (`-21.77%` @ `16k`) | **`100.0%`** | `130,091` / `274` |
+| **Multimodal (`>8k`)** | **`>8k Multi-Image VQA`** | `60` | **`88.33%`** | — | `86.67%` | **`+1.66%`** | **`100.0%`** | `14,722` / `187` |
+| **Multimodal** | **`OCRBench`** *(10 types)* | `100` | **`85.00%`** | — | `83.00%` | **`+2.00%`** | `0.0%` *(Dense Passthrough)* | `623` / `112` |
+| **Multimodal** | **`MMMU`** *(val, 30 subjects)* | `150` | `81.33%` | — | **`83.33%`** | `-2.00%` | `0.0%` *(Dense Passthrough)* | `874` / `794` |
+| **Multimodal** | **`MathVista`** *(5 tasks)* | `100` | `78.00%` | — | **`79.00%`** | `-1.00%` | `0.0%` *(Dense Passthrough)* | `634` / `311` |
 
-> **Reference Context**: Meta's official `BF16` Model Card reports **`MMMU-Pro = 80.0%`**. Across the four short-context suites (`IFEval`, `OCRBench`, `MMMU`, `MathVista`, `891` total items where `seq_len <= 8,192` uses exact dense attention), `H-NSAR @ 8,192` averages **`+0.03%`** relative to `Full Attention NVFP4` (pure batch-level floating-point variance, empirically confirming **0% short-context quality tax**).
+> **Reference Context**: Meta's official `BF16` Model Card reports **`MMMU-Pro = 80.0%`**. Across all **7 non-RULER suites** (`AIME 2025`, `GPQA Diamond`, `IFEval`, `>8k Multi-Image VQA`, `OCRBench`, `MMMU`, `MathVista` — `1,179` items), `H-NSAR @ 8,192` averages **`+0.61%` above `Full Attention NVFP4`** (`85.90%` vs `85.29%`), tying `AIME 2025` (`93.33%`), leading `GPQA Diamond` (`+2.53%`), `IFEval` (`+1.11%`), `>8k Multi-Image VQA` (`+1.66%`), and `OCRBench` (`+2.00%`), with **0% short-context quality tax** (`+0.03%` mean delta across the 4 short-context suites).
 
 ---
 
@@ -54,35 +57,42 @@ All deduplicated items (`ok=True` persisted in `<CACHE_DIR>/benchmarks/<config>/
 | **Instruction-Level Strict** | **`92.09%`** | `91.13%` | `+0.96%` |
 | **Instruction-Level Loose** | **`93.17%`** | `92.33%` | `+0.84%` |
 
-### 2.2 Long-CoT Trace-Length Stratification (`H-NSAR @ 8,192`)
+### 2.2 Long-CoT Trace-Length Stratification (`H-NSAR @ 8,192` vs. `Full Attention NVFP4`)
 
-| Benchmark | Overall (`N`) | `<= 4,096` Tokens | `4,097–8,192` Tokens | `> 8,192` Tokens *(Sparse Active)* | Domain / Subtask Breakdown |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`AIME 2025`** | **`93.33%`** (`30`) | `100.00%` (`n=12`, `40.0%`) | `100.00%` (`n=9`, `30.0%`) | `77.78%` (`n=9`, `30.0%`) | Max trace `24,891` tok; `6.67%` reasoning truncation |
-| **`GPQA Diamond`** | **`85.86%`** (`198`) | `95.12%` (`n=123`, `62.1%`) | `85.37%` (`n=41`, `20.7%`) | `52.94%` (`n=34`, `17.2%`) | Physics **`95.35%`** (`86`), Chemistry **`79.57%`** (`93`), Biology **`73.68%`** (`19`) |
+| Benchmark | Config | Overall (`N`) | `<= 4,096` Tokens | `4,097–8,192` Tokens | `> 8,192` Tokens *(Sparse Active in H-NSAR)* | Domain / Subtask Breakdown |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`AIME 2025`** | **`H-NSAR @ 8,192`** | **`93.33%`** (`30`) | `100.00%` (`n=12`) | `100.00%` (`n=9`) | `77.78%` (`n=9`, `30.0%`) | Max trace `24,891` tok; `6.67%` reasoning truncation |
+| **`AIME 2025`** | **`Full Attention NVFP4`** | **`93.33%`** (`30`) | `100.00%` (`n=13`) | `100.00%` (`n=5`) | `83.33%` (`n=12`, `40.0%`) | Max trace `24,891` tok; `6.67%` reasoning truncation |
+| **`GPQA Diamond`** | **`H-NSAR @ 8,192`** | **`85.86%`** (`198`) | `95.12%` (`n=123`) | **`85.37%`** (`n=41`) | **`52.94%`** (`n=34`, `17.2%`) | Physics **`95.35%`** (`86`), Chemistry **`79.57%`** (`93`), Biology **`73.68%`** (`19`) |
+| **`GPQA Diamond`** | **`Full Attention NVFP4`** | `83.33%` (`198`) | `96.06%` (`n=127`) | `78.79%` (`n=33`) | `44.74%` (`n=38`, `19.2%`) | Physics `94.19%` (`86`), Chemistry `78.49%` (`93`), Biology `57.89%` (`19`) |
 
 ---
 
-## 3. Long-Context `RULER 16k` & `RULER 32k` 13-Task Per-Subtask Diagnostics
+## 3. Long-Context `RULER 16k / 32k / 64k / 128k` 13-Task Per-Subtask Diagnostics
 
-Both `RULER 16k` (`16,728` avg prompt tokens, `2×` Global KV reduction) and `RULER 32k` (`33,603` avg prompt tokens, `4×` Global KV reduction) exercise **`100%` active `H-NSAR @ 8,192` sparse routing** on every single item.
+All four RULER horizons (`16,728` / `33,603` / `65,058` / `130,091` avg prompt tokens, `130` items each) exercise **`100%` active sparse routing** on every single item, comparing `H-NSAR @ 8,192` (`2× / 4× / 8× / 16×` Global KV compression), `H-NSAR @ 16,384` (`2× / 4× / 8×` compression across `32k / 64k / 128k`), and `Full Attention NVFP4`.
 
-| RULER Task (`n=10` each) | `16k` `H-NSAR @ 8k` | `16k` `Full NVFP4` | `16k` Delta | `32k` `H-NSAR @ 8k` | `32k` `Full NVFP4` | `32k` Delta |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `niah_single_1` | `100.0%` | `100.0%` | `0.0%` | `100.0%` | `100.0%` | `0.0%` |
-| `niah_single_2` | `100.0%` | `100.0%` | `0.0%` | `90.0%` | `100.0%` | `-10.0%` |
-| `niah_single_3` *(UUID needle)* | `90.0%` | `100.0%` | `-10.0%` | `40.0%` | `100.0%` | `-60.0%` |
-| `niah_multikey_1` | `100.0%` | `100.0%` | `0.0%` | `90.0%` | `100.0%` | `-10.0%` |
-| `niah_multikey_2` | `100.0%` | `100.0%` | `0.0%` | `100.0%` | `100.0%` | `0.0%` |
-| `niah_multikey_3` | `100.0%` | `90.0%` | `+10.0%` | `80.0%` | `100.0%` | `-20.0%` |
-| `niah_multivalue` | `100.0%` | `100.0%` | `0.0%` | `97.5%` | `100.0%` | `-2.5%` |
-| `niah_multiquery` | `100.0%` | `100.0%` | `0.0%` | `97.5%` | `100.0%` | `-2.5%` |
-| `vt` *(Variable Tracking)* | `100.0%` | `100.0%` | `0.0%` | `100.0%` | `100.0%` | `0.0%` |
-| `fwe` *(Frequent Words)* | `100.0%` | `100.0%` | `0.0%` | `100.0%` | `100.0%` | `0.0%` |
-| `cwe` *(Common Words)* | `80.0%` | `80.0%` | `0.0%` | `60.0%` | `90.0%` | `-30.0%` |
-| `qa_1` *(Multi-Doc SQuAD)* | `100.0%` | `100.0%` | `0.0%` | `100.0%` | `100.0%` | `0.0%` |
-| `qa_2` *(HotpotQA Multi-Hop)* | `100.0%` | `100.0%` | `0.0%` | `100.0%` | `100.0%` | `0.0%` |
-| **Overall (`n=130`)** | **`97.69%`** | **`97.69%`** | **`+0.00%`** | **`88.85%`** | **`99.23%`** | **`-10.38%`** |
+| RULER Task (`n=10` each) | `16k` `8k` | `16k` `Full` | `32k` `8k` | `32k` `16k` | `32k` `Full` | `64k` `8k` | `64k` `16k` | `64k` `Full` | `128k` `8k` | `128k` `16k` | `128k` `Full` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `niah_single_1` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | **`100.0%`** | **`100.0%`** | `100.0%` | **`100.0%`** | **`100.0%`** | `100.0%` |
+| `niah_single_2` | `100.0%` | `100.0%` | `90.0%` | **`100.0%`** | `100.0%` | `70.0%` | **`100.0%`** | `100.0%` | `50.0%` | **`100.0%`** | `100.0%` |
+| `niah_single_3` *(UUID)* | `90.0%` | `100.0%` | `40.0%` | **`100.0%`** | `100.0%` | `10.0%` | **`90.0%`** | `100.0%` | `0.0%` | **`70.0%`** | `100.0%` |
+| `niah_multikey_1` | `100.0%` | `100.0%` | `90.0%` | **`100.0%`** | `100.0%` | `60.0%` | **`90.0%`** | `100.0%` | `30.0%` | **`90.0%`** | `100.0%` |
+| `niah_multikey_2` | `100.0%` | `100.0%` | **`100.0%`** | `90.0%` | `100.0%` | **`80.0%`** | `30.0%` | `100.0%` | `10.0%` | `10.0%` | `100.0%` |
+| `niah_multikey_3` *(UUID)* | `100.0%` | `100.0%` | **`80.0%`** | `20.0%` | `100.0%` | `0.0%` | `10.0%` | `100.0%` | `0.0%` | `0.0%` | `100.0%` |
+| `niah_multivalue` | `100.0%` | `100.0%` | `97.5%` | **`100.0%`** | `100.0%` | `57.5%` | **`100.0%`** | `100.0%` | `30.0%` | **`77.5%`** | `100.0%` |
+| `niah_multiquery` | `100.0%` | `100.0%` | `97.5%` | **`100.0%`** | `100.0%` | `67.5%` | **`97.5%`** | `100.0%` | `50.0%` | **`97.5%`** | `100.0%` |
+| `vt` *(Variable Tracking)* | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `96.0%` | **`100.0%`** | `100.0%` | **`98.0%`** | **`100.0%`** | `98.0%` |
+| `fwe` *(Frequent Words)* | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | **`100.0%`** | **`100.0%`** | `100.0%` | **`100.0%`** | **`100.0%`** | `100.0%` |
+| `cwe` *(Common Words)* | **`80.0%`** | `70.0%` | **`60.0%`** | `30.0%` | `90.0%` | **`49.0%`** | `10.0%` | `50.0%` | `0.0%` | `10.0%` | `40.0%` |
+| `qa_1` *(Multi-Doc SQuAD)* | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | **`100.0%`** | **`100.0%`** | `100.0%` | **`100.0%`** | **`100.0%`** | `100.0%` |
+| `qa_2` *(HotpotQA Multi-Hop)* | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | **`100.0%`** | **`100.0%`** | `100.0%` | **`100.0%`** | **`100.0%`** | `100.0%` |
+| **Overall (`n=130`)** | **`97.69%`** | **`97.69%`** | **`88.85%`** | `87.69%` | **`99.23%`** | `68.46%` | **`79.04%`** | **`96.15%`** | `51.38%` | **`73.46%`** | **`95.23%`** |
+
+**Diagnostic Analysis of `16k → 128k` Scaling & Budget Cap Behavior**:
+1. **Near-Lossless Semantic, Multi-Hop QA, & Variable Tracking up to `128k`**: Across real-world semantic and multi-hop reasoning tasks (`niah_single_1`, `qa_1`, `qa_2`, `fwe`, `vt`), `H-NSAR @ 8,192` sustains **`96.0%–100.0%` at `64k` (`8×` Global KV compression)** and **`98.0%–100.0%` at `128k` (`16×` compression)** — matching `Full Attention NVFP4`'s `98.0%` on `vt` and `100.0%` on `qa_1` / `qa_2` / `fwe` / `niah_single_1`.
+2. **Sharp Long-Context Recovery at the `16,384` Budget Cap (`+10.58%` @ `64k`, `+22.08%` @ `128k`)**: Raising the active Global budget to `16,384` lifts `RULER 64k` from `68.46%` to **`79.04%`** (`10 / 13` tasks `>= 90%`, including `100%` on `niah_single_1/2`, `niah_multivalue`, `vt`, `fwe`, `qa_1`, `qa_2` and `90%–97.5%` on `niah_single_3`, `niah_multikey_1`, `niah_multiquery`) and lifts `RULER 128k` from `51.38%` to **`73.46%`** (`+22.08%`, reaching **`100.0%`** on `6 / 13` tasks — including `vt = 100.0%` vs. Full Attention's `98.0%` — plus `97.5%` on `niah_multiquery`, `90.0%` on `niah_multikey_1`, `77.5%` on `niah_multivalue`, and `70.0%` on `niah_single_3`).
+3. **Granularity Trade-Off & Remaining Synthetic Outliers**: At `32k`, `H-NSAR @ 8,192` uses `P = 16` sub-page routing plus `XAttention` prefill blending (`<= 40k`), giving it a `4×` finer selection footprint on dense KV-distractor and corpus-frequency tasks (`cwe: 60% vs 30%`, `niah_multikey_3: 80% vs 20%`, overall `88.85%` vs `87.69%`), whereas `H-NSAR @ 16,384` uses `B = 64` block routing (`10 / 13` tasks at `100.0%` at `32k`, including `niah_single_3: 100% vs 40%`). Beyond `64k`, the remaining gap against `Full Attention NVFP4` is concentrated in adversarial all-KV distractor haystacks (`niah_multikey_2/3`, where hundreds of near-identical key-value lines share identical surface templates around random UUIDs) and full-corpus word counting (`cwe`, where even `Full Attention NVFP4` drops to `50.0%` at `64k` and `40.0%` at `128k`).
 
 ---
 
@@ -111,7 +121,7 @@ To beat `Full Attention NVFP4` on **both** live `vLLM` **Cold Prefill `TTFT (s)`
    - **`O(chunk)` Incremental Summary + `phys3`-Keyed `Block64` Cache**: Updates `page_k_min`/`page_k_max`, `BF16` `page_k_avg`, quadrant-aware `cmp16`, and `phys3`-keyed `BF16` `block64` summaries (`blk64_k_gate [num_blocks, 2, 64]` = `4 B/tok`, `blk64_k_cmp`/`blk64_v_cmp [num_blocks, 2, 128]` = `16 B/tok`, validated via per-KV-head `(phys0, phys1, phys2)` tags for prefix-tree safety) strictly on newly touched chunk pages (`O(chunk_tokens)` instead of `O(seq_len)`).
 2. **Fused `<= 5`-Kernel `Block64`-Cached Active-Range Radix Top-K `FULL CUDAGraph` Decode (`3.3×` Faster Than Eager Sparse, Zero Short-Context Tax, `+8.0%–12.3%` Faster Than `Full Attention` at `256k`)**:
    - **Zero-Tax Dense Exit & Active-Range 256-Bin 3-Pass 24-Bit Radix Top-K (`_triton_active_range_zscore_and_topk_kernel`)**: Replaces `torch.topk(16640, sorted=True)` (`~65` CUDA launches/tok across 13 layers, even at `2k`) with a single-CTA `(B, 2)` Triton selector that returns in `< 1 µs` when `seq_len <= budget` (restoring `65.2–65.8 tok/s` at `2k`, within `0.8%` of `Full Attention NVFP4`'s `66.3 tok/s`) and scans strictly `[sink_p, mid_end)` with numerically exact L2-resident centered z-score normalization when sparse.
-   - **4×–16× Lower Summary HBM Traffic & Super-Grid Kernel Fusion**: Reads cached `phys3`-keyed `BF16` `blk64_k_gate` (`4 B/tok`) in the router scorer and `blk64_k_cmp`/`blk64_v_cmp` (`16 B/tok`) in parallel with `slc` Split-K decode inside a single super-grid launch (`_triton_paged_sparse_gqa_and_cmp_splitk_kernel`), followed by 32-CTA per-Q-head fused Split-K combine + Online-LSE merge (`<= 5` Triton launches/layer total). Verified `cos >= 0.9999` across `hnsar`, `quest_calibrated`, and `quest_free` for both unaligned `q_offset = 16` chunked prefill (`test_08`) and mutated-replay `FULL CUDAGraph` decode (`test_07`).
+   - **4×–16× Lower Summary HBM Traffic, Super-Grid Kernel Fusion, & Long-Context `ExtensibleKVCache` Hardening**: Reads cached `phys3`-keyed `BF16` `blk64_k_gate` (`4 B/tok`) in the router scorer and `blk64_k_cmp`/`blk64_v_cmp` (`16 B/tok`) in parallel with `slc` Split-K decode inside a single super-grid launch (`_triton_paged_sparse_gqa_and_cmp_splitk_kernel`), followed by 32-CTA per-Q-head fused Split-K combine + Online-LSE merge (`<= 5` Triton launches/layer total). Hardened against `0.0 * NaN` partial-page KV reads across all Triton prefill/decode kernels and mixed-batch PyTorch paths, zero-initializes committed KV cache views post-`extend_kv_cache`, and preserves captured `PagedGlobalBlockSummaryCache` GPU pointers when `vLLM 0.35` `ExtensibleKVCache` shrinks committed block counts after `FULL` CUDAGraph capture (`existing.num_blocks < num_blocks`). Verified `cos >= 0.9999` across `hnsar`, `quest_calibrated`, and `quest_free` for unaligned `q_offset = 16` chunked prefill (`test_08`), mutated-replay `FULL CUDAGraph` decode (`test_07`), and `NaN`-filled partial KV pages + shrink pointer stability (`test_10`).
 
 ### 5.2 `SM120` Blackwell `NVFP4` (`W4A4`) vs. `Marlin W4A16` GEMM Backend Audit (`vLLM 0.35.0rc1`)
 

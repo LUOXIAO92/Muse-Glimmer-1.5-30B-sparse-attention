@@ -52,8 +52,8 @@ Meta の **`Muse-Glimmer-1.5-30B-NVFP4`** 向けに設計された高効率ス�
 
 ![ヘッドツーヘッド精度および 2k–256k FULL CUDAGraph 長文ストリーミング速度比較](assets/head_to_head_benchmarks.png)
 
-- **高度な推論性能と短文品質劣化ゼロ（`H-NSAR @ 8,192`、全 `9/9` スイート・`1,439` 問）**：`AIME 2025` で **`93.33%`**（`>8k` 長文 CoT の `30%` でスパース稼働）、`GPQA Diamond` で **`85.86%`**（物理 `95.35%`、`17.2%` でスパース稼働）、`IFEval` で **`89.46%`** prompt-strict（`90.94%` prompt-loose）を達成し、`Full Attention NVFP4`（`88.35%`）を `+1.11%` 上回ります。短文 4 スイート（`IFEval`、`OCRBench`、`MMMU`、`MathVista`）全体でも統一密実行により平均差 `+0.03%` と短文劣化ゼロを実証しています。
-- **長文＆ `>8k` マルチ画像視覚検索（`100%` スパースルーティング稼働）**：全 13 タスク構成の **`RULER 16k`** で `Full Attention NVFP4` と **完全同率（`97.69%` vs. `97.69%`、`+0.00%`）** を達成し、平均 `14.7k` トークンの **`>8k` マルチ画像 VQA** では密ベースラインを上回ります（**`88.33%` vs. `86.67%`、`+1.66%`**）。`RULER 32k` でも `10 / 13` タスクで `>= 90%` を維持しています（全体 `88.85%` vs. `99.23%`、差分は合成 UUID `niah_single_3` と全文語頻度集計 `cwe` に集中）。
+- **全 `11/11` スイート完全ヘッドツーヘッド比較（各 `1,699` 問・短文劣化ゼロ）**：同一のマルチモーダル `vLLM` サーバー上で、**`H-NSAR @ 8,192`** は **`AIME 2025`（`93.33%` vs. `93.33%`、`>8k` 長文 CoT の `30%` でスパース稼働）** で `Full Attention NVFP4` と完全同率を達成し、**`GPQA Diamond`（`85.86%` vs. `83.33%`、`+2.53%`、物理 `95.35%`）**、**`IFEval`（`89.46%` vs. `88.35%`、`+1.11%`）**、**`>8k` マルチ画像 VQA（`88.33%` vs. `86.67%`、`+1.66%`、平均 `14.7k` トークン・`100%` スパース稼働）**、**`OCRBench`（`85.00%` vs. `83.00%`、`+2.00%`）** で密ベースラインを上回り、非 RULER 7 スイート平均で **`+0.61%`** リードしています（短文 4 スイート平均差 `+0.03%` で短文劣化ゼロを実証）。
+- **長文 `RULER 16k → 128k` および `16,384` 上限バジェットのスケーリング（`100%` スパースルーティング稼働）**：**`RULER 16k`（`97.69%` vs. `97.69%`、`+0.00%`）** で完全同率を維持。超長文（`32k / 64k / 128k`）では、**`H-NSAR @ 8,192`** が `128k`（`16×` Global KV 圧縮）でも意味検索・マルチホップ QA・変数追跡（`qa_1`、`qa_2`、`vt`、`fwe`、`niah_single_1`）で **`96%–100%`** を維持（全体 `88.85% / 68.46% / 51.38%`）する一方、バジェットを **`16,384` 上限（`H-NSAR @ 16,384`）** へ引き上げると `RULER 64k` が **`+10.58%` 向上（`79.04%`、`10/13` タスク `>= 90%`）**、`RULER 128k` が **`+22.08%` 向上（`73.46%`、`niah_single_1/2`・`vt`・`fwe`・`qa_1`・`qa_2` が `100%`、`niah_multiquery` `97.5%`、`niah_multikey_1` `90%`）** へと大きく回復します（`Full Attention NVFP4` は `99.23% / 96.15% / 95.23%`、残差は高密度ランダム UUID 妨害 `niah_multikey_2/3` と全文語頻度 `cwe` に集中）。
 - **実稼働 `vLLM` コールドプリフィル（`2.23×–2.33×` 高速）＆ `FULL CUDAGraph` スパースデコード（`+8.0%–12.3%` 高速）の双方で `64k → 256k` 全域にわたり `Full Attention NVFP4` を凌駕**：単一 `32 GB` Blackwell GPU（`LANGUAGE_MODEL_ONLY=0`、`MAX_MODEL_LEN=266240`）上で、ゼロコピー Triton ページド・ブロックスパース Flash-Prefill＋`O(chunk)` 要約パイプラインは `32k → 256k` まで線形 `O(N)` の **`8,580–8,968 tok/s`** を維持し、`256k` コールド TTFT を `Full Attention NVFP4` の `67.69 s` から **`29.06 s`（`H-NSAR @ 4,096`、`2.33×` 高速）**、**`29.98 s`（`H-NSAR @ 8,192`、`2.26×` 高速）**、**`30.37 s`（`Quest-Calibrated @ 2,048`、`2.23×` 高速）** へと大幅短縮（`64k` 以上の全ホライズンで密ベースラインに勝利）。同時に `<= 5` 融合 `Block64` キャッシュ・アクティブ範囲基数 Top-K `FULL CUDAGraph` デコードにより短文ペナルティを解消（`2k` で **`65.2–65.8 tok/s`** vs. 密 `66.3 tok/s`）し、`256k c=1` で全 3 スパース構成が `Full Attention NVFP4` を上回り（**`63.1` / `60.8` / `60.7` vs. `56.2 tok/s`、`+8.0%–12.3%`**、従来の eager スパース比 `3.3×` 高速）、並列バッチ `96k c=4` では **`248.9` / `242.2` / `240.6` vs. `212.6 tok/s`（最大 `+17.0%`**、`32k` 以上の全並列構成で全 3 構成が勝利）を達成しています。
 - **`SM120` `NVFP4` バックエンド監査と公式モデルカード監査**：コンテナ実測により、全 156 層の `W4A4` MLP は既にネイティブ `SM120` `FP4` TensorCore（`FlashInferCutlass`）で動作し、`W4A16` アテンション＋`lm_head` 向けの `Marlin` は `M=1` デコードで `FlashInferCuteDslW4A16` 比 `1.89×` 高速（`5.26 ms` vs. `9.51 ms`、`cos = 1.000000`）であることを確認しました。Meta 公式 `NVFP4` モデルカードは `BF16` スコア表（`MMMU-Pro = 80.0%` 等）を転記しつつ平均 `-1.3%` の量子化差を明記しています。12 点 `2k → 256k` の全計測表とバックエンド比較は [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md) をご覧ください。
 
@@ -248,7 +248,7 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ├── assets/                                # 高解像度アーキテクチャ・ヘッドツーヘッド＆ストリーミング速度・パレート・1M チャート
 ├── scripts/
 │   ├── generate_readme_charts.py          # results/*.json を読み込む再現可能なチャート生成スクリプト
-│   ├── run_head_to_head_benchmarks.py     # レジューム対応の 9 スイート精度＆ 16k–128k ストリーミング速度評価ハーネス
+│   ├── run_head_to_head_benchmarks.py     # レジューム対応の 11 スイート精度（RULER 16k–128k 含む）＆ 2k–256k ストリーミング速度評価ハーネス
 │   ├── run_vllm_docker.sh                 # 補助 CLI（up / build / down / logs / status / verify）
 │   └── verify_openai_api.py               # 外部依存なしの /health、/v1/models、チャット、Needle、マルチモーダル検証ツール
 ├── weights/
@@ -260,7 +260,7 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ├── src/muse_sparse/                       # vLLM V1 ページドプラグイン、マルチモーダル逆量子化、H-NSAR・Quest カーネル
 ├── results/                               # ヘッドツーヘッド・ストリーミング速度・パレート・スケーリング JSON アーティファクト
 ├── reports/
-│   ├── head_to_head_benchmarks.md         # マルチモーダル 9 スイート精度＆ 16k–128k ストリーミング速度実測レポート
+│   ├── head_to_head_benchmarks.md         # マルチモーダル 11 スイート精度＆ 2k–256k FULL CUDAGraph ストリーミング速度実測レポート
 │   ├── benchmarks_and_configuration.md    # パレート／スケーリング完全数値表および 15 環境変数リファレンス
 │   └── final_sparse_attention_report.md   # 研究サーベイ・アブレーション・技術レポート全文
 └── tests/                                 # 読み取り専用ユニット・数値一致・Docker アセット・ゼロリーク検証テスト

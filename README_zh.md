@@ -52,8 +52,8 @@
 
 ![多模态端到端基准精度与 2k–256k FULL CUDAGraph 流式速度对比](assets/head_to_head_benchmarks.png)
 
-- **强推理能力与零短上下文损失（`H-NSAR @ 8,192`，全部 `9/9` 评测集共 `1,439` 题）**：在 `AIME 2025` 取得 **`93.33%`**（`30%` 样本触发 `>8k` 长思维链稀疏路由），在 `GPQA Diamond` 取得 **`85.86%`**（物理 `95.35%`，`17.2%` 触发稀疏路由），在 `IFEval` 取得 **`89.46%`** prompt-strict（`90.94%` prompt-loose），高于 `Full Attention NVFP4` 的 `88.35%`（`+1.11%`）。在全部 4 个短上下文评测集（`IFEval`、`OCRBench`、`MMMU`、`MathVista`）上，统一稠密执行保持完全无损（相对 `Full Attention NVFP4` 平均差值仅 `+0.03%`）。
-- **长上下文与 `>8k` 多图视觉检索（`100%` 激活稀疏路由）**：在覆盖全部 13 类任务的 **`RULER 16k`** 上与 `Full Attention NVFP4` **完全打平（`97.69%` vs. `97.69%`，`+0.00%`）**；在平均 `14.7k` token 的 **`>8k` 多图 VQA** 上领先稠密基线（**`88.33%` vs. `86.67%`，`+1.66%`**）；在 `RULER 32k` 上有 `10 / 13` 子任务保持 `>= 90%`（总体 `88.85%` vs. `99.23%`，差距主要集中于随机 UUID `niah_single_3` 与全篇词频统计 `cwe`）。
+- **完整 `11/11` 端到端推理、指令与多模态对比无损（每配置 `1,699` 题，短上下文零损失）**：在完全相同的多模态 `vLLM` 服务上，**`H-NSAR @ 8,192`** 在 **`AIME 2025`（`93.33%` vs. `93.33%`，`30%` 触发 `>8k` 长思维链稀疏）** 上与 `Full Attention NVFP4` 完全打平，并在 **`GPQA Diamond`（`85.86%` vs. `83.33%`，`+2.53%`，物理 `95.35%`）**、**`IFEval`（`89.46%` vs. `88.35%`，`+1.11%`）**、**`>8k` 多图 VQA（`88.33%` vs. `86.67%`，`+1.66%`，平均 `14.7k` token、`100%` 激活稀疏路由）** 以及 **`OCRBench`（`85.00%` vs. `83.00%`，`+2.00%`）** 上领先，全部 7 个非 RULER 评测集平均高于 `Full Attention NVFP4` **`+0.61%`**（4 个短上下文评测集平均差值仅 `+0.03%`，实证短文零损耗）。
+- **长上下文 `RULER 16k → 128k` 与 `16,384` 上限预算扩展（`100%` 激活稀疏路由）**：在 **`RULER 16k`（`97.69%` vs. `97.69%`，`+0.00%`）** 上与稠密基线完全持平。在更长视界（`32k / 64k / 128k`）上，**`H-NSAR @ 8,192`** 即便在 `128k`（`16×` 全局 KV 压缩）下仍在语义检索、多跳问答与变量追踪任务（`qa_1`、`qa_2`、`vt`、`fwe`、`niah_single_1`）保持 **`96%–100%`**（总分 `88.85% / 68.46% / 51.38%`）；而将活跃预算提升至 **`16,384` 上限（`H-NSAR @ 16,384`）** 后，`RULER 64k` 显著跃升 **`+10.58%`（达 `79.04%`，`10/13` 子任务 `>= 90%`）**，`RULER 128k` 跃升 **`+22.08%`（达 `73.46%`，`niah_single_1/2`、`vt`、`fwe`、`qa_1`、`qa_2` 均达 `100%`，`niah_multiquery` `97.5%`，`niah_multikey_1` `90%`）**，对照 `Full Attention NVFP4` 的 `99.23% / 96.15% / 95.23%`，剩余差距主要集中于对抗性高密度随机 UUID 干扰（`niah_multikey_2/3`）与全篇词频统计（`cwe`）。
 - **实测 `vLLM` 冷预填充（提速 `2.23×–2.33×`）与 `FULL CUDAGraph` 稀疏解码（提速 `+8.0%–12.3%`）在 `64k → 256k` 全面超越 `Full Attention NVFP4`**：在单张 `32 GB` Blackwell GPU（`LANGUAGE_MODEL_ONLY=0`、`MAX_MODEL_LEN=266240`）上，零拷贝 Triton 分页块稀疏 Flash-Prefill 与 `O(chunk)` 摘要流水线在 `32k → 256k` 保持线性 `O(N)` **`8,580–8,968 tok/s`** 预填充吞吐，将 `256k` 冷首字延迟（TTFT）从 `Full Attention NVFP4` 的 `67.69 s` 大幅压缩至 **`29.06 s`（`H-NSAR @ 4,096`，快 `2.33×`）**、**`29.98 s`（`H-NSAR @ 8,192`，快 `2.26×`）** 与 **`30.37 s`（`Quest-Calibrated @ 2,048`，快 `2.23×`）**，从 `64k` 起所有档位均领先稠密基线。同时，`<= 5` 融合 `Block64` 缓存活跃区间基数 Top-K `FULL CUDAGraph` 解码彻底消除短文损耗（`2k` 达 **`65.2–65.8 tok/s`** vs. 稠密 `66.3 tok/s`），在 `256k c=1` 全部超越 `Full Attention NVFP4`（**`63.1` / `60.8` / `60.7` vs. `56.2 tok/s`，领先 `+8.0%–12.3%`**，较早期 eager 稀疏快 `3.3×`），并在批处理 `96k c=4` 达到 **`248.9` / `242.2` / `240.6` vs. `212.6 tok/s`（最高领先 `+17.0%`**，从 `32k` 起全部三种配置全面胜出）。
 - **`SM120` `NVFP4` 后端审计与官方模型卡核查**：容器级内核基准证实全部 156 个 `W4A4` MLP 层已直接运行原生 `SM120` `FP4` TensorCore（`FlashInferCutlass`），而 `Marlin`（`W4A16` 注意力与 `lm_head`）在 `M=1` 解码上比 `FlashInferCuteDslW4A16` 快 `1.89×`（`5.26 ms` vs. `9.51 ms`，`cos = 1.000000`）。Meta 官方 `NVFP4` 模型卡直接照抄了 `BF16` 基准表（包含 `MMMU-Pro = 80.0%`）并披露约 `-1.3%` 的平均量化折损；完整 12 点 `2k → 256k` 速度表与后端审计见 [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)。
 
@@ -248,7 +248,7 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ├── assets/                                # 高分辨率架构图、端到端对比与流式速度图、帕累托图与 1M 扩展性图表
 ├── scripts/
 │   ├── generate_readme_charts.py          # 基于 results/*.json 的可复现图表生成脚本
-│   ├── run_head_to_head_benchmarks.py     # 可断点续跑的 9 项端到端精度与 16k–128k 流式速度评测脚本
+│   ├── run_head_to_head_benchmarks.py     # 可断点续跑的 11 项端到端精度（含 RULER 16k–128k）与 2k–256k 流式速度评测脚本
 │   ├── run_vllm_docker.sh                 # 便捷管理脚本（up / build / down / logs / status / verify）
 │   └── verify_openai_api.py               # 零外部依赖的 /health、/v1/models、对话、大海捞针与多模态校验脚本
 ├── weights/
@@ -260,7 +260,7 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 ├── src/muse_sparse/                       # vLLM V1 分页插件、多模态视觉反量化、H-NSAR 与 Quest 算子
 ├── results/                               # 端到端基准、流式速度、帕累托与长上下文扩展性 JSON 产物
 ├── reports/
-│   ├── head_to_head_benchmarks.md         # 多模态 9 项端到端精度与 16k–128k 流式速度实测报告
+│   ├── head_to_head_benchmarks.md         # 多模态 11 项端到端精度与 2k–256k FULL CUDAGraph 流式速度实测报告
 │   ├── benchmarks_and_configuration.md    # 完整数值帕累托/扩展性数据表与 15 项环境变量规范
 │   └── final_sparse_attention_report.md   # 完整文献调研、消融实验与系统研究报告
 └── tests/                                 # 只读单元测试、数值一致性、Docker 资产与零泄露发布检查

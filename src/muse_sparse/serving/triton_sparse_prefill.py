@@ -96,7 +96,9 @@ def _triton_prefill_update_req_pages_kernel(
         + phys * sk_b
         + g * sk_h
         + p_offs[:, None] * sk_p
-        + d_offs[None, :] * sk_d
+        + d_offs[None, :] * sk_d,
+        mask=valid_p[:, None],
+        other=0.0,
     ).to(tl.float32)
 
     pg_base = (phys * 2 + g) * 128 + d_offs
@@ -126,7 +128,9 @@ def _triton_prefill_update_req_pages_kernel(
         + phys * sv_b
         + g * sv_h
         + p_offs[:, None] * sv_p
-        + d_offs[None, :] * sv_d
+        + d_offs[None, :] * sv_d,
+        mask=valid_p[:, None],
+        other=0.0,
     ).to(tl.float32)
 
     w_dma = tl.load(w_dma_ptr + g * 128 + d_offs)
@@ -446,7 +450,9 @@ def _triton_paged_block_sparse_prefill_kernel(
         kb = tl.load(sel_kb_ptr + sel_base + idx).to(tl.int32)
         if kb <= qb_g:
             log_p = kb * 4 + sub_p
+            k_glob = kb * 64 + k_offs
             p_valid = log_p < num_pages
+            tok_valid = p_valid & (k_glob < seq_len)
             phys = tl.load(bt_ptr + log_p, mask=p_valid, other=0).to(tl.int64)
 
             k_tile = tl.load(
@@ -455,7 +461,7 @@ def _triton_paged_block_sparse_prefill_kernel(
                 + g * sk_h
                 + intra[:, None] * sk_p
                 + d_offs[None, :] * sk_d,
-                mask=p_valid[:, None],
+                mask=tok_valid[:, None],
                 other=0.0,
             ).to(tl.bfloat16)
             v_tile = tl.load(
@@ -464,7 +470,7 @@ def _triton_paged_block_sparse_prefill_kernel(
                 + g * sv_h
                 + intra[:, None] * sv_p
                 + d_offs[None, :] * sv_d,
-                mask=p_valid[:, None],
+                mask=tok_valid[:, None],
                 other=0.0,
             ).to(tl.bfloat16)
 
@@ -472,7 +478,6 @@ def _triton_paged_block_sparse_prefill_kernel(
 
             # Skip per-token causal/bounds mask on strictly-past full blocks (~99% of tiles!):
             if (kb == qb_g) or ((kb + 1) * 64 > seq_len):
-                k_glob = kb * 64 + k_offs
                 qk = tl.where(
                     (k_glob[None, :] <= t_glob[:, None]) & (k_glob[None, :] < seq_len),
                     qk,

@@ -1186,6 +1186,256 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             self.assertEqual(set(counts.keys()), set(h2h.RULER_TASKS))
             self.assertTrue(all(v == 10 for v in counts.values()))
 
+    def test_10_uninitialized_nan_partial_kv_page_immunity(self) -> None:
+        """Verify 100% NaN immunity when uninitialized trailing KV page slots hold NaN (0.0 * NaN guard)."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU required for Triton partial-page NaN immunity test")
+
+        dev = torch.device("cuda")
+        mock_layer = _MockVLLMAttnLayer()
+
+        # Construct 3 partial-page test sequences (`seq_len % 16 != 0`):
+        #   seq 0: len = 17   (exact live-probe trigger: 17 % 16 == 1 -> 15 NaN trailing slots, dense unified!)
+        #   seq 1: len = 1585 (1585 % 16 == 1, sparse decode & mixed-batch decode)
+        #   seq 2: len = 1603 (1603 % 16 == 3, sparse prefill chunk & batched decode)
+        seq_lens_all = [17, 1585, 1603]
+        max_len = max(seq_lens_all)
+        budget = 512
+
+        torch.manual_seed(202622)
+        k_seqs: list[torch.Tensor] = []
+        v_seqs: list[torch.Tensor] = []
+        q_seqs: list[torch.Tensor] = []
+        g_seqs: list[torch.Tensor] = []
+        for s_len in seq_lens_all:
+            k_s = (F.normalize(torch.randn(2, s_len, 128, device=dev), dim=-1) * (128.0 ** 0.5)).to(torch.bfloat16)
+            v_s = (torch.randn(2, s_len, 128, device=dev) * 0.5).to(torch.bfloat16)
+            q_s = (F.normalize(torch.randn(32, s_len, 128, device=dev), dim=-1) * (3.87 * 0.5 * (128.0 ** 0.5))).to(torch.bfloat16)
+            g_s = torch.sigmoid(torch.randn(32, s_len, 128, device=dev, dtype=torch.bfloat16))
+            k_seqs.append(k_s)
+            v_seqs.append(v_s)
+            q_seqs.append(q_s)
+            g_seqs.append(g_s)
+
+        pages_per_seq = [(s + 15) // 16 for s in seq_lens_all]
+        total_used_pages = sum(pages_per_seq)
+        num_blocks = total_used_pages + 32
+        perm = torch.randperm(num_blocks, device=dev)[:total_used_pages].to(torch.int32)
+
+        # Build two identical KV caches: one zero-initialized, one filled with float("nan") in ALL
+        # unallocated blocks AND ALL unused trailing slots (`rem .. 15`) of every partial page!
+        kv_zero = torch.zeros((num_blocks, 2, 16, 256), dtype=torch.bfloat16, device=dev)
+        kv_nan = torch.full((num_blocks, 2, 16, 256), float("nan"), dtype=torch.bfloat16, device=dev)
+
+        bts: list[torch.Tensor] = []
+        slots_by_seq: list[torch.Tensor] = []
+        cursor = 0
+        for si, (s_len, np_s) in enumerate(zip(seq_lens_all, pages_per_seq)):
+            p_seq = perm[cursor : cursor + np_s]
+            cursor += np_s
+            bts.append(p_seq)
+            sl_list: list[int] = []
+            for t in range(s_len):
+                pb = int(p_seq[t // 16].item())
+                off = t % 16
+                kv_zero[pb, :, off, :128] = k_seqs[si][:, t, :]
+                kv_zero[pb, :, off, 128:] = v_seqs[si][:, t, :]
+                kv_nan[pb, :, off, :128] = k_seqs[si][:, t, :]
+                kv_nan[pb, :, off, 128:] = v_seqs[si][:, t, :]
+                sl_list.append(pb * 16 + off)
+            slots_by_seq.append(torch.tensor(sl_list, dtype=torch.long, device=dev))
+            # Confirm trailing slots of the last page genuinely contain NaN in kv_nan:
+            last_pb = int(p_seq[-1].item())
+            rem = s_len % 16
+            self.assertGreater(rem, 0)
+            self.assertTrue(bool(torch.isnan(kv_nan[last_pb, :, rem:, :]).all().item()))
+
+        max_bt = max(pages_per_seq)
+        bt_mat = torch.zeros((len(seq_lens_all), max_bt), dtype=torch.int32, device=dev)
+        for si, p_seq in enumerate(bts):
+            bt_mat[si, : p_seq.numel()] = p_seq
+
+        for mode in ("hnsar", "quest_calibrated"):
+            r_zero = VLLMPagedGlobalSparseRunner(
+                SparseServingConfig(enabled=True, mode=mode, budget_label=str(budget), budget_cap=budget),  # type: ignore[arg-type]
+                device=dev,
+            )
+            r_nan = VLLMPagedGlobalSparseRunner(
+                SparseServingConfig(enabled=True, mode=mode, budget_label=str(budget), budget_cap=budget),  # type: ignore[arg-type]
+                device=dev,
+            )
+
+            # 1. Zero-copy Triton chunked sparse prefill on partial-page seq 2 (`q_offset=16`, `seq_len=1603 % 16 == 3`):
+            c0, c1 = 16, seq_lens_all[2]
+            q_pf = q_seqs[2][:, c0:c1, :].transpose(0, 1).contiguous()
+            k_pf = k_seqs[2][:, c0:c1, :].transpose(0, 1).contiguous()
+            v_pf = v_seqs[2][:, c0:c1, :].transpose(0, 1).contiguous()
+            g_pf = g_seqs[2][:, c0:c1, :].transpose(0, 1).contiguous()
+            meta_pf = _MockFlashAttnMetadata(
+                num_actual_tokens=c1 - c0,
+                max_query_len=c1 - c0,
+                query_start_loc=torch.tensor([0, c1 - c0], dtype=torch.int32, device=dev),
+                max_seq_len=c1,
+                seq_lens=torch.tensor([c1], dtype=torch.int32, device=dev),
+                block_table=bt_mat[2:3],
+                slot_mapping=slots_by_seq[2][c0:c1],
+            )
+            # First prime page 0 summaries (tokens 0..15) so all summaries up to seq_len exist:
+            for runner, kv_c in ((r_zero, kv_zero), (r_nan, kv_nan)):
+                sc = runner.get_layer_summary_cache(3, kv_c)
+                k_p, v_p = sc.split_vllm_kv_cache(kv_c)
+                from muse_sparse.serving.triton_sparse_prefill import triton_update_prefill_req_summaries
+
+                fpack = runner._hnsar_fast[3] if mode == "hnsar" else None
+                for si, s_len in enumerate(seq_lens_all):
+                    triton_update_prefill_req_summaries(
+                        k_pages=k_p,
+                        v_pages=v_p,
+                        req_blocks=bt_mat[si],
+                        p_start=0,
+                        seq_len=s_len,
+                        summary_cache=sc,
+                        hnsar_pack=fpack,
+                        only_if_dirty=False,
+                    )
+
+            out_pf_z = torch.zeros_like(q_pf)
+            out_pf_n = torch.zeros_like(q_pf)
+            r_zero.forward_global_layer(
+                3, mock_layer, q_pf, k_pf, v_pf, g_pf, kv_zero, meta_pf, slots_by_seq[2][c0:c1], out_pf_z
+            )
+            r_nan.forward_global_layer(
+                3, mock_layer, q_pf, k_pf, v_pf, g_pf, kv_nan, meta_pf, slots_by_seq[2][c0:c1], out_pf_n
+            )
+            self.assertTrue(bool(torch.isfinite(out_pf_n).all().item()), f"{mode} Triton prefill produced NaN/Inf!")
+            cos_pf = float(F.cosine_similarity(out_pf_z.float().reshape(1, -1), out_pf_n.float().reshape(1, -1)).item())
+            self.assertGreater(cos_pf, 0.9999, f"{mode} Triton prefill NaN-KV parity cos={cos_pf}")
+
+            # 2. Mixed prefill + batched sparse decode (`max_query_len > 1` -> exercises PyTorch anchor/slc bmm paths!):
+            #    Req 0: decode len=17 (dense passthrough), Req 1: decode len=1585 (sparse), Req 2: decode len=1603 (sparse),
+            #    plus Req 3: 5-token chunked prefill on seq 2 (`1598..1603`) so `max_query_len = 5 > 1`!
+            q_mix = torch.cat(
+                [
+                    q_seqs[0][:, -1:, :].transpose(0, 1),
+                    q_seqs[1][:, -1:, :].transpose(0, 1),
+                    q_seqs[2][:, -1:, :].transpose(0, 1),
+                    q_seqs[2][:, -5:, :].transpose(0, 1),
+                ],
+                dim=0,
+            ).contiguous()
+            k_mix = torch.cat(
+                [
+                    k_seqs[0][:, -1:, :].transpose(0, 1),
+                    k_seqs[1][:, -1:, :].transpose(0, 1),
+                    k_seqs[2][:, -1:, :].transpose(0, 1),
+                    k_seqs[2][:, -5:, :].transpose(0, 1),
+                ],
+                dim=0,
+            ).contiguous()
+            v_mix = torch.cat(
+                [
+                    v_seqs[0][:, -1:, :].transpose(0, 1),
+                    v_seqs[1][:, -1:, :].transpose(0, 1),
+                    v_seqs[2][:, -1:, :].transpose(0, 1),
+                    v_seqs[2][:, -5:, :].transpose(0, 1),
+                ],
+                dim=0,
+            ).contiguous()
+            g_mix = torch.cat(
+                [
+                    g_seqs[0][:, -1:, :].transpose(0, 1),
+                    g_seqs[1][:, -1:, :].transpose(0, 1),
+                    g_seqs[2][:, -1:, :].transpose(0, 1),
+                    g_seqs[2][:, -5:, :].transpose(0, 1),
+                ],
+                dim=0,
+            ).contiguous()
+            slots_mix = torch.cat(
+                [slots_by_seq[0][-1:], slots_by_seq[1][-1:], slots_by_seq[2][-1:], slots_by_seq[2][-5:]],
+                dim=0,
+            )
+            bt_mix = torch.cat([bt_mat, bt_mat[2:3]], dim=0)
+            meta_mix = _MockFlashAttnMetadata(
+                num_actual_tokens=int(q_mix.shape[0]),
+                max_query_len=5,
+                query_start_loc=torch.tensor([0, 1, 2, 3, 8], dtype=torch.int32, device=dev),
+                max_seq_len=max_len,
+                seq_lens=torch.tensor([17, 1585, 1603, 1603], dtype=torch.int32, device=dev),
+                block_table=bt_mix,
+                slot_mapping=slots_mix,
+            )
+            out_mix_z = torch.zeros_like(q_mix)
+            out_mix_n = torch.zeros_like(q_mix)
+            r_zero.forward_global_layer(
+                3, mock_layer, q_mix, k_mix, v_mix, g_mix, kv_zero, meta_mix, slots_mix, out_mix_z
+            )
+            r_nan.forward_global_layer(
+                3, mock_layer, q_mix, k_mix, v_mix, g_mix, kv_nan, meta_mix, slots_mix, out_mix_n
+            )
+            self.assertTrue(bool(torch.isfinite(out_mix_n).all().item()), f"{mode} mixed prefill+decode produced NaN/Inf!")
+            cos_mix = float(F.cosine_similarity(out_mix_z.float().reshape(1, -1), out_mix_n.float().reshape(1, -1)).item())
+            self.assertGreater(cos_mix, 0.9999, f"{mode} mixed prefill+decode NaN-KV parity cos={cos_mix}")
+
+            # 3. FULL CUDAGraph pure-decode (`max_query_len == 1`, simultaneous dense seq_len=17 & sparse seq_lens=1585,1603!):
+            q_dec = torch.cat(
+                [q_seqs[i][:, -1:, :].transpose(0, 1) for i in range(3)], dim=0
+            ).contiguous()
+            k_dec = torch.cat(
+                [k_seqs[i][:, -1:, :].transpose(0, 1) for i in range(3)], dim=0
+            ).contiguous()
+            v_dec = torch.cat(
+                [v_seqs[i][:, -1:, :].transpose(0, 1) for i in range(3)], dim=0
+            ).contiguous()
+            g_dec = torch.cat(
+                [g_seqs[i][:, -1:, :].transpose(0, 1) for i in range(3)], dim=0
+            ).contiguous()
+            slots_dec = torch.cat([slots_by_seq[i][-1:] for i in range(3)], dim=0)
+            sl_dec = torch.tensor(seq_lens_all, dtype=torch.int32, device=dev)
+            meta_dec = _MockFlashAttnMetadata(
+                num_actual_tokens=3,
+                max_query_len=1,
+                query_start_loc=torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=dev),
+                max_seq_len=max_len,
+                seq_lens=sl_dec,
+                block_table=bt_mat,
+                slot_mapping=slots_dec,
+            )
+            out_dec_z = torch.zeros_like(q_dec)
+            out_dec_n = torch.zeros_like(q_dec)
+            # Warmup + capture & replay inside a real CUDA graph on kv_nan!
+            r_zero.forward_global_layer(
+                3, mock_layer, q_dec, k_dec, v_dec, g_dec, kv_zero, meta_dec, slots_dec, out_dec_z
+            )
+            r_nan.forward_global_layer(
+                3, mock_layer, q_dec, k_dec, v_dec, g_dec, kv_nan, meta_dec, slots_dec, out_dec_n
+            )
+            torch.cuda.synchronize()
+            g_cg = torch.cuda.CUDAGraph()
+            out_cg_n = torch.zeros_like(q_dec)
+            with torch.cuda.graph(g_cg):
+                r_nan.forward_global_layer(
+                    3, mock_layer, q_dec, k_dec, v_dec, g_dec, kv_nan, meta_dec, slots_dec, out_cg_n
+                )
+            g_cg.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(bool(torch.isfinite(out_dec_n).all().item()), f"{mode} Triton pure decode produced NaN/Inf!")
+            self.assertTrue(bool(torch.isfinite(out_cg_n).all().item()), f"{mode} FULL CUDAGraph decode produced NaN/Inf!")
+            cos_dec = float(F.cosine_similarity(out_dec_z.float().reshape(1, -1), out_cg_n.float().reshape(1, -1)).item())
+            self.assertGreater(cos_dec, 0.9999, f"{mode} FULL CUDAGraph NaN-KV parity cos={cos_dec}")
+
+            # 4. Simulate vLLM 0.35 ExtensibleKVCache shrink after FULL CUDAGraph capture:
+            #    kv_cache.shape[0] shrinks (same base address) -> get_layer_summary_cache MUST keep
+            #    the exact same buffer pointers so captured FULL CUDAGraphs never suffer use-after-free!
+            sc_before = r_nan.get_layer_summary_cache(3, kv_nan)
+            kv_shrunk = kv_nan[: max(1, total_used_pages)]
+            sc_after = r_nan.get_layer_summary_cache(3, kv_shrunk)
+            self.assertIs(sc_before, sc_after)
+            self.assertEqual(sc_before.page_k_min.data_ptr(), sc_after.page_k_min.data_ptr())
+            if sc_before.blk64_k_gate is not None and sc_after.blk64_k_gate is not None:
+                self.assertEqual(
+                    sc_before.blk64_k_gate.data_ptr(), sc_after.blk64_k_gate.data_ptr()
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
