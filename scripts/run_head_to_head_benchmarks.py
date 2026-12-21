@@ -49,6 +49,8 @@ PLAN2_MULTIMODAL_BENCHMARKS: tuple[str, ...] = (
     "ifeval",
     "ruler_16k",
     "ruler_32k",
+    "ruler_64k",
+    "ruler_128k",
     "gpqa_diamond",
     "aime_2025",
     "mmmu_val_150",
@@ -56,6 +58,13 @@ PLAN2_MULTIMODAL_BENCHMARKS: tuple[str, ...] = (
     "ocrbench_100",
     "mm_long_multi_image_8k",
 )
+
+RULER_BENCHMARK_TARGETS: dict[str, int] = {
+    "ruler_16k": 16384,
+    "ruler_32k": 32768,
+    "ruler_64k": 65536,
+    "ruler_128k": 131072,
+}
 
 PLAN3_EXPANSION_BENCHMARKS: tuple[str, ...] = (
     "livecodebench_v6",
@@ -161,25 +170,26 @@ def discover_model_id(base_url: str, api_key: str | None = None) -> str:
 
 
 def count_tokens_via_server(
-    base_url: str,
+    base_url: str | None,
     model_id: str,
     text: str,
     api_key: str | None = None,
 ) -> int:
     """Query vLLM's native ``/tokenize`` endpoint for exact Muse-Glimmer BPE token counts."""
-    try:
-        resp = _http_json(
-            f"{base_url.rstrip('/')}/tokenize",
-            payload={"model": model_id, "prompt": text},
-            api_key=api_key,
-            timeout=60.0,
-        )
-        if "count" in resp:
-            return int(resp["count"])
-        if "tokens" in resp:
-            return len(resp["tokens"])
-    except Exception:  # noqa: BLE001
-        pass
+    if base_url:
+        try:
+            resp = _http_json(
+                f"{base_url.rstrip('/')}/tokenize",
+                payload={"model": model_id, "prompt": text},
+                api_key=api_key,
+                timeout=60.0,
+            )
+            if "count" in resp:
+                return int(resp["count"])
+            if "tokens" in resp:
+                return len(resp["tokens"])
+        except Exception:  # noqa: BLE001
+            pass
     # Fallback approximate tokenizer ratio (~1.33 tokens/word):
     return int(round(len(text.split()) * 1.33))
 
@@ -602,7 +612,7 @@ def evaluate_ifeval_item(
 
 
 # ==============================================================================
-# 4. Canonical 13-Task RULER Generator (16k & 32k) & Exact Official Scorer
+# 4. Canonical 13-Task RULER Generator (16k, 32k, 64k, 128k) & Exact Official Scorer
 # ==============================================================================
 
 _ESSAY_PARAGRAPHS: tuple[str, ...] = (
@@ -991,8 +1001,10 @@ def _build_single_ruler_item(
         mid_count = max(12, top_count // 3)
         for w in rest[:15]:
             bag.extend([w] * mid_count)
-        while len(bag) < n_total_words:
-            bag.append(rng.choice(rest[15:]))
+        rem_fwe = n_total_words - len(bag)
+        if rem_fwe > 0:
+            tail_pool = rest[15:]
+            bag.extend(rng.choice(tail_pool) for _ in range(rem_fwe))
         rng.shuffle(bag)
         text_stream = " ".join(bag[:n_total_words])
         prompt = (
@@ -1086,8 +1098,8 @@ def _build_single_ruler_item(
 def build_ruler_items(
     target_tokens: int,
     samples_per_task: int,
-    base_url: str,
-    model_id: str,
+    base_url: str | None = None,
+    model_id: str = "",
     api_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build deterministic 13-task RULER suite calibrated via the server's ``/tokenize`` endpoint."""
@@ -1104,32 +1116,89 @@ def build_ruler_items(
     sample_grass = "\n\n".join(grass_p for _ in range(10))
     toks_grass = max(50.0, count_tokens_via_server(base_url, model_id, sample_grass, api_key) / 10.0)
 
-    sample_kv = "\n".join(
-        f"One of the special magic numbers for amber-beacon-{i:04d} is: {1000000 + i}."
-        for i in range(20)
-    )
-    toks_kv = max(12.0, count_tokens_via_server(base_url, model_id, sample_kv, api_key) / 20.0)
+    if target_tokens >= 65536:
+        # Representative deterministic calibration for 64k/128k so random UUIDs, 5-digit CWE
+        # indices + `rareXXXX` tail words, and coded FWE words land tightly near target_tokens
+        # without overflowing MAX_MODEL_LEN, while keeping 16k/32k bit-for-bit unchanged.
+        cal_rng = random.Random(202664 + int(target_tokens))
 
-    sample_uuid_kv = "\n".join(
-        f"One of the special magic UUIDs for 12345678-1234-5678-9abc-def0123456{i:02d} is: "
-        f"abcdef01-2345-6789-abcd-ef01234567{i:02d}."
-        for i in range(20)
-    )
-    toks_uuid_kv = max(25.0, count_tokens_via_server(base_url, model_id, sample_uuid_kv, api_key) / 20.0)
+        sample_kv = "\n".join(
+            f"One of the special magic numbers for "
+            f"{cal_rng.choice(_RULER_ADJECTIVES)}-{cal_rng.choice(_RULER_NOUNS)}-{i * 100:04d} "
+            f"is: {cal_rng.randint(1000000, 9999999)}."
+            for i in range(40)
+        )
+        toks_kv = max(12.0, count_tokens_via_server(base_url, model_id, sample_kv, api_key) / 40.0)
 
-    sample_cwe = " ".join(f"{i + 1}. amberbeacon" for i in range(100))
-    toks_cwe = max(2.5, count_tokens_via_server(base_url, model_id, sample_cwe, api_key) / 100.0)
+        sample_uuid_kv = "\n".join(
+            f"One of the special magic UUIDs for {_rand_uuid(cal_rng)} is: {_rand_uuid(cal_rng)}."
+            for _ in range(40)
+        )
+        toks_uuid_kv = max(
+            25.0, count_tokens_via_server(base_url, model_id, sample_uuid_kv, api_key) / 40.0
+        )
 
-    sample_fwe = " ".join("krmtqv" for _ in range(100))
-    toks_fwe = max(1.5, count_tokens_via_server(base_url, model_id, sample_fwe, api_key) / 100.0)
+        # Estimate CWE word count to represent the true mix of adj+noun (~4,110 slots) vs rareXXXX
+        # and the true index digit width (up to 4-5 digits at 64k/128k).
+        est_cwe_n = max(1200, int(round(target_tokens / 5.5)))
+        vocab_cal = [f"{a}{n}" for a in _RULER_ADJECTIVES for n in _RULER_NOUNS]
+        cal_rng.shuffle(vocab_cal)
+        adj_noun_frac = min(1.0, (300.0 + (len(vocab_cal) - 10) * 3.0) / float(est_cwe_n))
+        max_rare_idx = 1270 + max(1, (est_cwe_n - 4110) // 3)
+        cwe_parts: list[str] = []
+        for k in range(200):
+            pos_num = 1 + int(round((k + 0.5) * est_cwe_n / 200.0))
+            if cal_rng.random() < adj_noun_frac:
+                w = vocab_cal[k % len(vocab_cal)]
+            else:
+                w = f"rare{cal_rng.randint(1270, max_rare_idx):04d}"
+            cwe_parts.append(f"{pos_num}. {w}")
+        sample_cwe = " ".join(cwe_parts)
+        toks_cwe = max(2.5, count_tokens_via_server(base_url, model_id, sample_cwe, api_key) / 200.0)
 
-    sample_qa = "\n\n".join(
-        f"Document {i + 1}:\n"
-        f"Dr. Amina Alvarez-{i:03d} founded Project Amber-{i:03d} in Bergen during 2005, "
-        f"specializing in acoustic metamaterials. {_ESSAY_PARAGRAPHS[i % len(_ESSAY_PARAGRAPHS)]}"
-        for i in range(10)
-    )
-    toks_qa = max(55.0, count_tokens_via_server(base_url, model_id, sample_qa, api_key) / 10.0)
+        alpha_l = "abcdefghjkmnpqrstuvwxyz"
+        sample_fwe = " ".join(
+            "".join(cal_rng.choice(alpha_l) for _ in range(6)) for _ in range(200)
+        )
+        toks_fwe = max(1.5, count_tokens_via_server(base_url, model_id, sample_fwe, api_key) / 200.0)
+
+        sample_qa = "\n\n".join(
+            f"Document {i * 50 + 1}:\n"
+            f"Dr. {cal_rng.choice(_QA_FIRST_NAMES)} {cal_rng.choice(_QA_LAST_NAMES)}-{i * 50:03d} "
+            f"founded Project {cal_rng.choice(_RULER_ADJECTIVES).title()}-{i * 50:03d} in "
+            f"{cal_rng.choice(_QA_CITIES)} during {cal_rng.randint(1965, 2024)}, "
+            f"specializing in {cal_rng.choice(_QA_FIELDS)}. "
+            f"{_ESSAY_PARAGRAPHS[i % len(_ESSAY_PARAGRAPHS)]}"
+            for i in range(20)
+        )
+        toks_qa = max(55.0, count_tokens_via_server(base_url, model_id, sample_qa, api_key) / 20.0)
+    else:
+        sample_kv = "\n".join(
+            f"One of the special magic numbers for amber-beacon-{i:04d} is: {1000000 + i}."
+            for i in range(20)
+        )
+        toks_kv = max(12.0, count_tokens_via_server(base_url, model_id, sample_kv, api_key) / 20.0)
+
+        sample_uuid_kv = "\n".join(
+            f"One of the special magic UUIDs for 12345678-1234-5678-9abc-def0123456{i:02d} is: "
+            f"abcdef01-2345-6789-abcd-ef01234567{i:02d}."
+            for i in range(20)
+        )
+        toks_uuid_kv = max(25.0, count_tokens_via_server(base_url, model_id, sample_uuid_kv, api_key) / 20.0)
+
+        sample_cwe = " ".join(f"{i + 1}. amberbeacon" for i in range(100))
+        toks_cwe = max(2.5, count_tokens_via_server(base_url, model_id, sample_cwe, api_key) / 100.0)
+
+        sample_fwe = " ".join("krmtqv" for _ in range(100))
+        toks_fwe = max(1.5, count_tokens_via_server(base_url, model_id, sample_fwe, api_key) / 100.0)
+
+        sample_qa = "\n\n".join(
+            f"Document {i + 1}:\n"
+            f"Dr. Amina Alvarez-{i:03d} founded Project Amber-{i:03d} in Bergen during 2005, "
+            f"specializing in acoustic metamaterials. {_ESSAY_PARAGRAPHS[i % len(_ESSAY_PARAGRAPHS)]}"
+            for i in range(10)
+        )
+        toks_qa = max(55.0, count_tokens_via_server(base_url, model_id, sample_qa, api_key) / 10.0)
 
     items: list[dict[str, Any]] = []
     for task in RULER_TASKS:
@@ -1931,18 +2000,15 @@ def run_single_benchmark(
         raw_items = load_ifeval_items(paths)
         work_items = [(f"ifeval_{it['key']}", it) for it in raw_items]
         eff_conc = min(concurrency, 14)
-    elif benchmark_id == "ruler_16k":
-        raw_items = build_ruler_items(16384, 10, base_url, model_id, api_key)
+    elif benchmark_id in RULER_BENCHMARK_TARGETS:
+        target_toks = RULER_BENCHMARK_TARGETS[benchmark_id]
+        raw_items = build_ruler_items(target_toks, 10, base_url, model_id, api_key)
         work_items = [(it["id"], it) for it in raw_items]
-        eff_conc = min(concurrency, 4)
-    elif benchmark_id == "ruler_32k":
-        raw_items = build_ruler_items(32768, 10, base_url, model_id, api_key)
-        work_items = [(it["id"], it) for it in raw_items]
-        eff_conc = min(concurrency, 4)
+        eff_conc = min(concurrency, 3 if target_toks >= 131072 else 4)
     elif benchmark_id == "gpqa_diamond":
         raw_items = load_gpqa_diamond_items(paths)
         work_items = [(it["id"], it) for it in raw_items]
-        eff_conc = min(concurrency, 8)
+        eff_conc = min(concurrency, 14)
     elif benchmark_id == "aime_2025":
         raw_items = load_aime25_items(paths)
         work_items = [(it["id"], it) for it in raw_items]
@@ -2021,7 +2087,11 @@ def run_single_benchmark(
                     **uflags,
                 }
 
-            if benchmark_id in ("ruler_16k", "ruler_32k"):
+            if benchmark_id in RULER_BENCHMARK_TARGETS:
+                target_toks = RULER_BENCHMARK_TARGETS[benchmark_id]
+                ruler_timeout = (
+                    1800.0 if target_toks >= 131072 else (1200.0 if target_toks >= 65536 else 600.0)
+                )
                 resp = query_chat_completion(
                     base_url,
                     model_id,
@@ -2030,7 +2100,7 @@ def run_single_benchmark(
                     temperature=0.0,
                     max_tokens=512,
                     api_key=api_key,
-                    timeout=600.0,
+                    timeout=ruler_timeout,
                 )
                 parsed = parse_muse_glimmer_response(resp["choices"][0])
                 sc = score_ruler_item(parsed["final_text"], item["gold"])

@@ -1,6 +1,6 @@
 {
   "schema_version": "muse_head_to_head_v1",
-  "snapshot_status": "interim_public_release",
+  "snapshot_status": "full_attn_11_of_11_complete_hnsar_9_of_11_complete",
   "model": "Muse-Glimmer-1.5-30B-NVFP4",
   "serving_engine": "vLLM V1 (LANGUAGE_MODEL_ONLY=0, Vision + Text, MXFP8 + W4A16_NVFP4 streaming vision dequantization, FULL_AND_PIECEWISE CUDAGraphs [1,2,4,8,16] across all 52 layers)",
   "data_source_note": "Deduplicated per-item JSONL checkpoints under <CACHE_DIR>/benchmarks/ (keeping ok=True entries; zero incomplete suites counted as final).",
@@ -27,6 +27,8 @@
     "ifeval",
     "ruler_16k",
     "ruler_32k",
+    "ruler_64k",
+    "ruler_128k",
     "gpqa_diamond",
     "aime_2025",
     "mmmu_val_150",
@@ -35,17 +37,18 @@
     "mm_long_multi_image_8k"
   ],
   "in_progress_or_queued": {
-    "full_attn_nvfp4": [
+    "full_attn_nvfp4": [],
+    "hnsar_8192": [
       {
-        "benchmark": "aime_2025",
-        "completed_items": 26,
-        "expected_items": 30,
-        "status": "in_progress"
+        "benchmark": "ruler_64k",
+        "completed_items": 0,
+        "expected_items": 130,
+        "status": "queued"
       },
       {
-        "benchmark": "gpqa_diamond",
+        "benchmark": "ruler_128k",
         "completed_items": 0,
-        "expected_items": 198,
+        "expected_items": 130,
         "status": "queued"
       }
     ],
@@ -74,19 +77,19 @@
       "delta_pct": -10.38,
       "hnsar_sparse_active_pct": 100.0
     },
-    "mm_long_multi_image_8k": {
-      "n": 60,
-      "hnsar_8192_pct": 88.33,
-      "full_attn_nvfp4_pct": 86.67,
-      "delta_pct": 1.66,
-      "hnsar_sparse_active_pct": 100.0
+    "gpqa_diamond": {
+      "n": 198,
+      "hnsar_8192_pct": 85.86,
+      "full_attn_nvfp4_pct": 83.33,
+      "delta_pct": 2.53,
+      "hnsar_sparse_active_pct": 17.17
     },
-    "ocrbench_100": {
-      "n": 100,
-      "hnsar_8192_pct": 85.0,
-      "full_attn_nvfp4_pct": 83.0,
-      "delta_pct": 2.0,
-      "hnsar_sparse_active_pct": 0.0
+    "aime_2025": {
+      "n": 30,
+      "hnsar_8192_pct": 93.33,
+      "full_attn_nvfp4_pct": 93.33,
+      "delta_pct": 0.0,
+      "hnsar_sparse_active_pct": 30.0
     },
     "mmmu_val_150": {
       "n": 150,
@@ -101,14 +104,28 @@
       "full_attn_nvfp4_pct": 79.0,
       "delta_pct": -1.0,
       "hnsar_sparse_active_pct": 0.0
+    },
+    "ocrbench_100": {
+      "n": 100,
+      "hnsar_8192_pct": 85.0,
+      "full_attn_nvfp4_pct": 83.0,
+      "delta_pct": 2.0,
+      "hnsar_sparse_active_pct": 0.0
+    },
+    "mm_long_multi_image_8k": {
+      "n": 60,
+      "hnsar_8192_pct": 88.33,
+      "full_attn_nvfp4_pct": 86.67,
+      "delta_pct": 1.66,
+      "hnsar_sparse_active_pct": 100.0
     }
   },
   "configurations": {
     "hnsar_8192": {
       "completed_suites": 9,
-      "total_suites": 9,
+      "total_suites": 11,
       "completed_items": 1439,
-      "total_items": 1439,
+      "total_items": 1699,
       "benchmarks": {
         "aime_2025": {
           "n": 30,
@@ -730,10 +747,10 @@
       }
     },
     "full_attn_nvfp4": {
-      "completed_suites": 7,
-      "total_suites": 9,
-      "completed_items": 1211,
-      "total_items": 1439,
+      "completed_suites": 11,
+      "total_suites": 11,
+      "completed_items": 1699,
+      "total_items": 1699,
       "benchmarks": {
         "ifeval": {
           "n": 541,
@@ -946,20 +963,20 @@
             }
           }
         },
-        "mm_long_multi_image_8k": {
-          "n": 60,
-          "mean_score_pct": 86.67,
-          "mean_prompt_tokens": 14722.1,
-          "mean_completion_tokens": 189.0,
-          "median_completion_tokens": 108.5,
-          "p90_completion_tokens": 365.0,
-          "mean_total_tokens": 14911.0,
-          "max_total_tokens": 23290,
+        "ruler_64k": {
+          "n": 130,
+          "mean_score_pct": 96.15,
+          "mean_prompt_tokens": 65058.4,
+          "mean_completion_tokens": 115.0,
+          "median_completion_tokens": 74.5,
+          "p90_completion_tokens": 179.0,
+          "mean_total_tokens": 65173.5,
+          "max_total_tokens": 67398,
           "pct_crossed_4096": 100.0,
           "pct_crossed_8192": 100.0,
           "pct_sparse_active": 0.0,
-          "pct_truncated_in_reasoning": 0.0,
-          "mean_latency_ms": 10244.1,
+          "pct_truncated_in_reasoning": 3.85,
+          "mean_latency_ms": 36670.6,
           "length_stratified": {
             "le_4096": {
               "n": 0,
@@ -972,97 +989,227 @@
               "score_pct": null
             },
             "gt_8192": {
-              "n": 60,
+              "n": 130,
               "pct_of_items": 100.0,
-              "score_pct": 86.67
+              "score_pct": 96.15
             }
           },
           "subtasks": {
-            "long8k_mathvista": {
-              "n": 20,
-              "score_pct": 80.0
+            "cwe": {
+              "n": 10,
+              "score_pct": 50.0
             },
-            "long8k_mmmu": {
-              "n": 20,
-              "score_pct": 85.0
+            "fwe": {
+              "n": 10,
+              "score_pct": 100.0
             },
-            "long8k_ocrbench": {
-              "n": 20,
-              "score_pct": 95.0
+            "niah_multikey_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multikey_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multiquery": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multivalue": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "vt": {
+              "n": 10,
+              "score_pct": 100.0
             }
           }
         },
-        "ocrbench_100": {
-          "n": 100,
-          "mean_score_pct": 83.0,
-          "mean_prompt_tokens": 623.3,
-          "mean_completion_tokens": 104.1,
-          "median_completion_tokens": 82.0,
-          "p90_completion_tokens": 189.0,
-          "mean_total_tokens": 727.4,
-          "max_total_tokens": 4359,
-          "pct_crossed_4096": 4.0,
-          "pct_crossed_8192": 0.0,
+        "ruler_128k": {
+          "n": 130,
+          "mean_score_pct": 95.23,
+          "mean_prompt_tokens": 130090.9,
+          "mean_completion_tokens": 116.6,
+          "median_completion_tokens": 75.0,
+          "p90_completion_tokens": 172.0,
+          "mean_total_tokens": 130207.5,
+          "max_total_tokens": 133274,
+          "pct_crossed_4096": 100.0,
+          "pct_crossed_8192": 100.0,
           "pct_sparse_active": 0.0,
-          "pct_truncated_in_reasoning": 0.0,
-          "mean_latency_ms": 2771.7,
+          "pct_truncated_in_reasoning": 4.62,
+          "mean_latency_ms": 72899.6,
           "length_stratified": {
             "le_4096": {
-              "n": 96,
-              "pct_of_items": 96.0,
-              "score_pct": 82.29
-            },
-            "4097_to_8192": {
-              "n": 4,
-              "pct_of_items": 4.0,
-              "score_pct": 100.0
-            },
-            "gt_8192": {
               "n": 0,
               "pct_of_items": 0.0,
               "score_pct": null
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 130,
+              "pct_of_items": 100.0,
+              "score_pct": 95.23
             }
           },
           "subtasks": {
-            "Artistic Text Recognition": {
-              "n": 10,
-              "score_pct": 100.0
-            },
-            "Digit String Recognition": {
-              "n": 10,
-              "score_pct": 60.0
-            },
-            "Doc-oriented VQA": {
-              "n": 10,
-              "score_pct": 100.0
-            },
-            "Handwriting Recognition": {
-              "n": 10,
-              "score_pct": 60.0
-            },
-            "Handwritten Mathematical Expression Recognition": {
+            "cwe": {
               "n": 10,
               "score_pct": 40.0
             },
-            "Irregular Text Recognition": {
-              "n": 10,
-              "score_pct": 90.0
-            },
-            "Key Information Extraction": {
-              "n": 10,
-              "score_pct": 90.0
-            },
-            "Non-Semantic Text Recognition": {
+            "fwe": {
               "n": 10,
               "score_pct": 100.0
             },
-            "Regular Text Recognition": {
+            "niah_multikey_1": {
               "n": 10,
               "score_pct": 100.0
             },
-            "Scene Text-centric VQA": {
+            "niah_multikey_2": {
               "n": 10,
-              "score_pct": 90.0
+              "score_pct": 100.0
+            },
+            "niah_multikey_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multiquery": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_multivalue": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "niah_single_3": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_1": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "qa_2": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "vt": {
+              "n": 10,
+              "score_pct": 98.0
+            }
+          }
+        },
+        "gpqa_diamond": {
+          "n": 198,
+          "mean_score_pct": 83.33,
+          "mean_prompt_tokens": 376.4,
+          "mean_completion_tokens": 4742.4,
+          "median_completion_tokens": 2958.0,
+          "p90_completion_tokens": 12348.0,
+          "mean_total_tokens": 5118.8,
+          "max_total_tokens": 18772,
+          "pct_crossed_4096": 35.86,
+          "pct_crossed_8192": 19.19,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 7.58,
+          "mean_latency_ms": 94885.4,
+          "length_stratified": {
+            "le_4096": {
+              "n": 127,
+              "pct_of_items": 64.14,
+              "score_pct": 96.06
+            },
+            "4097_to_8192": {
+              "n": 33,
+              "pct_of_items": 16.67,
+              "score_pct": 78.79
+            },
+            "gt_8192": {
+              "n": 38,
+              "pct_of_items": 19.19,
+              "score_pct": 44.74
+            }
+          },
+          "subtasks": {
+            "Biology": {
+              "n": 19,
+              "score_pct": 57.89
+            },
+            "Chemistry": {
+              "n": 93,
+              "score_pct": 78.49
+            },
+            "Physics": {
+              "n": 86,
+              "score_pct": 94.19
+            }
+          }
+        },
+        "aime_2025": {
+          "n": 30,
+          "mean_score_pct": 93.33,
+          "mean_prompt_tokens": 355.2,
+          "mean_completion_tokens": 7272.3,
+          "median_completion_tokens": 4579.0,
+          "p90_completion_tokens": 18648.0,
+          "mean_total_tokens": 7627.5,
+          "max_total_tokens": 24891,
+          "pct_crossed_4096": 56.67,
+          "pct_crossed_8192": 40.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 6.67,
+          "mean_latency_ms": 119292.4,
+          "length_stratified": {
+            "le_4096": {
+              "n": 13,
+              "pct_of_items": 43.33,
+              "score_pct": 100.0
+            },
+            "4097_to_8192": {
+              "n": 5,
+              "pct_of_items": 16.67,
+              "score_pct": 100.0
+            },
+            "gt_8192": {
+              "n": 12,
+              "pct_of_items": 40.0,
+              "score_pct": 83.33
             }
           }
         },
@@ -1271,6 +1418,126 @@
             "visual question answering": {
               "n": 20,
               "score_pct": 65.0
+            }
+          }
+        },
+        "ocrbench_100": {
+          "n": 100,
+          "mean_score_pct": 83.0,
+          "mean_prompt_tokens": 623.3,
+          "mean_completion_tokens": 104.1,
+          "median_completion_tokens": 82.0,
+          "p90_completion_tokens": 189.0,
+          "mean_total_tokens": 727.4,
+          "max_total_tokens": 4359,
+          "pct_crossed_4096": 4.0,
+          "pct_crossed_8192": 0.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 0.0,
+          "mean_latency_ms": 2771.7,
+          "length_stratified": {
+            "le_4096": {
+              "n": 96,
+              "pct_of_items": 96.0,
+              "score_pct": 82.29
+            },
+            "4097_to_8192": {
+              "n": 4,
+              "pct_of_items": 4.0,
+              "score_pct": 100.0
+            },
+            "gt_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            }
+          },
+          "subtasks": {
+            "Artistic Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Digit String Recognition": {
+              "n": 10,
+              "score_pct": 60.0
+            },
+            "Doc-oriented VQA": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Handwriting Recognition": {
+              "n": 10,
+              "score_pct": 60.0
+            },
+            "Handwritten Mathematical Expression Recognition": {
+              "n": 10,
+              "score_pct": 40.0
+            },
+            "Irregular Text Recognition": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "Key Information Extraction": {
+              "n": 10,
+              "score_pct": 90.0
+            },
+            "Non-Semantic Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Regular Text Recognition": {
+              "n": 10,
+              "score_pct": 100.0
+            },
+            "Scene Text-centric VQA": {
+              "n": 10,
+              "score_pct": 90.0
+            }
+          }
+        },
+        "mm_long_multi_image_8k": {
+          "n": 60,
+          "mean_score_pct": 86.67,
+          "mean_prompt_tokens": 14722.1,
+          "mean_completion_tokens": 189.0,
+          "median_completion_tokens": 108.5,
+          "p90_completion_tokens": 365.0,
+          "mean_total_tokens": 14911.0,
+          "max_total_tokens": 23290,
+          "pct_crossed_4096": 100.0,
+          "pct_crossed_8192": 100.0,
+          "pct_sparse_active": 0.0,
+          "pct_truncated_in_reasoning": 0.0,
+          "mean_latency_ms": 10244.1,
+          "length_stratified": {
+            "le_4096": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "4097_to_8192": {
+              "n": 0,
+              "pct_of_items": 0.0,
+              "score_pct": null
+            },
+            "gt_8192": {
+              "n": 60,
+              "pct_of_items": 100.0,
+              "score_pct": 86.67
+            }
+          },
+          "subtasks": {
+            "long8k_mathvista": {
+              "n": 20,
+              "score_pct": 80.0
+            },
+            "long8k_mmmu": {
+              "n": 20,
+              "score_pct": 85.0
+            },
+            "long8k_ocrbench": {
+              "n": 20,
+              "score_pct": 95.0
             }
           }
         }

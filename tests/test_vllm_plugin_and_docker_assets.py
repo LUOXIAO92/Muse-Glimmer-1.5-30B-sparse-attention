@@ -1116,6 +1116,76 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
                 )
                 self.assertTrue(bool(ok.all().item()))
 
+    def test_09_ruler_64k_and_128k_generator_and_scorer(self) -> None:
+        import time
+
+        spec = importlib.util.spec_from_file_location(
+            "run_head_to_head_benchmarks_ruler",
+            str(REPO_ROOT / "scripts" / "run_head_to_head_benchmarks.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        h2h = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(h2h)
+
+        # Verify canonical 11-suite registration and RULER target map:
+        self.assertIn("ruler_64k", h2h.PLAN2_MULTIMODAL_BENCHMARKS)
+        self.assertIn("ruler_128k", h2h.PLAN2_MULTIMODAL_BENCHMARKS)
+        self.assertEqual(len(h2h.PLAN2_MULTIMODAL_BENCHMARKS), 11)
+        self.assertEqual(h2h.RULER_BENCHMARK_TARGETS["ruler_64k"], 65536)
+        self.assertEqual(h2h.RULER_BENCHMARK_TARGETS["ruler_128k"], 131072)
+        self.assertEqual(len(h2h.RULER_TASKS), 13)
+
+        # Verify deterministic generation, O(target_tokens) speed (< 1s/item), prompt structure,
+        # gold presence, and exact scoring for both 64k and 128k across all 13 canonical tasks:
+        for bench_id, target_toks in (("ruler_64k", 65536), ("ruler_128k", 131072)):
+            t0 = time.monotonic()
+            items_a = h2h.build_ruler_items(target_toks, 10, base_url=None, model_id="")
+            elapsed = time.monotonic() - t0
+            self.assertEqual(len(items_a), 130, f"{bench_id} must yield 130 items (13x10)")
+            self.assertLess(
+                elapsed / len(items_a),
+                1.0,
+                f"{bench_id} generation too slow: {elapsed:.2f}s for 130 items",
+            )
+
+            # Determinism check across repeated generation:
+            items_b = h2h.build_ruler_items(target_toks, 1, base_url=None, model_id="")
+            self.assertEqual(len(items_b), 13)
+            by_id_a = {it["id"]: it for it in items_a}
+            for it_b in items_b:
+                self.assertEqual(it_b["prompt"], by_id_a[it_b["id"]]["prompt"])
+                self.assertEqual(it_b["gold"], by_id_a[it_b["id"]]["gold"])
+
+            # Verify all 13 tasks have 10 unique items, gold strings embedded in context, and scoring:
+            counts: dict[str, int] = {}
+            seen_ids: set[str] = set()
+            for it in items_a:
+                iid = it["id"]
+                self.assertTrue(iid.startswith(f"ruler_{target_toks}_"))
+                self.assertNotIn(iid, seen_ids)
+                seen_ids.add(iid)
+                st = it["subtask"]
+                counts[st] = counts.get(st, 0) + 1
+                self.assertGreater(len(it["gold"]), 0)
+                self.assertIn("Question:", it["prompt"])
+                # Scale sanity: 64k prompts > 150k chars, 128k prompts > 300k chars:
+                self.assertGreater(len(it["prompt"]), target_toks * 2)
+                # Every gold answer must appear inside the generated prompt:
+                prompt_l = it["prompt"].lower()
+                for g in it["gold"]:
+                    self.assertIn(str(g).lower(), prompt_l)
+                # Scorer exactness: full recall == 1.0, missing == 0.0:
+                self.assertAlmostEqual(
+                    h2h.score_ruler_item(", ".join(it["gold"]), it["gold"]), 1.0
+                )
+                self.assertAlmostEqual(
+                    h2h.score_ruler_item("unrelated response without targets", it["gold"]),
+                    0.0,
+                )
+
+            self.assertEqual(set(counts.keys()), set(h2h.RULER_TASKS))
+            self.assertTrue(all(v == 10 for v in counts.values()))
+
 
 if __name__ == "__main__":
     unittest.main()
