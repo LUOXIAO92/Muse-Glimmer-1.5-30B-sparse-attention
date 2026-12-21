@@ -69,6 +69,12 @@ from .triton_sparse_decode import (
     StaticSparseDecodeScratch,
     run_triton_cudagraph_sparse_decode,
 )
+from .triton_sparse_prefill import (
+    run_triton_hnsar_prefill_cmp_fuse,
+    run_triton_paged_block_sparse_prefill,
+    run_triton_xattention_paged_scores,
+    triton_update_prefill_req_summaries,
+)
 
 logger = logging.getLogger("vllm.muse_sparse")
 
@@ -496,10 +502,13 @@ class PagedGlobalBlockSummaryCache:
         shape_pg = (self.num_blocks, self.num_kv_heads, self.head_dim)
         self.page_k_min = torch.zeros(shape_pg, dtype=torch.bfloat16, device=self.device)
         self.page_k_max = torch.zeros(shape_pg, dtype=torch.bfloat16, device=self.device)
+        self._dummy_f32 = torch.zeros((1,), dtype=torch.float32, device=self.device)
+        self._dummy_i8 = torch.zeros((1,), dtype=torch.int8, device=self.device)
+        self._dummy_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
         if self.need_hnsar_cmp:
             self.page_k_avg: torch.Tensor | None = torch.zeros(
-                shape_pg, dtype=torch.float32, device=self.device
+                shape_pg, dtype=torch.bfloat16, device=self.device
             )
             self.page_k_cmp16 = torch.zeros(
                 shape_pg, dtype=torch.bfloat16, device=self.device
@@ -512,9 +521,31 @@ class PagedGlobalBlockSummaryCache:
                 dtype=torch.float32,
                 device=self.device,
             )
-            # Tracks which intra-64 quadrant r in {0,1,2,3} is cached for each physical block (-1 = dirty).
+            # Tracks per-(phys, kv_head) intra-64 quadrant r in {0,1,2,3} (-1 = dirty).
             self.page_cmp_quadrant = torch.full(
-                (self.num_blocks,), -1, dtype=torch.int8, device=self.device
+                (self.num_blocks, self.num_kv_heads),
+                -1,
+                dtype=torch.int8,
+                device=self.device,
+            )
+            # Block64-level BF16 summaries keyed on phys3 = block_table[b, b64 * 4 + 3]
+            # with per-KV-head (phys0, phys1, phys2) validity tags (100% conflict-free on APC trees!).
+            self.blk64_k_gate: torch.Tensor | None = torch.zeros(
+                (self.num_blocks, self.num_kv_heads, 64),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            self.blk64_k_cmp: torch.Tensor | None = torch.zeros(
+                shape_pg, dtype=torch.bfloat16, device=self.device
+            )
+            self.blk64_v_cmp: torch.Tensor | None = torch.zeros(
+                shape_pg, dtype=torch.bfloat16, device=self.device
+            )
+            self.blk64_tag: torch.Tensor | None = torch.full(
+                (self.num_blocks, self.num_kv_heads, 3),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
             )
             self._quad_mod4 = (
                 torch.arange(self.num_blocks, device=self.device, dtype=torch.int8) & 3
@@ -525,6 +556,10 @@ class PagedGlobalBlockSummaryCache:
             self.page_v_cmp16 = None
             self.page_dma_lse16 = None
             self.page_cmp_quadrant = None
+            self.blk64_k_gate = None
+            self.blk64_k_cmp = None
+            self.blk64_v_cmp = None
+            self.blk64_tag = None
             self._quad_mod4 = None
 
     @staticmethod
@@ -586,17 +621,30 @@ class PagedGlobalBlockSummaryCache:
             if self.page_k_avg is not None:
                 k_avg = torch.where(
                     valid_3d,
-                    k_sub.float().mean(dim=2),
+                    k_sub.float().mean(dim=2).to(torch.bfloat16),
                     self.page_k_avg.index_select(0, blocks),
                 )
                 self.page_k_avg.index_copy_(0, blocks, k_avg)
             if self.page_cmp_quadrant is not None:
                 dirty_q = torch.where(
-                    valid_1d,
-                    torch.full_like(blocks, -1, dtype=torch.int8),
+                    valid_1d.unsqueeze(-1),
+                    torch.full(
+                        (n_slots, self.num_kv_heads),
+                        -1,
+                        dtype=torch.int8,
+                        device=self.device,
+                    ),
                     self.page_cmp_quadrant.index_select(0, blocks),
                 )
                 self.page_cmp_quadrant.index_copy_(0, blocks, dirty_q)
+            if self.blk64_tag is not None:
+                cur_t0 = self.blk64_tag.index_select(0, blocks)[:, :, 0]
+                inv_t0 = torch.where(
+                    valid_1d.unsqueeze(-1),
+                    torch.full_like(cur_t0, -1),
+                    cur_t0,
+                )
+                self.blk64_tag[blocks, :, 0] = inv_t0
             return
 
         valid_slots = slots[slots >= 0]
@@ -613,9 +661,13 @@ class PagedGlobalBlockSummaryCache:
         self.page_k_min.index_copy_(0, touched_blocks, k_sub.amin(dim=2))
         self.page_k_max.index_copy_(0, touched_blocks, k_sub.amax(dim=2))
         if self.page_k_avg is not None:
-            self.page_k_avg.index_copy_(0, touched_blocks, k_sub.float().mean(dim=2))
+            self.page_k_avg.index_copy_(
+                0, touched_blocks, k_sub.float().mean(dim=2).to(torch.bfloat16)
+            )
         if self.page_cmp_quadrant is not None:
             self.page_cmp_quadrant.index_fill_(0, touched_blocks, -1)
+        if self.blk64_tag is not None:
+            self.blk64_tag[touched_blocks, :, 0] = -1
 
     @torch.no_grad()
     def ensure_hnsar_cmp16_from_block_table(
@@ -624,16 +676,45 @@ class PagedGlobalBlockSummaryCache:
         block_table: torch.Tensor,
         seq_lens: torch.Tensor,
         core: HNSARCore,
+        hnsar_pack: dict[str, Any] | None = None,
     ) -> None:
-        """Populate exact quadrant-aware ``cmp16`` summaries for all completed 16-token pages during prefill.
+        """Populate exact quadrant-aware ``cmp16`` & ``blk64`` summaries for all completed pages.
 
-        Called on every prefill / mixed batch (including ``seq_len <= budget`` dense passthrough) so
-        subsequent ``FULL CUDAGraph`` decode steps always see 100% up-to-date ``cmp16`` buffers.
+        Uses fast Triton kernels on CUDA (`only_if_dirty=True`) and falls back to PyTorch on CPU.
         """
         if not self.need_hnsar_cmp or block_table.numel() == 0 or seq_lens.numel() == 0:
             return
         s_lens_cpu = seq_lens.detach().cpu().tolist()
         max_bt_cols = int(block_table.shape[1])
+
+        if self.device.type == "cuda":
+            k_pages, v_pages = self.split_vllm_kv_cache(kv_cache, head_dim=self.head_dim)
+            if hnsar_pack is None:
+                hnsar_pack = {
+                    "e_intra_k": core.cmp_branch.e_intra_k.detach().float().contiguous(),
+                    "e_intra_v": core.cmp_branch.e_intra_v.detach().float().contiguous(),
+                    "w_dma": core.cmp_branch.w_dma.detach().float().contiguous(),
+                    "wk1_t": core.cmp_branch.w_cmp_k1.detach().float().transpose(1, 2).contiguous(),
+                    "wk2_t": core.cmp_branch.w_cmp_k2.detach().float().transpose(1, 2).contiguous(),
+                    "wv1_t": core.cmp_branch.w_cmp_v1.detach().float().transpose(1, 2).contiguous(),
+                    "wv2_t": core.cmp_branch.w_cmp_v2.detach().float().transpose(1, 2).contiguous(),
+                    "w_k_f": core.attn_gate.w_k.detach().float().contiguous(),
+                }
+            for req_i, s_len in enumerate(s_lens_cpu):
+                s_cap = min(int(s_len), max_bt_cols * 16)
+                if s_cap >= 16:
+                    triton_update_prefill_req_summaries(
+                        k_pages=k_pages,
+                        v_pages=v_pages,
+                        req_blocks=block_table[req_i],
+                        p_start=0,
+                        seq_len=s_cap,
+                        summary_cache=self,
+                        hnsar_pack=hnsar_pack,
+                        only_if_dirty=True,
+                    )
+            return
+
         for req_i, s_len in enumerate(s_lens_cpu):
             n_full_pages = min(int(s_len) // 16, max_bt_cols)
             if n_full_pages > 0:
@@ -665,8 +746,8 @@ class PagedGlobalBlockSummaryCache:
             quadrants = (
                 torch.arange(n_full, device=self.device, dtype=torch.int8) & 3
             )  # r = L % 4 in {0,1,2,3}
-        cached_q = self.page_cmp_quadrant.index_select(0, full_phys_blocks)
-        dirty_mask = cached_q != quadrants
+        cached_q = self.page_cmp_quadrant.index_select(0, full_phys_blocks)  # [n_full, 2]
+        dirty_mask = (cached_q != quadrants.unsqueeze(-1)).any(dim=-1)
         if not bool(dirty_mask.any().item()):
             return
 
@@ -760,7 +841,7 @@ class PagedGlobalBlockSummaryCache:
         all_phys = torch.cat(phys_parts, dim=0)
         all_quads = torch.cat(quad_parts, dim=0)
         cached_q = self.page_cmp_quadrant.index_select(0, all_phys)
-        dirty_mask = cached_q != all_quads
+        dirty_mask = (cached_q != all_quads.unsqueeze(-1)).any(dim=-1)
         if not bool(dirty_mask.any().item()):
             return
         # Delegate only the rare dirty subset per request so quadrant updates remain exact:
@@ -777,14 +858,15 @@ class PagedGlobalBlockSummaryCache:
         core: HNSARCore,
         w_k_f: torch.Tensor | None = None,
         skip_partial_tail_block: bool = False,
+        use_cached_blk64: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Reconstruct exact ``(k_gate [1,2,NB,64], k_cmp64 [1,2,NB,128], v_cmp64 [1,2,NB,128], valid_counts64 [NB])``.
 
-        * All completed 64-token blocks (`0 .. seq_len // 64 - 1`) are assembled in ``O(N / 16)``
-          purely from cached physical-page summaries (`0.0` approximation error vs ``HNSARCore``!).
+        * When ``use_cached_blk64=True`` (after `O(chunk)` Triton summary update), gathers completed
+          64-token summaries directly from ``blk64_k_gate / blk64_k_cmp / blk64_v_cmp`` keyed on
+          ``phys3 = req_blocks[3 : n_full_blk64 * 4 : 4]`` (`O(N/64)` `index_select`, `~20 us` at 256k!).
         * Only the single trailing partial 64-token block (`seq_len % 64` tokens, `< 64` tokens!)
-          is read directly from its `<= 4` physical blocks in ``kv_cache`` (skipped during decode
-          whenever the trailing partial block is 100% inside the pinned recent tail so its `n_rem == 0`).
+          is read directly from its `<= 4` physical blocks in ``kv_cache``.
         """
         n_full_blk64 = seq_len // 64
         rem64 = 0 if (skip_partial_tail_block and n_full_blk64 > 0) else (seq_len % 64)
@@ -796,68 +878,112 @@ class PagedGlobalBlockSummaryCache:
         counts_list: list[torch.Tensor] = []
 
         if n_full_blk64 > 0:
-            n_full_pages = n_full_blk64 * 4
-            full_phys = req_blocks[:n_full_pages].long()
-            self._ensure_full_page_cmp16(kv_cache, full_phys, core)
-
-            # 1. Exact Block-64 [Max64, Min64, Avg64] -> AttnGate.w_k via fused bmm:
-            p_max = (
-                self.page_k_max.index_select(0, full_phys)
-                .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
-                .amax(dim=1)
-                .permute(1, 0, 2)
-                .float()
-            )  # [2, NB_full, 128]
-            p_min = (
-                self.page_k_min.index_select(0, full_phys)
-                .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
-                .amin(dim=1)
-                .permute(1, 0, 2)
-                .float()
-            )
-            p_avg = (
-                self.page_k_avg.index_select(0, full_phys)
-                .float()
-                .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
-                .mean(dim=1)
-                .permute(1, 0, 2)
-            )
-            phi_full = torch.cat([p_max, p_min, p_avg], dim=-1)  # [2, NB_full, 384]
-            wk_mat = w_k_f if w_k_f is not None else core.attn_gate.w_k.float()
-            kg_full = torch.bmm(phi_full, wk_mat).unsqueeze(0).to(torch.bfloat16)
-            parts_kg.append(kg_full)
-
-            # 2. Exact 4-page log-partition softmax merge -> k_cmp64, v_cmp64:
-            assert (
-                self.page_k_cmp16 is not None
-                and self.page_v_cmp16 is not None
-                and self.page_dma_lse16 is not None
-            )
-            lse4 = (
-                self.page_dma_lse16.index_select(0, full_phys)
-                .view(n_full_blk64, 4, self.num_kv_heads)
-                .permute(2, 0, 1)
-            )  # [2, NB_full, 4]
-            w4 = torch.softmax(lse4, dim=-1).unsqueeze(-1)  # [2, NB_full, 4, 1]
-            kc4 = (
-                self.page_k_cmp16.index_select(0, full_phys)
-                .float()
-                .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
-                .permute(2, 0, 1, 3)
-            )
-            vc4 = (
-                self.page_v_cmp16.index_select(0, full_phys)
-                .float()
-                .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
-                .permute(2, 0, 1, 3)
-            )
-            parts_kc.append((w4 * kc4).sum(dim=2).unsqueeze(0).to(torch.bfloat16))
-            parts_vc.append((w4 * vc4).sum(dim=2).unsqueeze(0).to(torch.bfloat16))
-            counts_list.append(
-                torch.full(
-                    (n_full_blk64,), 64, dtype=torch.int32, device=self.device
+            if (
+                use_cached_blk64
+                and self.blk64_k_gate is not None
+                and self.blk64_k_cmp is not None
+                and self.blk64_v_cmp is not None
+            ):
+                phys3 = req_blocks[3 : n_full_blk64 * 4 : 4].long()
+                parts_kg.append(
+                    self.blk64_k_gate.index_select(0, phys3).transpose(0, 1).unsqueeze(0)
                 )
-            )
+                parts_kc.append(
+                    self.blk64_k_cmp.index_select(0, phys3).transpose(0, 1).unsqueeze(0)
+                )
+                parts_vc.append(
+                    self.blk64_v_cmp.index_select(0, phys3).transpose(0, 1).unsqueeze(0)
+                )
+                counts_list.append(
+                    torch.full(
+                        (n_full_blk64,), 64, dtype=torch.int32, device=self.device
+                    )
+                )
+            else:
+                n_full_pages = n_full_blk64 * 4
+                full_phys = req_blocks[:n_full_pages].long()
+                self._ensure_full_page_cmp16(kv_cache, full_phys, core)
+
+                # 1. Exact Block-64 [Max64, Min64, Avg64] -> AttnGate.w_k via fused bmm:
+                p_max = (
+                    self.page_k_max.index_select(0, full_phys)
+                    .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
+                    .amax(dim=1)
+                    .permute(1, 0, 2)
+                    .float()
+                )  # [2, NB_full, 128]
+                p_min = (
+                    self.page_k_min.index_select(0, full_phys)
+                    .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
+                    .amin(dim=1)
+                    .permute(1, 0, 2)
+                    .float()
+                )
+                p_avg = (
+                    self.page_k_avg.index_select(0, full_phys)
+                    .float()
+                    .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
+                    .mean(dim=1)
+                    .permute(1, 0, 2)
+                )
+                phi_full = torch.cat([p_max, p_min, p_avg], dim=-1)  # [2, NB_full, 384]
+                wk_mat = w_k_f if w_k_f is not None else core.attn_gate.w_k.float()
+                kg_full = torch.bmm(phi_full, wk_mat).unsqueeze(0).to(torch.bfloat16)
+                parts_kg.append(kg_full)
+
+                # 2. Exact 4-page log-partition softmax merge -> k_cmp64, v_cmp64:
+                assert (
+                    self.page_k_cmp16 is not None
+                    and self.page_v_cmp16 is not None
+                    and self.page_dma_lse16 is not None
+                )
+                lse4 = (
+                    self.page_dma_lse16.index_select(0, full_phys)
+                    .view(n_full_blk64, 4, self.num_kv_heads)
+                    .permute(2, 0, 1)
+                )  # [2, NB_full, 4]
+                w4 = torch.softmax(lse4, dim=-1).unsqueeze(-1)  # [2, NB_full, 4, 1]
+                kc4 = (
+                    self.page_k_cmp16.index_select(0, full_phys)
+                    .float()
+                    .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
+                    .permute(2, 0, 1, 3)
+                )
+                vc4 = (
+                    self.page_v_cmp16.index_select(0, full_phys)
+                    .float()
+                    .view(n_full_blk64, 4, self.num_kv_heads, self.head_dim)
+                    .permute(2, 0, 1, 3)
+                )
+                kc_bf = (w4 * kc4).sum(dim=2).unsqueeze(0).to(torch.bfloat16)
+                vc_bf = (w4 * vc4).sum(dim=2).unsqueeze(0).to(torch.bfloat16)
+                parts_kc.append(kc_bf)
+                parts_vc.append(vc_bf)
+                counts_list.append(
+                    torch.full(
+                        (n_full_blk64,), 64, dtype=torch.int32, device=self.device
+                    )
+                )
+                # Populate phys3-keyed block64 cache so subsequent Triton decode always hits!
+                if (
+                    self.blk64_k_gate is not None
+                    and self.blk64_k_cmp is not None
+                    and self.blk64_v_cmp is not None
+                    and self.blk64_tag is not None
+                ):
+                    phys_g = full_phys.view(n_full_blk64, 4)
+                    p3 = phys_g[:, 3]
+                    self.blk64_k_gate.index_copy_(0, p3, kg_full[0].transpose(0, 1))
+                    self.blk64_k_cmp.index_copy_(0, p3, kc_bf[0].transpose(0, 1))
+                    self.blk64_v_cmp.index_copy_(0, p3, vc_bf[0].transpose(0, 1))
+                    tags_3 = (
+                        phys_g[:, :3]
+                        .to(torch.int32)
+                        .unsqueeze(1)
+                        .expand(n_full_blk64, self.num_kv_heads, 3)
+                        .contiguous()
+                    )
+                    self.blk64_tag.index_copy_(0, p3, tags_3)
 
         if rem64 > 0:
             tail_page_start = n_full_blk64 * 4
@@ -946,9 +1072,6 @@ class VLLMPagedGlobalSparseRunner:
         self._hnsar_fast: dict[int, dict[str, Any]] = {}
         self._cached_meta_ref: Any = None
         self._cached_meta_lists: tuple[list[int], list[int]] | None = None
-        self._fi_bsr_workspace: torch.Tensor | None = None
-        self._fi_bsr_wrapper: Any = None
-        self._fi_bsr_init_attempted: bool = False
         self._decode_scratch: StaticSparseDecodeScratch | None = None
 
         if self.config.mode == "hnsar":
@@ -977,8 +1100,10 @@ class VLLMPagedGlobalSparseRunner:
                 w_head = c.attn_gate.q_head_weights().detach().float().contiguous()
                 w_k_f = c.attn_gate.w_k.detach().float().contiguous()
                 g_scale = float(c.attn_gate.gate_scale)
+                w_q_f = c.attn_gate.w_q.detach().float().contiguous()
                 fpack: dict[str, Any] = {
-                    "w_q_32": c.attn_gate.w_q.detach().float().contiguous(),
+                    "w_q_32": w_q_f,
+                    "w_q_scaled_bf16": (g_scale * w_q_f).to(torch.bfloat16).contiguous(),
                     "w_k_f": w_k_f,
                     "w_k_scaled_t": (g_scale * w_k_f).transpose(1, 2).contiguous(),
                     "w_q_head_32": w_head,
@@ -1092,17 +1217,24 @@ class VLLMPagedGlobalSparseRunner:
         if existing is not None:
             req_b = max(req_b, existing.max_batch)
             req_blk = max(req_blk, existing.max_blocks)
-        cap_for_splits = (
-            int(self.config.budget_cap)
-            if self.config.budget_cap is not None
-            else int(self.config.fractional_hard_cap)
-        )
-        num_splits = 32 if cap_for_splits >= 4096 else 16
+        if self.config.budget_ratio is not None:
+            raw_cap = int(self.config.fractional_hard_cap)
+            if self.config.budget_cap is not None:
+                raw_cap = min(raw_cap, int(self.config.budget_cap))
+        else:
+            raw_cap = (
+                int(self.config.budget_cap)
+                if self.config.budget_cap is not None
+                else req_blk * 16
+            )
+        max_k_topk = max(1, min((raw_cap + 15) // 16, req_blk))
+        num_splits = 32 if raw_cap >= 4096 else 16
         existing = StaticSparseDecodeScratch(
             max_batch=req_b,
             max_blocks=req_blk,
+            max_k_topk=max_k_topk,
             num_splits=num_splits,
-            cmp_splits=64,
+            cmp_splits=32,
             need_hnsar=(self.config.mode == "hnsar"),
             device=device,
         )
@@ -1324,34 +1456,10 @@ class VLLMPagedGlobalSparseRunner:
             lse_grp.reshape(1, self.num_qo_heads),
         )
 
-    def _get_flashinfer_bsr_wrapper(self, device: torch.device) -> Any:
-        """Lazily initialize FlashInfer `64x64` BlockSparseAttentionWrapper on CUDA."""
-        if device.type != "cuda":
-            return None
-        if not self._fi_bsr_init_attempted:
-            self._fi_bsr_init_attempted = True
-            try:
-                import flashinfer
-
-                if hasattr(flashinfer, "BlockSparseAttentionWrapper"):
-                    self._fi_bsr_workspace = torch.empty(
-                        384 * 1024 * 1024, dtype=torch.uint8, device=device
-                    )
-                    self._fi_bsr_wrapper = flashinfer.BlockSparseAttentionWrapper(
-                        self._fi_bsr_workspace, backend="auto"
-                    )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "[muse_sparse] FlashInfer BSR init unavailable (%s); using PyTorch fallback.",
-                    exc,
-                )
-                self._fi_bsr_wrapper = None
-        return self._fi_bsr_wrapper
-
     @torch.no_grad()
     def _attend_block_sparse_prefill_from_paged_kv(
         self,
-        q_bhsd: torch.Tensor,
+        q_thd: torch.Tensor,
         k_pages: torch.Tensor,
         v_pages: torch.Tensor,
         req_blocks: torch.Tensor,
@@ -1359,106 +1467,38 @@ class VLLMPagedGlobalSparseRunner:
         seq_len: int,
         q_offset: int,
         qb_start: int,
-        k_seq_cached: torch.Tensor | None = None,
+        max_sel_kb: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Block-sparse `64x64` causal prefill via FlashInfer BSR (24x faster) with exact PyTorch fallback."""
-        _, h_q, q_len, dim = q_bhsd.shape
+        """Zero-copy Triton paged block-sparse `64x64` causal prefill returning `(u_thd, lse_th)`.
+
+        Handles ANY arbitrary `q_offset` (including APC `q_offset = 16`), ANY `q_len`, and ANY
+        `seq_len` directly in-place over `vLLM`'s physical KV pages on CUDA with zero KV gather
+        copy, zero FlashInfer BSR CPU plan(), and zero Python loop fallback.
+        """
+        if q_thd.is_cuda:
+            return run_triton_paged_block_sparse_prefill(
+                q_thd=q_thd,
+                k_pages=k_pages,
+                v_pages=v_pages,
+                req_blocks=req_blocks,
+                blk_mask_2kv=blk_mask_2kv,
+                seq_len=seq_len,
+                q_offset=q_offset,
+                qb_start=qb_start,
+                max_sel_kb=max_sel_kb,
+            )
+
+        # Pure CPU fallback (used only when unit tests run without CUDA):
+        q_len, h_q, dim = q_thd.shape
         blk = 64
         mb = blk_mask_2kv.shape[2]
-        device = q_bhsd.device
+        device = q_thd.device
         num_pages = (seq_len + 15) // 16
 
-        # Fast path: FlashInfer BlockSparseAttentionWrapper (64x64) for aligned full/chunked prefills
-        # (`cos > 0.999995`, ~24x faster than Python block loops on 16k..128k chunks!).
-        bsr = (
-            self._get_flashinfer_bsr_wrapper(device)
-            if (
-                device.type == "cuda"
-                and q_len >= blk
-                and (q_len % blk == 0)
-                and (seq_len % blk == 0)
-                and (q_offset == seq_len - q_len)
-                and (q_offset % blk == 0)
-            )
-            else None
-        )
-        if bsr is not None:
-            try:
-                phys = req_blocks[:num_pages].long()
-                if k_seq_cached is not None and k_seq_cached.shape[2] == seq_len:
-                    k_seq_2sd = k_seq_cached[0].to(torch.bfloat16).contiguous()
-                else:
-                    k_seq_2sd = (
-                        k_pages.index_select(0, phys)
-                        .permute(1, 0, 2, 3)
-                        .reshape(self.num_kv_heads, num_pages * 16, dim)[:, :seq_len, :]
-                        .to(torch.bfloat16)
-                        .contiguous()
-                    )
-                v_seq_2sd = (
-                    v_pages.index_select(0, phys)
-                    .permute(1, 0, 2, 3)
-                    .reshape(self.num_kv_heads, num_pages * 16, dim)[:, :seq_len, :]
-                    .to(torch.bfloat16)
-                    .contiguous()
-                )
-                u_out = torch.empty(
-                    (1, h_q, q_len, dim), dtype=q_bhsd.dtype, device=device
-                )
-                lse_out = torch.empty((1, h_q, q_len), dtype=torch.float32, device=device)
-                ln2 = math.log(2.0)
-                for g in range(self.num_kv_heads):
-                    mask_g = blk_mask_2kv[0, g]  # [mb, nb] bool
-                    counts = mask_g.sum(dim=-1, dtype=torch.int32)
-                    indptr = torch.zeros((mb + 1,), dtype=torch.int32, device=device)
-                    indptr[1:] = torch.cumsum(counts, dim=0)
-                    indices = (
-                        torch.nonzero(mask_g, as_tuple=False)[:, 1]
-                        .to(torch.int32)
-                        .contiguous()
-                    )
-                    bsr.plan(
-                        indptr=indptr,
-                        indices=indices,
-                        M=q_len,
-                        N=seq_len,
-                        R=blk,
-                        C=blk,
-                        num_qo_heads=self.gqa_group_size,
-                        num_kv_heads=1,
-                        head_dim=dim,
-                        causal=True,
-                        q_data_type=torch.bfloat16,
-                        kv_data_type=torch.bfloat16,
-                    )
-                    h0 = g * self.gqa_group_size
-                    h1 = h0 + self.gqa_group_size
-                    q_g = q_bhsd[0, h0:h1].to(torch.bfloat16).transpose(0, 1).contiguous()
-                    o_g, lse_g = bsr.run(
-                        q_g,
-                        k_seq_2sd[g].unsqueeze(1),
-                        v_seq_2sd[g].unsqueeze(1),
-                        return_lse=True,
-                    )
-                    u_out[0, h0:h1] = o_g.transpose(0, 1).to(q_bhsd.dtype)
-                    lse_out[0, h0:h1] = lse_g.transpose(0, 1).float() * ln2
-                return u_out, lse_out
-            except RuntimeError as exc:
-                logger.warning(
-                    "[muse_sparse] FlashInfer BSR fallback for q_len=%d seq_len=%d: %s",
-                    q_len,
-                    seq_len,
-                    exc,
-                )
+        u_out = torch.empty((q_len, h_q, dim), dtype=q_thd.dtype, device=device)
+        lse_out = torch.empty((q_len, h_q), dtype=torch.float32, device=device)
 
-        u_out = torch.empty(
-            (1, h_q, q_len, dim), dtype=q_bhsd.dtype, device=device
-        )
-        lse_out = torch.empty(
-            (1, h_q, q_len), dtype=torch.float32, device=device
-        )
-
-        q_bf16 = q_bhsd.to(torch.bfloat16).reshape(
+        q_bf16 = q_thd.to(torch.bfloat16).transpose(0, 1).reshape(
             self.num_kv_heads, self.gqa_group_size, q_len, dim
         )
         sub_p4 = torch.arange(4, device=device, dtype=torch.long).unsqueeze(0)
@@ -1484,7 +1524,6 @@ class VLLMPagedGlobalSparseRunner:
                 sel_phys = req_blocks.index_select(0, sel_pages).long()
                 np_sel = int(sel_pages.numel())
 
-                # Gather only selected pages for KV head g: [np_sel, 16, 128] -> [np_sel * 16, 128]
                 k_cat = (
                     k_pages.index_select(0, sel_phys)[:, g]
                     .to(torch.bfloat16)
@@ -1518,10 +1557,256 @@ class VLLMPagedGlobalSparseRunner:
 
                 h0 = g * self.gqa_group_size
                 h1 = h0 + self.gqa_group_size
-                u_out[0, h0:h1, loc0:loc1, :] = u_blk.to(q_bhsd.dtype)
-                lse_out[0, h0:h1, loc0:loc1] = row_lse
+                u_out[loc0:loc1, h0:h1, :] = u_blk.transpose(0, 1).to(q_thd.dtype)
+                lse_out[loc0:loc1, h0:h1] = row_lse.transpose(0, 1)
 
         return u_out, lse_out
+
+    @torch.no_grad()
+    def _score_hnsar_prefill_blocks_fast(
+        self,
+        q_thd: torch.Tensor,
+        gate_thd: torch.Tensor,
+        k_gate: torch.Tensor,
+        fpack: dict[str, Any],
+        q_offset: int,
+    ) -> torch.Tensor:
+        """Vectorized zero-loop AttnGate block-64 prefill scorer for arbitrary `q_offset` (`[1, 2, mb, nb]`)."""
+        q_len = int(q_thd.shape[0])
+        device = q_thd.device
+        blk = 64
+        qb_start = q_offset // blk
+        qb_end = (q_offset + q_len + blk - 1) // blk
+        mb = max(1, qb_end - qb_start)
+        nb = int(k_gate.shape[2])
+
+        pad_left = q_offset - qb_start * blk
+        pad_right = qb_end * blk - (q_offset + q_len)
+
+        qf = q_thd.float()  # [q_len, 32, 128]
+        tok_gamma = gate_thd.float().norm(p=2, dim=-1) * self.sm_scale  # [q_len, 32]
+        if pad_left > 0 or pad_right > 0:
+            qf = F.pad(qf, (0, 0, 0, 0, pad_left, pad_right))
+            tok_gamma = F.pad(tok_gamma, (0, 0, pad_left, pad_right))
+
+        counts = torch.full((mb,), float(blk), dtype=torch.float32, device=device)
+        if mb == 1:
+            counts[0] = float(max(1, q_len))
+        else:
+            if pad_left > 0:
+                counts[0] = float(max(1, blk - pad_left))
+            if pad_right > 0:
+                counts[-1] = float(max(1, blk - pad_right))
+
+        inv_counts = 1.0 / counts
+        q_blk = qf.view(mb, blk, self.num_qo_heads, self.head_dim).sum(
+            dim=1
+        ) * inv_counts.view(mb, 1, 1)  # [mb, 32, 128]
+        blk_gamma = tok_gamma.view(mb, blk, self.num_qo_heads).sum(
+            dim=1
+        ) * inv_counts.view(mb, 1)  # [mb, 32]
+
+        # [32, mb, 128] @ [32, 128, 64] -> [32, mb, 64] -> [2, 16 * mb, 64]
+        q_proj = (
+            torch.bmm(q_blk.transpose(0, 1), fpack["w_q_32"])
+            .view(self.num_kv_heads, self.gqa_group_size * mb, -1)
+        )
+        k_gf = k_gate[0].float()  # [2, nb, 64]
+        r_h = (
+            torch.bmm(q_proj, k_gf.transpose(1, 2))
+            .view(self.num_kv_heads, self.gqa_group_size, mb, nb)
+            * fpack["gate_scale"]
+        )
+        head_bias = torch.log(
+            fpack["w_q_head_grp"].unsqueeze(-1)
+            * blk_gamma.transpose(0, 1).view(self.num_kv_heads, self.gqa_group_size, mb)
+            + 1.0e-6
+        ).unsqueeze(-1)  # [2, 16, mb, 1]
+        return (r_h + head_bias).amax(dim=1).unsqueeze(0)  # [1, 2, mb, nb]
+
+    @torch.no_grad()
+    def _build_hnsar_prefill_mask_nosync(
+        self,
+        group_scores: torch.Tensor,
+        seq_len: int,
+        core: HNSARCore,
+        qb_start: int,
+    ) -> torch.Tensor:
+        """Zero-CPU-sync H-NSAR block-64 causal prefill mask matching `SeerAttentionRAttnGate.build_prefill_block_mask`."""
+        bsz, n_kv, mb, nb = group_scores.shape
+        device = group_scores.device
+        b_cap = self.config.budget_cap
+        b_rat = self.config.budget_ratio
+
+        seq_plan = compute_hnsar_budget_plan(
+            seq_len=seq_len,
+            budget_cap=b_cap,
+            budget_ratio=b_rat,
+            fractional_min_budget=self.config.fractional_min_budget,
+            fractional_hard_cap=self.config.fractional_hard_cap,
+            decode_granularity="block64_as_4x16",
+            fine16_candidate_multiplier=core.config.fine16_candidate_multiplier,
+            fine16_budget_threshold=self.config.fine16_budget_threshold,
+        )
+
+        q_idx = torch.arange(qb_start, qb_start + mb, device=device).view(mb, 1)
+        k_idx = torch.arange(nb, device=device).view(1, nb)
+        causal_2d = k_idx <= q_idx
+
+        if seq_plan.is_dense_passthrough:
+            return causal_2d.view(1, 1, mb, nb).expand(bsz, n_kv, mb, nb).contiguous()
+
+        sink_blks = (seq_plan.sink_tokens + 63) // 64
+        tail_blks = max(1, (seq_plan.tail_tokens + 63) // 64)
+        anchor_2d = causal_2d & (
+            (k_idx < sink_blks) | (k_idx >= (q_idx - tail_blks + 1))
+        )
+        mask_out = anchor_2d.view(1, 1, mb, nb).expand(bsz, n_kv, mb, nb).clone()
+
+        if seq_plan.slc_dyn_blocks64 <= 0:
+            return mask_out
+
+        cand_2d = causal_2d & (~anchor_2d)
+        masked_scores = group_scores.masked_fill(
+            ~cand_2d.view(1, 1, mb, nb), float("-inf")
+        )
+
+        dense_rows: list[int] = []
+        take_all_cand_rows: list[int] = []
+        rows_by_k: dict[int, list[int]] = {}
+
+        for r in range(mb):
+            qb_glob = qb_start + r
+            prefix_len = min(seq_len, (qb_glob + 1) * 64)
+            row_plan = compute_hnsar_budget_plan(
+                seq_len=prefix_len,
+                budget_cap=b_cap,
+                budget_ratio=b_rat,
+                fractional_min_budget=self.config.fractional_min_budget,
+                fractional_hard_cap=self.config.fractional_hard_cap,
+                decode_granularity="block64_as_4x16",
+                fine16_candidate_multiplier=core.config.fine16_candidate_multiplier,
+                fine16_budget_threshold=self.config.fine16_budget_threshold,
+            )
+            if row_plan.is_dense_passthrough:
+                dense_rows.append(r)
+                continue
+            # Pure Python candidate count (exact match to cand_2d[r].sum(), zero GPU sync!):
+            k_upper = min(nb, qb_glob + 1)
+            k_tail_start = qb_glob - tail_blks + 1
+            avail_cand = max(0, min(k_upper, k_tail_start) - sink_blks)
+            if avail_cand == 0:
+                continue
+            k_take = min(avail_cand, row_plan.slc_dyn_blocks64)
+            if k_take <= 0:
+                continue
+            if k_take >= avail_cand:
+                take_all_cand_rows.append(r)
+            else:
+                rows_by_k.setdefault(k_take, []).append(r)
+
+        if dense_rows:
+            d_t = torch.tensor(dense_rows, device=device, dtype=torch.long)
+            mask_out[:, :, d_t, :] = causal_2d[d_t].view(1, 1, -1, nb)
+
+        if take_all_cand_rows:
+            ta_t = torch.tensor(take_all_cand_rows, device=device, dtype=torch.long)
+            mask_out[:, :, ta_t, :] = mask_out[:, :, ta_t, :] | cand_2d[ta_t].view(
+                1, 1, -1, nb
+            )
+
+        for k_take, r_list in rows_by_k.items():
+            r_t = torch.tensor(r_list, device=device, dtype=torch.long)
+            topk_idx = torch.topk(
+                masked_scores[:, :, r_t, :], k=k_take, dim=-1
+            ).indices
+            sub = mask_out[:, :, r_t, :]
+            sub.scatter_(-1, topk_idx, True)
+            mask_out[:, :, r_t, :] = sub
+
+        return mask_out
+
+    @torch.no_grad()
+    def _build_tier1_prefill_mask_nosync(
+        self,
+        group_scores: torch.Tensor,
+        qb_start: int,
+        seq_len: int,
+    ) -> torch.Tensor:
+        """Zero-CPU-sync Quest-Calibrated / Quest-Free block-64 prefill mask."""
+        assert self.tier1_cfg is not None
+        if self.tier1_cfg.budget_ratio is not None:
+            return build_tier1_prefill_block_mask(
+                group_scores=group_scores,
+                qb_start=qb_start,
+                k_len=seq_len,
+                config=self.tier1_cfg,
+            )
+
+        bsz, h_kv, mb, nb = group_scores.shape
+        device = group_scores.device
+        b_cap = self.tier1_cfg.budget_cap
+        q_idx = torch.arange(qb_start, qb_start + mb, device=device).view(mb, 1)
+        k_idx = torch.arange(nb, device=device).view(1, nb)
+        causal_2d = k_idx <= q_idx
+
+        if b_cap is None or int(b_cap) >= seq_len:
+            return causal_2d.view(1, 1, mb, nb).expand(bsz, h_kv, mb, nb).contiguous()
+
+        ref_plan = compute_tier1_budget_plan(
+            seq_len=max(seq_len, int(b_cap) + 64),
+            budget_cap=b_cap,
+            budget_ratio=None,
+            fractional_min_budget=self.tier1_cfg.fractional_min_budget,
+            fractional_hard_cap=self.tier1_cfg.fractional_hard_cap,
+            stride_16k=self.tier1_cfg.xattention_stride_16k,
+            stride_sub16k=self.tier1_cfg.xattention_stride_sub16k,
+        )
+        max_kb_row = torch.clamp(q_idx + 1, max=nb)
+        dense_rows_m = ((q_idx + 1) * 64 <= int(b_cap)) | (
+            max_kb_row <= ref_plan.total_active_blocks64
+        )
+        sink_end = ref_plan.sink_blocks64
+        loc_start_row = torch.clamp(max_kb_row - ref_plan.local_blocks64, min=sink_end)
+        anchor_2d = causal_2d & (
+            dense_rows_m | (k_idx < sink_end) | (k_idx >= loc_start_row)
+        )
+        mask_out = anchor_2d.view(1, 1, mb, nb).expand(bsz, h_kv, mb, nb).clone()
+
+        k_dyn = ref_plan.dyn_blocks64
+        if k_dyn <= 0:
+            return mask_out
+
+        cand_2d = causal_2d & (~anchor_2d)
+        take_all_list: list[int] = []
+        topk_list: list[int] = []
+        for r in range(mb):
+            qb_g = qb_start + r
+            mk = min(nb, qb_g + 1)
+            if ((qb_g + 1) * 64 <= int(b_cap)) or (mk <= ref_plan.total_active_blocks64):
+                continue
+            ls = max(sink_end, mk - ref_plan.local_blocks64)
+            avail = max(0, ls - sink_end)
+            if 0 < avail <= k_dyn:
+                take_all_list.append(r)
+            elif avail > k_dyn:
+                topk_list.append(r)
+
+        if take_all_list:
+            ta_t = torch.tensor(take_all_list, device=device, dtype=torch.long)
+            mask_out[:, :, ta_t, :] = mask_out[:, :, ta_t, :] | cand_2d[ta_t].view(
+                1, 1, -1, nb
+            )
+        if topk_list:
+            tk_t = torch.tensor(topk_list, device=device, dtype=torch.long)
+            sub_scores = group_scores[:, :, tk_t, :].masked_fill(
+                ~cand_2d[tk_t].view(1, 1, -1, nb), float("-inf")
+            )
+            top_idx = torch.topk(sub_scores, k=k_dyn, dim=-1).indices
+            sub_mask = mask_out[:, :, tk_t, :]
+            sub_mask.scatter_(-1, top_idx, True)
+            mask_out[:, :, tk_t, :] = sub_mask
+        return mask_out
 
     @torch.no_grad()
     def _forward_single_request_dense_from_paged_kv(
@@ -2334,9 +2619,10 @@ class VLLMPagedGlobalSparseRunner:
         req_blocks: torch.Tensor,
         seq_len: int,
     ) -> tuple[torch.Tensor, int]:
-        """Execute `H-NSAR` chunked or full prefill directly over `vLLM` paged KV blocks."""
+        """Execute zero-copy Triton `H-NSAR` chunked or full prefill directly over `vLLM` paged KV blocks."""
         assert self.hnsar_cores is not None
         core: HNSARCore = self.hnsar_cores[str(layer_idx)]  # type: ignore[assignment]
+        fpack = self._hnsar_fast[layer_idx]
         k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
             kv_cache, head_dim=self.head_dim
         )
@@ -2344,8 +2630,7 @@ class VLLMPagedGlobalSparseRunner:
         q_len = int(q_thd.shape[0])
         q_offset = seq_len - q_len
         qb_start = q_offset // 64
-        q_bhsd = q_thd.transpose(0, 1).unsqueeze(0)  # [1, 32, q_len, 128]
-        gate_bhsd = gate_thd.transpose(0, 1).unsqueeze(0)
+        use_cuda = q_thd.is_cuda
 
         plan = compute_hnsar_budget_plan(
             seq_len=seq_len,
@@ -2364,41 +2649,54 @@ class VLLMPagedGlobalSparseRunner:
                 req_blocks=req_blocks,
                 seq_len=seq_len,
                 core=core,
+                w_k_f=fpack["w_k_f"],
+                use_cached_blk64=use_cuda,
             )
         )
-        group_scores, _ = core.attn_gate.score_prefill_blocks(
-            q_tilde_bhsd=q_bhsd,
-            k_gate_bgnd=k_gate,
-            gate_bhsd=gate_bhsd,
-            q_block_chunk=core.config.router_q_block_chunk,
+        group_scores = self._score_hnsar_prefill_blocks_fast(
+            q_thd=q_thd,
+            gate_thd=gate_thd,
+            k_gate=k_gate,
+            fpack=fpack,
             q_offset=q_offset,
         )
 
-        k_seq_cached: torch.Tensor | None = None
-        # Blend AttnGate + stride-8 XAttention on <= 40k horizons (verbatim needles / RULER);
-        # above 40k (64k..128k+), use O(N/64) learned AttnGate prefill for sub-linear TTFT scaling.
+        # Blend AttnGate + zero-copy paged stride-8 XAttention on <= 40k horizons (verbatim needles / RULER);
+        # above 40k (64k..256k), use O(N/64) learned AttnGate prefill for sub-linear TTFT scaling.
         if (
             plan.effective_budget <= int(self.config.fine16_budget_threshold)
             and seq_len <= 40960
         ):
-            num_pages = (seq_len + 15) // 16
-            k_seq_cached = (
-                k_pages.index_select(0, req_blocks[:num_pages].long())
-                .permute(1, 0, 2, 3)
-                .reshape(1, self.num_kv_heads, num_pages * 16, self.head_dim)[
-                    :, :, :seq_len, :
-                ]
-                .to(torch.bfloat16)
-            )
-            xattn_scores, _, _ = score_xattention_blocks(
-                q_tilde_bhsd=q_bhsd,
-                k_tilde_bhsd=k_seq_cached,
-                gate_bhsd=gate_bhsd,
-                q_head_weights=core.attn_gate.q_head_weights(),
-                q_offset=q_offset,
-                block_size=64,
-                stride=8,
-            )
+            if use_cuda:
+                xattn_scores, _, _ = run_triton_xattention_paged_scores(
+                    q_thd=q_thd,
+                    gate_thd=gate_thd,
+                    k_pages=k_pages,
+                    req_blocks=req_blocks,
+                    w_head_32=fpack["w_q_head_32"],
+                    q_offset=q_offset,
+                    seq_len=seq_len,
+                    stride=8,
+                )
+            else:
+                num_pages = (seq_len + 15) // 16
+                k_seq = (
+                    k_pages.index_select(0, req_blocks[:num_pages].long())
+                    .permute(1, 0, 2, 3)
+                    .reshape(1, self.num_kv_heads, num_pages * 16, self.head_dim)[
+                        :, :, :seq_len, :
+                    ]
+                    .to(torch.bfloat16)
+                )
+                xattn_scores, _, _ = score_xattention_blocks(
+                    q_tilde_bhsd=q_thd.transpose(0, 1).unsqueeze(0),
+                    k_tilde_bhsd=k_seq,
+                    gate_bhsd=gate_thd.transpose(0, 1).unsqueeze(0),
+                    q_head_weights=fpack["w_q_head_32"],
+                    q_offset=q_offset,
+                    block_size=64,
+                    stride=8,
+                )
             mb_s, nb_s = group_scores.shape[2], group_scores.shape[3]
             q_idx_s = torch.arange(
                 qb_start, qb_start + mb_s, device=q_thd.device
@@ -2417,17 +2715,17 @@ class VLLMPagedGlobalSparseRunner:
                 cand_mask_s, 0.5 * z_ag + 0.5 * z_xa, group_scores
             )
 
-        blk_mask_2kv = core.attn_gate.build_prefill_block_mask(
+        blk_mask_2kv = self._build_hnsar_prefill_mask_nosync(
             group_scores=group_scores,
             seq_len=seq_len,
-            config=core.config,
-            budget_cap=self.config.budget_cap,
-            budget_ratio=self.config.budget_ratio,
+            core=core,
             qb_start=qb_start,
         )
 
-        u_slc, lse_slc = self._attend_block_sparse_prefill_from_paged_kv(
-            q_bhsd=q_bhsd,
+        nb = int(blk_mask_2kv.shape[3])
+        max_sel_kb = min(nb, (plan.effective_budget + 63) // 64 + 4)
+        u_slc_thd, lse_slc_th = self._attend_block_sparse_prefill_from_paged_kv(
+            q_thd=q_thd,
             k_pages=k_pages,
             v_pages=v_pages,
             req_blocks=req_blocks,
@@ -2435,7 +2733,7 @@ class VLLMPagedGlobalSparseRunner:
             seq_len=seq_len,
             q_offset=q_offset,
             qb_start=qb_start,
-            k_seq_cached=k_seq_cached,
+            max_sel_kb=max_sel_kb,
         )
 
         k_cmp, v_cmp = core.cmp_branch.pool_dyadic_pyramid(
@@ -2453,34 +2751,43 @@ class VLLMPagedGlobalSparseRunner:
             qb_start=qb_start,
         )
         slc_cap_prefill = float(max(1, plan.anchor_tokens + plan.slc_dyn_tokens))
-        fusion_res = core.fusion.forward_prefill(
-            q_tilde_bhsd=q_bhsd,
-            gate_bhsd=gate_bhsd,
-            u_slc_bhsd=u_slc,
-            lse_slc_bhs=lse_slc,
-            k_cmp_bgnd=k_cmp,
-            v_cmp_bgnd=v_cmp,
-            n_rem_per_qblk_bgmn=n_rem_qblk,
-            base_block_size=64,
-            q_token_chunk=core.config.cmp_q_token_chunk,
-            out_dtype=q_thd.dtype,
-            q_offset=q_offset,
-            qb_start=qb_start,
-            slc_budget_tokens=slc_cap_prefill,
-        )
 
-        slc_tok_last = int(
-            (blk_mask_2kv[0, :, -1, :].to(torch.int32) * valid_counts64.unsqueeze(0))
-            .float()
-            .sum(dim=-1)
-            .mean()
-            .item()
-        )
-        cmp_last = int(
-            (n_rem_qblk[0, :, -1, :] > 0).float().sum(dim=-1).mean().item()
-        )
-        u_thd = fusion_res.u_fused.squeeze(0).transpose(0, 1).contiguous()
-        return u_thd, min(seq_len, slc_tok_last + cmp_last)
+        if use_cuda:
+            u_thd = run_triton_hnsar_prefill_cmp_fuse(
+                q_thd=q_thd,
+                gate_thd=gate_thd,
+                u_slc_thd=u_slc_thd,
+                lse_slc_th=lse_slc_th,
+                k_cmp_2nd=k_cmp[0],
+                v_cmp_2nd=v_cmp[0],
+                n_rem_2mn=n_rem_qblk[0],
+                hnsar_pack=fpack,
+                q_offset=q_offset,
+                qb_start=qb_start,
+                dyadic_level_m=plan.dyadic_level_m,
+                slc_budget_tokens=slc_cap_prefill,
+            )
+        else:
+            fusion_res = core.fusion.forward_prefill(
+                q_tilde_bhsd=q_thd.transpose(0, 1).unsqueeze(0),
+                gate_bhsd=gate_thd.transpose(0, 1).unsqueeze(0),
+                u_slc_bhsd=u_slc_thd.transpose(0, 1).unsqueeze(0),
+                lse_slc_bhs=lse_slc_th.transpose(0, 1).unsqueeze(0),
+                k_cmp_bgnd=k_cmp,
+                v_cmp_bgnd=v_cmp,
+                n_rem_per_qblk_bgmn=n_rem_qblk,
+                base_block_size=64,
+                q_token_chunk=core.config.cmp_q_token_chunk,
+                out_dtype=q_thd.dtype,
+                q_offset=q_offset,
+                qb_start=qb_start,
+                slc_budget_tokens=slc_cap_prefill,
+            )
+            u_thd = fusion_res.u_fused.squeeze(0).transpose(0, 1).contiguous()
+
+        # Zero-sync analytical active-KV accounting:
+        act_kv = min(seq_len, plan.max_total_active_tokens)
+        return u_thd, act_kv
 
     @torch.no_grad()
     def _forward_tier1_decode_request(
@@ -2788,8 +3095,6 @@ class VLLMPagedGlobalSparseRunner:
         )
         q_len = int(q_thd.shape[0])
         q_offset = seq_len - q_len
-        q_bhsd = q_thd.transpose(0, 1).unsqueeze(0)
-        gate_bhsd = gate_thd.transpose(0, 1).unsqueeze(0)
 
         plan = compute_tier1_budget_plan(
             seq_len=seq_len,
@@ -2809,37 +3114,53 @@ class VLLMPagedGlobalSparseRunner:
             else self._zeros_d32
         )
 
-        num_pages = (seq_len + 15) // 16
-        k_seq = (
-            k_pages.index_select(0, req_blocks[:num_pages].long())
-            .permute(1, 0, 2, 3)
-            .reshape(1, self.num_kv_heads, num_pages * 16, self.head_dim)[
-                :, :, :seq_len, :
-            ]
-            .to(torch.bfloat16)
-        )
         xa_stride = (
             max(int(plan.xattention_stride), 16)
             if seq_len >= 65536
             else int(plan.xattention_stride)
         )
-        group_scores, qb_start, _ = score_xattention_blocks(
-            q_tilde_bhsd=q_bhsd,
-            k_tilde_bhsd=k_seq,
-            gate_bhsd=gate_bhsd,
-            q_head_weights=w_lh,
-            q_offset=q_offset,
-            block_size=64,
-            stride=xa_stride,
-        )
-        blk_mask_2kv = build_tier1_prefill_block_mask(
+        if q_thd.is_cuda:
+            group_scores, qb_start, _ = run_triton_xattention_paged_scores(
+                q_thd=q_thd,
+                gate_thd=gate_thd,
+                k_pages=k_pages,
+                req_blocks=req_blocks,
+                w_head_32=w_lh,
+                q_offset=q_offset,
+                seq_len=seq_len,
+                stride=xa_stride,
+            )
+        else:
+            num_pages = (seq_len + 15) // 16
+            k_seq = (
+                k_pages.index_select(0, req_blocks[:num_pages].long())
+                .permute(1, 0, 2, 3)
+                .reshape(1, self.num_kv_heads, num_pages * 16, self.head_dim)[
+                    :, :, :seq_len, :
+                ]
+                .to(torch.bfloat16)
+            )
+            group_scores, qb_start, _ = score_xattention_blocks(
+                q_tilde_bhsd=q_thd.transpose(0, 1).unsqueeze(0),
+                k_tilde_bhsd=k_seq,
+                gate_bhsd=gate_thd.transpose(0, 1).unsqueeze(0),
+                q_head_weights=w_lh,
+                q_offset=q_offset,
+                block_size=64,
+                stride=xa_stride,
+            )
+
+        blk_mask_2kv = self._build_tier1_prefill_mask_nosync(
             group_scores=group_scores,
             qb_start=qb_start,
-            k_len=seq_len,
-            config=self.tier1_cfg,
+            seq_len=seq_len,
         )
-        u_slc, lse_slc = self._attend_block_sparse_prefill_from_paged_kv(
-            q_bhsd=q_bhsd,
+        nb = int(blk_mask_2kv.shape[3])
+        max_sel_kb = min(
+            nb, max(plan.total_active_blocks64, (plan.effective_budget + 63) // 64) + 4
+        )
+        u_slc_thd, lse_slc_th = self._attend_block_sparse_prefill_from_paged_kv(
+            q_thd=q_thd,
             k_pages=k_pages,
             v_pages=v_pages,
             req_blocks=req_blocks,
@@ -2847,19 +3168,17 @@ class VLLMPagedGlobalSparseRunner:
             seq_len=seq_len,
             q_offset=q_offset,
             qb_start=qb_start,
-            k_seq_cached=k_seq,
+            max_sel_kb=max_sel_kb,
         )
 
-        nb = blk_mask_2kv.shape[3]
-        b_idx = torch.arange(nb, device=q_thd.device, dtype=torch.int32)
-        valid_c64 = torch.clamp(seq_len - b_idx * 64, min=0, max=64)
         if self.tier1_cfg.calibrated:
+            b_idx = torch.arange(nb, device=q_thd.device, dtype=torch.int32)
+            valid_c64 = torch.clamp(seq_len - b_idx * 64, min=0, max=64)
             mb = blk_mask_2kv.shape[2]
             q_pos = torch.arange(
                 q_offset, q_offset + q_len, device=q_thd.device, dtype=torch.long
             )
             qb_rel = (q_pos // 64) - qb_start
-            # Exact causal unselected count per query token: completed unselected blocks strictly before qb_glob.
             q_glob_vec = torch.arange(
                 qb_start, qb_start + mb, device=q_thd.device
             ).view(1, mb, 1)
@@ -2868,25 +3187,27 @@ class VLLMPagedGlobalSparseRunner:
             rem_per_qblk = (
                 unselected_past.to(torch.int32) * valid_c64.view(1, 1, nb)
             ).sum(dim=-1)  # [2, mb]
-            n_rem_tok = rem_per_qblk.index_select(1, qb_rel).unsqueeze(0)  # [1, 2, q_len]
-            u_out, _ = apply_remainder_offset_scaling(
-                u_slc=u_slc,
-                lse_slc=lse_slc,
-                n_rem=n_rem_tok,
-                delta_lh=delta_lh,
-                scale_with_log_n_rem=self.tier1_cfg.remainder_scale_with_log_n_rem,
+            n_rem_tok = rem_per_qblk.index_select(1, qb_rel)  # [2, q_len]
+            n_rem_th = n_rem_tok.transpose(0, 1).repeat_interleave(
+                self.gqa_group_size, dim=1
+            ).float()  # [q_len, 32]
+            has_rem = n_rem_th > 0.0
+            if self.tier1_cfg.remainder_scale_with_log_n_rem:
+                l_rem_hat = delta_lh.view(1, self.num_qo_heads) + torch.log(
+                    n_rem_th.clamp_min(1.0)
+                )
+            else:
+                l_rem_hat = delta_lh.view(1, self.num_qo_heads)
+            keep_scale = torch.where(
+                has_rem,
+                torch.sigmoid(lse_slc_th - l_rem_hat),
+                torch.ones_like(lse_slc_th),
             )
+            u_out_thd = (u_slc_thd.float() * keep_scale.unsqueeze(-1)).to(q_thd.dtype)
         else:
-            u_out = u_slc
+            u_out_thd = u_slc_thd
 
-        act_last = int(
-            (blk_mask_2kv[0, :, -1, :].to(torch.int32) * valid_c64.unsqueeze(0))
-            .float()
-            .sum(dim=-1)
-            .mean()
-            .item()
-        )
-        return u_out.squeeze(0).transpose(0, 1).contiguous(), min(seq_len, act_last)
+        return u_out_thd, min(seq_len, plan.total_active_prefill_tokens)
 
     @staticmethod
     def _extract_paged_batch_geometry(
@@ -3052,34 +3373,7 @@ class VLLMPagedGlobalSparseRunner:
                 self.telemetry.sparse_decode_calls += 1
             return
 
-        # Always keep physical-block summaries fresh across short chunks & prefix-cached turns!
-        summary_cache.update_from_slot_mapping(
-            kv_cache, slot_mapping, num_actual_tokens=num_actual_tokens
-        )
-        if self.config.mode == "hnsar" and num_actual_tokens > 0:
-            assert self.hnsar_cores is not None
-            core_pf: HNSARCore = self.hnsar_cores[str(layer_idx)]  # type: ignore[assignment]
-            summary_cache.ensure_hnsar_cmp16_from_block_table(
-                kv_cache=kv_cache,
-                block_table=block_table,
-                seq_lens=seq_lens,
-                core=core_pf,
-            )
-
-        # 3. Fast zero-overhead native vLLM passthrough whenever all prefill sequences fit inside budget:
-        if num_actual_tokens <= 0 or self.config.is_dense_passthrough_for_len(
-            max_seq_len
-        ):
-            self.telemetry.dense_passthrough_calls += 1
-            attn_layer.impl.forward(
-                attn_layer, query, key, value, kv_cache, attn_metadata, output=output
-            )
-            return
-
-        # 3. Genuine sparse execution over vLLM's paged KV cache (`seq_len > effective_budget`):
-        k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
-            kv_cache, head_dim=self.head_dim
-        )
+        # Cache per-batch (query_start_loc, seq_lens) once across all 13 Global layers:
         if (
             layer_idx != GLOBAL_NOPE_LAYER_INDICES[0]
             and attn_metadata is self._cached_meta_ref
@@ -3092,6 +3386,58 @@ class VLLMPagedGlobalSparseRunner:
             self._cached_meta_ref = attn_metadata
             self._cached_meta_lists = (q_starts_cpu, s_lens_cpu)
         num_reqs = len(s_lens_cpu)
+
+        # Always keep physical-block + Block64 summaries fresh in O(chunk_tokens) via Triton on CUDA!
+        k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
+            kv_cache, head_dim=self.head_dim
+        )
+        if query.is_cuda and num_actual_tokens > 0:
+            fpack_pf = (
+                self._hnsar_fast[layer_idx] if self.config.mode == "hnsar" else None
+            )
+            max_bt_cols = int(block_table.shape[1])
+            for req_i in range(num_reqs):
+                q_len_i = int(q_starts_cpu[req_i + 1]) - int(q_starts_cpu[req_i])
+                s_len_i = int(s_lens_cpu[req_i])
+                if q_len_i <= 0 or s_len_i <= 0:
+                    continue
+                s_cap_i = min(s_len_i, max_bt_cols * 16)
+                q_off_i = max(0, s_cap_i - q_len_i)
+                triton_update_prefill_req_summaries(
+                    k_pages=k_pages,
+                    v_pages=v_pages,
+                    req_blocks=block_table[req_i],
+                    p_start=q_off_i // 16,
+                    seq_len=s_cap_i,
+                    summary_cache=summary_cache,
+                    hnsar_pack=fpack_pf,
+                    only_if_dirty=False,
+                )
+        else:
+            summary_cache.update_from_slot_mapping(
+                kv_cache, slot_mapping, num_actual_tokens=num_actual_tokens
+            )
+            if self.config.mode == "hnsar" and num_actual_tokens > 0:
+                assert self.hnsar_cores is not None
+                core_pf: HNSARCore = self.hnsar_cores[str(layer_idx)]  # type: ignore[assignment]
+                summary_cache.ensure_hnsar_cmp16_from_block_table(
+                    kv_cache=kv_cache,
+                    block_table=block_table,
+                    seq_lens=seq_lens,
+                    core=core_pf,
+                )
+
+        # 3. Fast zero-overhead native vLLM passthrough whenever all prefill sequences fit inside budget:
+        if num_actual_tokens <= 0 or self.config.is_dense_passthrough_for_len(
+            max_seq_len
+        ):
+            self.telemetry.dense_passthrough_calls += 1
+            attn_layer.impl.forward(
+                attn_layer, query, key, value, kv_cache, attn_metadata, output=output
+            )
+            return
+
+        # 4. Genuine sparse execution over vLLM's paged KV cache (`seq_len > effective_budget`):
 
         if output.shape[0] > num_actual_tokens:
             output[num_actual_tokens:].zero_()

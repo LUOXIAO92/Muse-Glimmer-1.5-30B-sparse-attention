@@ -1419,9 +1419,9 @@ def generate_head_to_head_benchmarks(
             zorder=5,
         )
 
-    # Shade long-context sparse decode crossover zone (>= 96k):
-    ax_dec.axvspan(6.0, 11.4, color="#FFFBEB", alpha=0.55, zorder=0)
-    ax_dec.axvline(6.0, color="#F59E0B", linestyle=":", linewidth=1.1, alpha=0.8, zorder=1)
+    # Shade long-context sparse decode crossover zone (>= 64k):
+    ax_dec.axvspan(5.0, 11.4, color="#FFFBEB", alpha=0.55, zorder=0)
+    ax_dec.axvline(5.0, color="#F59E0B", linestyle=":", linewidth=1.1, alpha=0.8, zorder=1)
 
     # Clean non-overlapping right-side endpoint values at 256k (x=11) on Panel B1:
     if "quest_calibrated_2048" in dec_series and "full_attn_nvfp4" in dec_series:
@@ -1430,12 +1430,14 @@ def generate_head_to_head_benchmarks(
         h8k_256 = dec_series.get("hnsar_8192", [0.0])[-1]
         full_256 = dec_series["full_attn_nvfp4"][-1]
         full_2k = dec_series["full_attn_nvfp4"][0]
-        pct_gain_256 = ((q2k_256 / full_256) - 1.0) * 100.0
+        pct_q2k = ((q2k_256 / full_256) - 1.0) * 100.0
+        pct_h4k = ((h4k_256 / full_256) - 1.0) * 100.0
+        pct_h8k = ((h8k_256 / full_256) - 1.0) * 100.0
 
         ax_dec.text(
             11.18,
             q2k_256 + 0.35,
-            f"{q2k_256:.1f} (+{pct_gain_256:.0f}%)",
+            f"{q2k_256:.1f} (+{pct_q2k:.0f}%)",
             fontsize=7.6,
             fontweight="bold",
             color=C_QUEST_FP4,
@@ -1444,11 +1446,21 @@ def generate_head_to_head_benchmarks(
         )
         ax_dec.text(
             11.18,
-            h4k_256 + 1.55,
-            f"{h4k_256:.1f} (4k)",
-            fontsize=7.2,
+            h4k_256 + 0.85,
+            f"{h4k_256:.1f} (+{pct_h4k:.0f}%, 4k)",
+            fontsize=7.1,
             fontweight="bold",
             color=C_HNSAR_FP4,
+            ha="left",
+            va="center",
+        )
+        ax_dec.text(
+            11.18,
+            h8k_256 - 0.95,
+            f"{h8k_256:.1f} (+{pct_h8k:.0f}%, 8k)",
+            fontsize=7.1,
+            fontweight="bold",
+            color=C_HNSAR_BF16,
             ha="left",
             va="center",
         )
@@ -1463,16 +1475,6 @@ def generate_head_to_head_benchmarks(
             va="center",
         )
         ax_dec.text(
-            11.18,
-            h8k_256 - 1.75,
-            f"{h8k_256:.1f} (8k)",
-            fontsize=7.2,
-            fontweight="bold",
-            color=C_HNSAR_BF16,
-            ha="left",
-            va="center",
-        )
-        ax_dec.text(
             0.0,
             full_2k + 1.15,
             f"{full_2k:.1f}",
@@ -1483,17 +1485,19 @@ def generate_head_to_head_benchmarks(
             va="bottom",
         )
 
-        # Callout badge highlighting batched crossover & 3.1x FULL CUDAGraph speedup:
+        # Callout badge highlighting batched crossover & 3.3x FULL CUDAGraph speedup:
         q_c4_96 = float(sweeps["quest_calibrated_2048"]["96k"]["c4"]["aggregate_decode_tok_per_s"])
+        h4_c4_96 = float(sweeps["hnsar_4096"]["96k"]["c4"]["aggregate_decode_tok_per_s"])
         h8_c4_96 = float(sweeps["hnsar_8192"]["96k"]["c4"]["aggregate_decode_tok_per_s"])
         f_c4_96 = float(sweeps["full_attn_nvfp4"]["96k"]["c4"]["aggregate_decode_tok_per_s"])
+        c4_gain = ((q_c4_96 / f_c4_96) - 1.0) * 100.0
         ax_dec.text(
             0.025,
-            0.07,
-            f"FULL CUDAGraphs: 3.1× faster than eager sparse (~18.7 tok/s)\n"
-            f"Batched 96k c=4: Quest {q_c4_96:.0f} · H-NSAR {h8_c4_96:.0f} vs Full {f_c4_96:.0f} tok/s",
+            0.06,
+            f"Fused 5-Kernel FULL CUDAGraphs: 3.3× faster than eager (~18.7 tok/s)\n"
+            f"Batched 96k c=4: Quest {q_c4_96:.0f} · H-NSAR {h4_c4_96:.0f}/{h8_c4_96:.0f} vs Full {f_c4_96:.0f} tok/s (+{c4_gain:.0f}%)",
             transform=ax_dec.transAxes,
-            fontsize=7.2,
+            fontsize=7.1,
             fontweight="bold",
             color=TEXT_DARK,
             ha="left",
@@ -1517,8 +1521,8 @@ def generate_head_to_head_benchmarks(
     ax_dec.set_xticks(x_h)
     ax_dec.set_xticklabels(horizons_12, fontsize=7.8)
     ax_dec.set_ylabel("Decode Speed (tok/s) ↑", fontsize=9.2)
-    ax_dec.set_xlim(-0.35, 13.05)
-    ax_dec.set_ylim(47.0, 74.0)
+    ax_dec.set_xlim(-0.35, 13.55)
+    ax_dec.set_ylim(49.0, 74.5)
     ax_dec.set_yticks([50, 55, 60, 65, 70])
     ax_dec.legend(
         loc="upper center",
@@ -1534,42 +1538,19 @@ def generate_head_to_head_benchmarks(
     )
 
     # ---------------- Panel B2 (Bottom-Right): 12-Point 2k -> 256k Cold Prefill TTFT (c=1, s) ----------------
+    # Shade long-context sparse prefill win zone (>= 64k, where all 3 sparse configs beat Full Attention):
+    ax_pf.axvspan(5.0, 11.4, color="#ECFDF5", alpha=0.55, zorder=0)
+    ax_pf.axvline(5.0, color="#10B981", linestyle=":", linewidth=1.1, alpha=0.8, zorder=1)
+
     if "full_attn_nvfp4" in pf_series and "hnsar_8192" in pf_series:
         full_pf_256 = pf_series["full_attn_nvfp4"][-1]
         h4_pf_256 = pf_series.get("hnsar_4096", [0.0])[-1]
         h8_pf_256 = pf_series["hnsar_8192"][-1]
         q2_pf_256 = pf_series.get("quest_calibrated_2048", [0.0])[-1]
+        sp_q2 = full_pf_256 / max(q2_pf_256, 1e-6)
+        sp_h8 = full_pf_256 / max(h8_pf_256, 1e-6)
+        sp_h4 = full_pf_256 / max(h4_pf_256, 1e-6)
 
-        ax_pf.text(
-            11.18,
-            q2_pf_256 + 4.5,
-            f"{q2_pf_256:.1f}s (2k)",
-            fontsize=7.2,
-            fontweight="bold",
-            color=C_QUEST_FP4,
-            ha="left",
-            va="center",
-        )
-        ax_pf.text(
-            11.18,
-            h8_pf_256 - 2.0,
-            f"{h8_pf_256:.1f}s (8k)",
-            fontsize=7.2,
-            fontweight="bold",
-            color=C_HNSAR_BF16,
-            ha="left",
-            va="center",
-        )
-        ax_pf.text(
-            11.18,
-            h4_pf_256 - 8.5,
-            f"{h4_pf_256:.1f}s (4k)",
-            fontsize=7.2,
-            fontweight="bold",
-            color=C_HNSAR_FP4,
-            ha="left",
-            va="center",
-        )
         ax_pf.text(
             11.18,
             full_pf_256,
@@ -1580,22 +1561,52 @@ def generate_head_to_head_benchmarks(
             ha="left",
             va="center",
         )
+        ax_pf.text(
+            11.18,
+            q2_pf_256 + 6.2,
+            f"{q2_pf_256:.1f}s ({sp_q2:.2f}×, 2k)",
+            fontsize=7.1,
+            fontweight="bold",
+            color=C_QUEST_FP4,
+            ha="left",
+            va="center",
+        )
+        ax_pf.text(
+            11.18,
+            h8_pf_256 - 0.2,
+            f"{h8_pf_256:.1f}s ({sp_h8:.2f}×, 8k)",
+            fontsize=7.1,
+            fontweight="bold",
+            color=C_HNSAR_BF16,
+            ha="left",
+            va="center",
+        )
+        ax_pf.text(
+            11.18,
+            h4_pf_256 - 6.0,
+            f"{h4_pf_256:.1f}s ({sp_h4:.2f}×, 4k)",
+            fontsize=7.1,
+            fontweight="bold",
+            color=C_HNSAR_FP4,
+            ha="left",
+            va="center",
+        )
 
     ax_pf.text(
         0.025,
-        0.86,
-        "Sparse Prefill: Flat O(N) ~2.3–2.5k tok/s (32k → 256k)\n"
-        "Dense Full Attn: 10.9k (4k) → 3.85k tok/s (256k, quadratic)",
+        0.92,
+        "Zero-Copy Triton Prefill: Flat O(N) ~8.6–9.0k tok/s (2.23–2.33× faster @ 256k)\n"
+        "Dense Full Attn: 10.9k (4k) → 3.85k tok/s (256k, quadratic climb)",
         transform=ax_pf.transAxes,
-        fontsize=7.3,
+        fontsize=7.2,
         fontweight="bold",
-        color=TEXT_MUTED,
+        color=TEXT_DARK,
         ha="left",
         va="top",
         bbox={
             "boxstyle": "round,pad=0.26,rounding_size=0.14",
             "facecolor": "#FFFFFF",
-            "edgecolor": SPINE_COLOR,
+            "edgecolor": "#10B981",
             "linewidth": 0.95,
             "alpha": 0.95,
         },
@@ -1612,9 +1623,9 @@ def generate_head_to_head_benchmarks(
     ax_pf.set_xticklabels(horizons_12, fontsize=7.8)
     ax_pf.set_xlabel("Context Horizon (12-Point Grid: ×2 to 64k, +32k Steps to 256k)", fontsize=8.8, labelpad=6)
     ax_pf.set_ylabel("Cold Prefill TTFT (s) ↓", fontsize=9.2)
-    ax_pf.set_xlim(-0.35, 13.05)
-    ax_pf.set_ylim(0.0, 128.0)
-    ax_pf.set_yticks([0, 30, 60, 90, 120])
+    ax_pf.set_xlim(-0.35, 13.55)
+    ax_pf.set_ylim(0.0, 78.0)
+    ax_pf.set_yticks([0, 15, 30, 45, 60, 75])
 
     fig.subplots_adjust(left=0.048, right=0.985, top=0.858, bottom=0.135)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -95,17 +95,17 @@ Full per-subtask tables (13-task `RULER`, `IFEval` strict/loose, `AIME 2025` & `
 | **`MMMU`** *(val, 30 subjects)* | `150` | `81.33%` | **`83.33%`** | `-2.00%` | `0.0%` |
 | **`MathVista`** *(5 tasks)* | `100` | `78.00%` | **`79.00%`** | `-1.00%` | `0.0%` |
 
-### 4.2 Live Multimodal `vLLM` `FULL CUDAGraph` Streaming Decode Speed (`2k → 256k`, 4 Configs, 1× 32 GB GPU)
+### 4.2 Live Multimodal `vLLM` Zero-Copy Prefill & `FULL CUDAGraph` Decode Speed (`2k → 256k`, 4 Configs, 1× 32 GB GPU)
 
-All 4 configurations verified `Capturing CUDA graphs (FULL): 100%` across all 52 layers (`LANGUAGE_MODEL_ONLY=0`, `MAX_MODEL_LEN=266240`, `GPU_MEMORY_UTILIZATION=0.92`).
+All 4 configurations verified `Capturing CUDA graphs (FULL): 100%` across all 52 layers (`LANGUAGE_MODEL_ONLY=0`, `MAX_MODEL_LEN=266240`, `GPU_MEMORY_UTILIZATION=0.92`, zero-copy Triton paged block-sparse Flash-Prefill + fused 5-kernel `Block64`-cached decode).
 
-| Context Horizon | `Full Attention NVFP4` (`c=1`) | `H-NSAR @ 8,192` (`c=1`) | `H-NSAR @ 4,096` (`c=1`) | `Quest-Calibrated @ 2,048` (`c=1`) | Batched Highlight (`Agg tok/s`) |
+| Context Horizon | `Full Attention NVFP4` (`c=1` Dec / TTFT) | `H-NSAR @ 8,192` (`c=1` Dec / TTFT) | `H-NSAR @ 4,096` (`c=1` Dec / TTFT) | `Quest-Calibrated @ 2,048` (`c=1` Dec / TTFT) | Batched Decode Highlight (`Agg tok/s`) |
 | :---: | ---: | ---: | ---: | ---: | :--- |
-| **`2k`** (`2,128` tok) | **`66.31 tok/s`** | `62.57 tok/s` | `62.72 tok/s` | `63.38 tok/s` | `c=8`: Full `444.1` · Quest `422.5` · H-NSAR `419.0` |
-| **`16k`** (`16,292` tok) | **`65.79 tok/s`** | `58.60 tok/s` | `59.37 tok/s` | `63.22 tok/s` | `c=8`: **Quest `421.2`** > Full `417.7` · H-NSAR `389.7–394.2` |
-| **`32k`** (`32,555` tok) | **`65.14 tok/s`** | `58.55 tok/s` | `59.17 tok/s` | `62.92 tok/s` | `c=8`: **Quest `415.8` (`+4.6%`)** > Full `397.4` · H-NSAR `382.8–385.7` |
-| **`64k`** (`65,139` tok) | **`63.46 tok/s`** | `58.39 tok/s` | `58.97 tok/s` | `63.03 tok/s` | `c=4`: **Quest `242.6` (`+6.9%`)** > Full `227.0` · H-NSAR `224.6–226.3` |
-| **`96k`** (`97,724` tok) | `62.45 tok/s` | `57.84 tok/s` | `58.38 tok/s` | **`62.47 tok/s`** | `c=4`: **All 3 beat Full** (`241.2` / `219.8` / `219.1` vs `212.6`) |
-| **`128k`** (`130,305` tok) | `60.70 tok/s` | `57.64 tok/s` | `58.15 tok/s` | **`62.45 tok/s` (`+2.9%`)** | `c=2`: **Quest `121.3` (`+7.4%`)** · **H-NSAR 4k `113.7`** > Full `113.0` |
-| **`192k`** (`195,417` tok) | `58.67 tok/s` | `56.58 tok/s` | `57.10 tok/s` | **`62.24 tok/s` (`+6.1%`)** | Single-stream `266k` multimodal context |
-| **`256k`** (`260,585` tok) | `56.20 tok/s` | `56.01 tok/s` | **`56.56 tok/s`** | **`61.79 tok/s` (`+10.0%`)** | `Quest` drops only `0.4 ms/tok` across `2k → 256k` (`128×` context) |
+| **`2k`** (`2,129` tok) | `66.31 tok/s` / `0.20 s` | `65.77 tok/s` / **`0.19 s`** | `65.65 tok/s` / **`0.19 s`** | `65.16 tok/s` / `0.65 s` | `c=8`: Full `444.1` · H-NSAR 4k `434.6` · Quest `434.6` |
+| **`16k`** (`16,290` tok) | `65.79 tok/s` / `1.65 s` | `62.64 tok/s` / `1.78 s` | `63.25 tok/s` / `1.80 s` | `65.05 tok/s` / **`1.65 s`** | `c=8`: **Quest `434.3` (`+4.0%`)** · **H-NSAR 4k `420.9`** > Full `417.7` |
+| **`32k`** (`32,559` tok) | `65.14 tok/s` / `3.63 s` | `62.58 tok/s` / `3.74 s` | `63.35 tok/s` / `3.66 s` | `65.06 tok/s` / **`3.42 s`** | `c=8`: **All 3 beat Full** (`429.3` / `418.9` / `411.2` vs `397.4`) |
+| **`64k`** (`65,140` tok) | `63.46 tok/s` / `8.64 s` | `62.35 tok/s` / **`7.68 s`** | `62.95 tok/s` / **`7.43 s`** | **`64.58 tok/s`** / **`7.21 s`** | `c=4`: **All 3 beat Full** (`250.5` / `247.0` / `245.1` vs `227.0`, **`+10.4%`**) |
+| **`96k`** (`97,727` tok) | `62.45 tok/s` / `15.10 s` | `62.04 tok/s` / **`11.67 s`** | **`62.77 tok/s`** / **`12.13 s`** | **`64.57 tok/s`** / **`10.60 s`** | `c=4`: **All 3 beat Full** (`248.9` / `242.2` / `240.6` vs `212.6`, **`+17.0%`**) |
+| **`128k`** (`130,309` tok) | `60.70 tok/s` / `22.75 s` | **`61.81 tok/s`** / **`15.29 s`** | **`62.43 tok/s`** / **`14.39 s`** | **`64.27 tok/s`** / **`14.40 s`** | `c=2`: **All 3 beat Full** (`124.9` / `123.0` / `122.0` vs `113.0`, **`+10.5%`**) |
+| **`192k`** (`195,418` tok) | `58.67 tok/s` / `42.69 s` | **`60.49 tok/s`** / **`23.68 s`** | **`61.44 tok/s`** / **`22.05 s`** | **`63.66 tok/s`** / **`22.30 s`** | All 3 beat Full on **both** decode (`+3.1%–8.5%`) & TTFT (`1.80×–1.94×`) |
+| **`256k`** (`260,586` tok) | `56.20 tok/s` / `67.69 s` | **`60.71 tok/s` (`+8.0%`)** / **`29.98 s` (`2.26×`)** | **`60.76 tok/s` (`+8.1%`)** / **`29.06 s` (`2.33×`)** | **`63.10 tok/s` (`+12.3%`)** / **`30.37 s` (`2.23×`)** | All 3 beat Full on **both** decode (`+8.0%–12.3%`) & TTFT (`2.23×–2.33×`) |

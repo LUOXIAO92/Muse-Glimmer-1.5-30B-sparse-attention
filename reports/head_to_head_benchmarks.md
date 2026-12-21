@@ -5,7 +5,7 @@ This report documents the empirical end-to-end accuracy, `SM120` `NVFP4` linear 
 - **Machine-Readable Metrics Snapshot**: [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json)
 - **Visual Summary Chart (`220 DPI`)**: [`../assets/head_to_head_benchmarks.png`](../assets/head_to_head_benchmarks.png)
 - **Benchmark Harness**: [`../scripts/run_head_to_head_benchmarks.py`](../scripts/run_head_to_head_benchmarks.py)
-- **Zero-Sync `FULL CUDAGraph` Triton Decode Kernels**: [`../src/muse_sparse/serving/triton_sparse_decode.py`](../src/muse_sparse/serving/triton_sparse_decode.py) & [`../src/muse_sparse/serving/vllm_plugin.py`](../src/muse_sparse/serving/vllm_plugin.py)
+- **Zero-Copy Triton Prefill & Fused `Block64` `FULL CUDAGraph` Decode Kernels**: [`../src/muse_sparse/serving/triton_sparse_prefill.py`](../src/muse_sparse/serving/triton_sparse_prefill.py), [`../src/muse_sparse/serving/triton_sparse_decode.py`](../src/muse_sparse/serving/triton_sparse_decode.py) & [`../src/muse_sparse/serving/vllm_plugin.py`](../src/muse_sparse/serving/vllm_plugin.py)
 - **Pareto & `1M`-Token Micro-Benchmarks + Env Reference**: [`./benchmarks_and_configuration.md`](./benchmarks_and_configuration.md)
 
 ![Head-to-Head Benchmarks and 2k-to-256k FULL CUDAGraph Streaming Speed](../assets/head_to_head_benchmarks.png)
@@ -101,16 +101,17 @@ Both `RULER 16k` (`16,728` avg prompt tokens, `2×` Global KV reduction) and `RU
 
 ## 5. `FULL CUDAGraph` Zero-Sync Sparse Decode & `SM120` `NVFP4` vs. `Marlin W4A16` Backend Audit
 
-### 5.1 Eliminating the `~38 ms/tok` Eager + Sync Bubble via Static-Shape Triton `FULL CUDAGraphs`
+### 5.1 Zero-Copy Triton Paged Sparse Prefill & Fused 5-Kernel `Block64`-Cached `FULL CUDAGraph` Decode
 
-Previously, `vllm_plugin.py` downgraded `CUDAGraphMode.FULL_AND_PIECEWISE` to `PIECEWISE`, breaking the 52-layer forward pass into 27 graph fragments plus 13 eager Python calls per decoded token (`~450` small ops + `.cpu().tolist()` / `.item()` host syncs, limiting single-stream decode to `18.5–19.8 tok/s` = `50.5–54.2 ms/tok`).
+To beat `Full Attention NVFP4` on **both** live `vLLM` **Cold Prefill `TTFT (s)` ↓** and **Single-Stream `FULL CUDAGraph` Decode `tok/s` ↑** across `2k → 256k` with zero short-context tax, we engineered two complementary Triton subsystems in [`../src/muse_sparse/serving/triton_sparse_prefill.py`](../src/muse_sparse/serving/triton_sparse_prefill.py), [`../src/muse_sparse/serving/triton_sparse_decode.py`](../src/muse_sparse/serving/triton_sparse_decode.py), and [`../src/muse_sparse/serving/vllm_plugin.py`](../src/muse_sparse/serving/vllm_plugin.py), capturing all 52 layers (including all 13 Global NoPE sparse layers) inside `vLLM V1` **`Capturing CUDA graphs (FULL): 100%`** (`[1, 2, 4, 8, 16]`):
 
-In [`../src/muse_sparse/serving/triton_sparse_decode.py`](../src/muse_sparse/serving/triton_sparse_decode.py) and [`../src/muse_sparse/serving/vllm_plugin.py`](../src/muse_sparse/serving/vllm_plugin.py), we restored **`FULL_AND_PIECEWISE`** CUDAGraph capture across all 52 layers (including all 13 Global NoPE sparse layers, verified via `Capturing CUDA graphs (FULL): 100%` for request batch sizes `[1, 2, 4, 8, 16]`):
-
-1. **Zero Host-Device Synchronizations**: Eliminated every `.item()`, `.cpu()`, `.tolist()`, `torch.nonzero`, dynamic boolean mask, and Python `max_seq_len` branch on pure decode.
-2. **In-Place `O(1)` Triton Slot Summary + `cmp16` Update**: Reads `slot_mapping[b]` and `seq_lens[b]` directly on GPU (safely no-oping on negative CUDAGraph padding slots `slot < 0`), updating `page_k_min`/`page_k_max`/`page_k_avg` and quadrant-exact DMA-weighted `cmp16` summaries on completed pages (`tok_off == 15`).
-3. **Unified Dense & Sparse Execution Inside One Captured Graph**: Direct-`block_table` Triton router scoring (`Quest P=16` + fused `AttnGate B=64` with instant early exit for `logical_page >= ceil(seq_len / 16)` or `seq_len <= budget`) + static `torch.topk(..., k=budget // 16)` + Zero-Copy Split-K Paged Sparse GQA Flash-Decode + Vectorized TensorCore Split-K Disjoint `cmp` Online-LSE Merge. Whenever `seq_len <= budget`, all valid pages are selected with `n_rem == 0`, producing **bit-exact Full Dense Attention (`cos > 0.99999`)** inside the exact same captured `FULL` CUDAGraph (`test_07_full_cudagraph_capture_and_mutated_replay_parity` verifies `cos >= 0.99999` across `hnsar`, `quest_calibrated`, and `quest_free`).
-4. **Result**: Single-stream `H-NSAR @ 8,192` decode jumped **`3.1×`** from `18.7 tok/s` to **`58.6 tok/s` (`16k`) / `57.6 tok/s` (`128k`) / `56.0 tok/s` (`256k`)**, while batched decode jumped **`3.8×–4.3×`** to **`419.0 tok/s` (`2k c=8`) / `389.7 tok/s` (`16k c=8`) / `382.8 tok/s` (`32k c=8`)**!
+1. **Zero-Copy Triton Paged Block-Sparse Flash-Prefill & `O(chunk)` Summary Pipeline (`3.63×–3.72×` Faster Prefill, `2.23×–2.33×` Faster Than `Full Attention` at `256k`)**:
+   - **Arbitrary-Offset Zero-Copy Paged Flash-Prefill (`_triton_paged_block_sparse_prefill_kernel`)**: Replaces contiguous KV gathering + `FlashInfer BSR` CPU `plan()` (which also fell back to a Python loop whenever `vLLM` prefix caching shifted `q_offset % 64 == 16`) with a GQA-packed (`16Q:1KV`, `TOKENS_PER_CTA=4`, `BLOCK_N=64`) BF16 TensorCore Triton kernel reading **only** selected physical `16`-token pages directly from `vLLM`'s `k_pages`/`v_pages` via `req_blocks`, paired with zero-sync GPU mask compaction (`_triton_compact_block_mask_kernel`). Handles any `q_offset`, `q_len`, and `seq_len` with zero KV gather copies and zero CPU syncs.
+   - **Zero-Copy Paged Strided XAttention & Fused `cmp` Online-LSE Prefill**: Computes strided antidiagonal XAttention scores (`1/stride` keys read directly from `k_pages`) and fuses `H-NSAR` `cmp` Flash-Prefill + Convex Online-LSE merging in a single Triton kernel (`_triton_hnsar_prefill_cmp_fuse_kernel`, eliminating `~268 MB` FP32 intermediates).
+   - **`O(chunk)` Incremental Summary + `phys3`-Keyed `Block64` Cache**: Updates `page_k_min`/`page_k_max`, `BF16` `page_k_avg`, quadrant-aware `cmp16`, and `phys3`-keyed `BF16` `block64` summaries (`blk64_k_gate [num_blocks, 2, 64]` = `4 B/tok`, `blk64_k_cmp`/`blk64_v_cmp [num_blocks, 2, 128]` = `16 B/tok`, validated via per-KV-head `(phys0, phys1, phys2)` tags for prefix-tree safety) strictly on newly touched chunk pages (`O(chunk_tokens)` instead of `O(seq_len)`).
+2. **Fused `<= 5`-Kernel `Block64`-Cached Active-Range Radix Top-K `FULL CUDAGraph` Decode (`3.3×` Faster Than Eager Sparse, Zero Short-Context Tax, `+8.0%–12.3%` Faster Than `Full Attention` at `256k`)**:
+   - **Zero-Tax Dense Exit & Active-Range 256-Bin 3-Pass 24-Bit Radix Top-K (`_triton_active_range_zscore_and_topk_kernel`)**: Replaces `torch.topk(16640, sorted=True)` (`~65` CUDA launches/tok across 13 layers, even at `2k`) with a single-CTA `(B, 2)` Triton selector that returns in `< 1 µs` when `seq_len <= budget` (restoring `65.2–65.8 tok/s` at `2k`, within `0.8%` of `Full Attention NVFP4`'s `66.3 tok/s`) and scans strictly `[sink_p, mid_end)` with numerically exact L2-resident centered z-score normalization when sparse.
+   - **4×–16× Lower Summary HBM Traffic & Super-Grid Kernel Fusion**: Reads cached `phys3`-keyed `BF16` `blk64_k_gate` (`4 B/tok`) in the router scorer and `blk64_k_cmp`/`blk64_v_cmp` (`16 B/tok`) in parallel with `slc` Split-K decode inside a single super-grid launch (`_triton_paged_sparse_gqa_and_cmp_splitk_kernel`), followed by 32-CTA per-Q-head fused Split-K combine + Online-LSE merge (`<= 5` Triton launches/layer total). Verified `cos >= 0.9999` across `hnsar`, `quest_calibrated`, and `quest_free` for both unaligned `q_offset = 16` chunked prefill (`test_08`) and mutated-replay `FULL CUDAGraph` decode (`test_07`).
 
 ### 5.2 `SM120` Blackwell `NVFP4` (`W4A4`) vs. `Marlin W4A16` GEMM Backend Audit (`vLLM 0.35.0rc1`)
 
@@ -137,24 +138,24 @@ During server startup on Blackwell `sm_120`, `vLLM 0.35.0rc1` prints a warning f
 
 ## 6. Live Multimodal `vLLM` 12-Point `2k → 256k` `FULL CUDAGraph` Streaming Speed Sweep (All 4 Configurations)
 
-Measured end-to-end over OpenAI SSE `stream=True` (`/v1/chat/completions`) inside the identical multimodal `vLLM` Docker image (`LANGUAGE_MODEL_ONLY=0`, `MAX_MODEL_LEN=266240`, `GPU_MEMORY_UTILIZATION=0.92`, single `32 GB` Blackwell GPU) with unique per-request token-0 nonces enforcing **100% cold prefill**. All 4 servers verified `Capturing CUDA graphs (FULL): 100%` (`[1, 2, 4, 8, 16]`). Allocated GPU KV cache capacity: `610,908` tokens (`Full Attention NVFP4`), `568,776` tokens (`Quest-Calibrated @ 2,048`), and `446,211` tokens (`H-NSAR @ 8,192` & `4,096`).
+Measured end-to-end over OpenAI SSE `stream=True` (`/v1/chat/completions`) inside the identical multimodal `vLLM` Docker image (`LANGUAGE_MODEL_ONLY=0`, `MAX_MODEL_LEN=266240`, `GPU_MEMORY_UTILIZATION=0.92`, single `32 GB` Blackwell GPU) with unique per-request token-0 nonces enforcing **100% cold prefill**. All 4 servers verified `Capturing CUDA graphs (FULL): 100%` (`[1, 2, 4, 8, 16]`). Allocated GPU KV cache capacity: `610,908` tokens (`Full Attention NVFP4`), `568,776` tokens (`Quest-Calibrated @ 2,048`), and `409,825` tokens (`H-NSAR @ 8,192` & `4,096`, with `phys3`-keyed `BF16` `Block64` caches).
 
 ### 6.1 Single-Stream (`c = 1`) Pure Decode Throughput (`tok/s` ↑ & `TPOT ms/tok` ↓) Across `2k → 256k`
 
 | Horizon | Avg Prompt Tokens | `Full Attention NVFP4` | `H-NSAR @ 8,192` *(Default)* | `H-NSAR @ 4,096` | `Quest-Calibrated @ 2,048` | Best Sparse vs. `Full` |
 | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`2k`** | `2,128` | **`66.31 tok/s`** (`15.1 ms`) | `62.57 tok/s` (`16.0 ms`) | `62.72 tok/s` (`15.9 ms`) | `63.38 tok/s` (`15.8 ms`) | `0.96×` |
-| **`4k`** | `4,169` | **`66.30 tok/s`** (`15.1 ms`) | `62.38 tok/s` (`16.0 ms`) | `59.39 tok/s` (`16.8 ms`) | `63.20 tok/s` (`15.8 ms`) | `0.95×` |
-| **`8k`** | `8,248` | **`66.12 tok/s`** (`15.1 ms`) | `58.74 tok/s` (`17.0 ms`) | `59.37 tok/s` (`16.8 ms`) | `63.03 tok/s` (`15.9 ms`) | `0.95×` |
-| **`16k`** | `16,292` | **`65.79 tok/s`** (`15.2 ms`) | `58.60 tok/s` (`17.1 ms`) | `59.37 tok/s` (`16.8 ms`) | `63.22 tok/s` (`15.8 ms`) | `0.96×` |
-| **`32k`** | `32,555` | **`65.14 tok/s`** (`15.3 ms`) | `58.55 tok/s` (`17.1 ms`) | `59.17 tok/s` (`16.9 ms`) | `62.92 tok/s` (`15.9 ms`) | `0.97×` |
-| **`64k`** | `65,139` | **`63.46 tok/s`** (`15.8 ms`) | `58.39 tok/s` (`17.1 ms`) | `58.97 tok/s` (`17.0 ms`) | `63.03 tok/s` (`15.9 ms`) | `0.99×` |
-| **`96k`** | `97,724` | `62.45 tok/s` (`16.0 ms`) | `57.84 tok/s` (`17.3 ms`) | `58.38 tok/s` (`17.1 ms`) | **`62.47 tok/s`** (`16.0 ms`) | **`1.00×` (Crossover)** |
-| **`128k`** | `130,305` | `60.70 tok/s` (`16.5 ms`) | `57.64 tok/s` (`17.4 ms`) | `58.15 tok/s` (`17.2 ms`) | **`62.45 tok/s`** (`16.0 ms`) | **`+2.9%`** |
-| **`160k`** | `162,889` | `59.60 tok/s` (`16.8 ms`) | `57.09 tok/s` (`17.5 ms`) | `57.68 tok/s` (`17.3 ms`) | **`62.42 tok/s`** (`16.0 ms`) | **`+4.7%`** |
-| **`192k`** | `195,417` | `58.67 tok/s` (`17.1 ms`) | `56.58 tok/s` (`17.7 ms`) | `57.10 tok/s` (`17.5 ms`) | **`62.24 tok/s`** (`16.1 ms`) | **`+6.1%`** |
-| **`224k`** | `227,999` | `57.07 tok/s` (`17.5 ms`) | `56.43 tok/s` (`17.7 ms`) | `56.89 tok/s` (`17.6 ms`) | **`61.93 tok/s`** (`16.1 ms`) | **`+8.5%`** |
-| **`256k`** | `260,585` | `56.20 tok/s` (`17.8 ms`) | `56.01 tok/s` (`17.9 ms`) | **`56.56 tok/s`** (`17.7 ms`) | **`61.79 tok/s`** (`16.2 ms`) | **`+10.0%` (`1.10×`)** |
+| **`2k`** | `2,129` | **`66.31 tok/s`** (`15.1 ms`) | `65.77 tok/s` (`15.2 ms`) | `65.65 tok/s` (`15.2 ms`) | `65.16 tok/s` (`15.3 ms`) | `0.99×` (`-0.8%`) |
+| **`4k`** | `4,170` | **`66.30 tok/s`** (`15.1 ms`) | `65.25 tok/s` (`15.3 ms`) | `63.30 tok/s` (`15.8 ms`) | `65.01 tok/s` (`15.4 ms`) | `0.98×` |
+| **`8k`** | `8,250` | **`66.12 tok/s`** (`15.1 ms`) | `62.59 tok/s` (`16.0 ms`) | `62.84 tok/s` (`15.9 ms`) | `65.18 tok/s` (`15.3 ms`) | `0.99×` |
+| **`16k`** | `16,290` | **`65.79 tok/s`** (`15.2 ms`) | `62.64 tok/s` (`16.0 ms`) | `63.25 tok/s` (`15.8 ms`) | `65.05 tok/s` (`15.4 ms`) | `0.99×` |
+| **`32k`** | `32,559` | **`65.14 tok/s`** (`15.3 ms`) | `62.58 tok/s` (`16.0 ms`) | `63.35 tok/s` (`15.8 ms`) | `65.06 tok/s` (`15.4 ms`) | `1.00×` |
+| **`64k`** | `65,140` | `63.46 tok/s` (`15.8 ms`) | `62.35 tok/s` (`16.0 ms`) | `62.95 tok/s` (`15.9 ms`) | **`64.58 tok/s`** (`15.5 ms`) | **`+1.8%` (Crossover)** |
+| **`96k`** | `97,727` | `62.45 tok/s` (`16.0 ms`) | `62.04 tok/s` (`16.1 ms`) | **`62.77 tok/s`** (`15.9 ms`) | **`64.57 tok/s`** (`15.5 ms`) | **`+3.4%`** |
+| **`128k`** | `130,309` | `60.70 tok/s` (`16.5 ms`) | **`61.81 tok/s`** (`16.2 ms`) | **`62.43 tok/s`** (`16.0 ms`) | **`64.27 tok/s`** (`15.6 ms`) | **`+5.9%` (All 3 Beat Full!)** |
+| **`160k`** | `162,892` | `59.60 tok/s` (`16.8 ms`) | **`61.29 tok/s`** (`16.3 ms`) | **`61.97 tok/s`** (`16.1 ms`) | **`64.06 tok/s`** (`15.6 ms`) | **`+7.5%`** |
+| **`192k`** | `195,418` | `58.67 tok/s` (`17.1 ms`) | **`60.49 tok/s`** (`16.5 ms`) | **`61.44 tok/s`** (`16.3 ms`) | **`63.66 tok/s`** (`15.7 ms`) | **`+8.5%`** |
+| **`224k`** | `228,000` | `57.07 tok/s` (`17.5 ms`) | **`60.98 tok/s`** (`16.4 ms`) | **`61.09 tok/s`** (`16.4 ms`) | **`63.44 tok/s`** (`15.8 ms`) | **`+11.2%`** |
+| **`256k`** | `260,586` | `56.20 tok/s` (`17.8 ms`) | **`60.71 tok/s`** (`16.5 ms`) | **`60.76 tok/s`** (`16.5 ms`) | **`63.10 tok/s`** (`15.8 ms`) | **`+12.3%` (`1.12×`)** |
 
 ### 6.2 Batched Concurrent Decode Throughput (`Aggregate tok/s` ↑ & `Per-Stream tok/s`) Across `2k → 128k`
 
@@ -162,41 +163,43 @@ Measured strictly over the overlapping pure-decode window after all concurrent s
 
 | Horizon & Batch | `Full Attention NVFP4` | `H-NSAR @ 8,192` | `H-NSAR @ 4,096` | `Quest-Calibrated @ 2,048` | Best Sparse vs. `Full` |
 | :---: | ---: | ---: | ---: | ---: | :---: |
-| **`2k` (`c=4`)** | **`261.25 tok/s`** (`65.3/s`) | `246.57 tok/s` (`61.6/s`) | `242.62 tok/s` (`60.7/s`) | `246.89 tok/s` (`61.7/s`) | `0.95×` |
-| **`2k` (`c=8`)** | **`444.08 tok/s`** (`55.5/s`) | `419.04 tok/s` (`52.4/s`) | `412.97 tok/s` (`51.6/s`) | `422.45 tok/s` (`52.8/s`) | `0.95×` |
-| **`4k` (`c=4`)** | **`259.72 tok/s`** (`64.9/s`) | `243.75 tok/s` (`60.9/s`) | `233.55 tok/s` (`58.4/s`) | `246.96 tok/s` (`61.7/s`) | `0.95×` |
-| **`4k` (`c=8`)** | **`440.07 tok/s`** (`55.0/s`) | `413.60 tok/s` (`51.7/s`) | `397.00 tok/s` (`49.6/s`) | `421.37 tok/s` (`52.7/s`) | `0.96×` |
-| **`8k` (`c=4`)** | **`257.31 tok/s`** (`64.3/s`) | `230.58 tok/s` (`57.7/s`) | `232.83 tok/s` (`58.2/s`) | `245.87 tok/s` (`61.5/s`) | `0.96×` |
-| **`8k` (`c=8`)** | **`432.41 tok/s`** (`54.1/s`) | `392.60 tok/s` (`49.1/s`) | `396.72 tok/s` (`49.6/s`) | `420.58 tok/s` (`52.6/s`) | `0.97×` |
-| **`16k` (`c=4`)** | **`253.05 tok/s`** (`63.3/s`) | `229.85 tok/s` (`57.5/s`) | `232.70 tok/s` (`58.2/s`) | `245.67 tok/s` (`61.4/s`) | `0.97×` |
-| **`16k` (`c=8`)** | `417.67 tok/s` (`52.2/s`) | `389.66 tok/s` (`48.7/s`) | `394.24 tok/s` (`49.3/s`) | **`421.21 tok/s`** (`52.7/s`) | **`+0.8%` (Crossover)** |
-| **`32k` (`c=4`)** | `242.84 tok/s` (`60.7/s`) | `228.11 tok/s` (`57.0/s`) | `230.66 tok/s` (`57.7/s`) | **`244.69 tok/s`** (`61.2/s`) | **`+0.8%`** |
-| **`32k` (`c=8`)** | `397.41 tok/s` (`49.7/s`) | `382.77 tok/s` (`47.9/s`) | `385.68 tok/s` (`48.2/s`) | **`415.77 tok/s`** (`52.0/s`) | **`+4.6%`** |
-| **`64k` (`c=4`)** | `226.97 tok/s` (`56.7/s`) | `224.63 tok/s` (`56.2/s`) | `226.28 tok/s` (`56.6/s`) | **`242.60 tok/s`** (`60.7/s`) | **`+6.9%`** |
-| **`96k` (`c=4`)** | `212.64 tok/s` (`53.2/s`) | **`219.09 tok/s`** (`54.8/s`) | **`219.78 tok/s`** (`55.0/s`) | **`241.15 tok/s`** (`60.3/s`) | **`+13.4%` (All 3 Beat Full!)** |
-| **`128k` (`c=2`)** | `112.98 tok/s` (`56.5/s`) | `112.57 tok/s` (`56.3/s`) | **`113.69 tok/s`** (`56.8/s`) | **`121.34 tok/s`** (`60.7/s`) | **`+7.4%`** |
+| **`2k` (`c=4`)** | **`261.25 tok/s`** (`65.3/s`) | `253.18 tok/s` (`63.3/s`) | `258.61 tok/s` (`64.7/s`) | `255.97 tok/s` (`64.0/s`) | `0.99×` |
+| **`2k` (`c=8`)** | **`444.08 tok/s`** (`55.5/s`) | `424.74 tok/s` (`53.1/s`) | `434.58 tok/s` (`54.3/s`) | `434.55 tok/s` (`54.3/s`) | `0.98×` |
+| **`4k` (`c=4`)** | **`259.72 tok/s`** (`64.9/s`) | `253.62 tok/s` (`63.4/s`) | `248.48 tok/s` (`62.1/s`) | `255.86 tok/s` (`64.0/s`) | `0.99×` |
+| **`4k` (`c=8`)** | **`440.07 tok/s`** (`55.0/s`) | `425.65 tok/s` (`53.2/s`) | `418.35 tok/s` (`52.3/s`) | `434.76 tok/s` (`54.4/s`) | `0.99×` |
+| **`8k` (`c=4`)** | **`257.31 tok/s`** (`64.3/s`) | `244.72 tok/s` (`61.2/s`) | `248.67 tok/s` (`62.2/s`) | `254.77 tok/s` (`63.7/s`) | `0.99×` |
+| **`8k` (`c=8`)** | **`432.41 tok/s`** (`54.0/s`) | `411.66 tok/s` (`51.5/s`) | `418.97 tok/s` (`52.4/s`) | `432.37 tok/s` (`54.0/s`) | `1.00×` |
+| **`16k` (`c=4`)** | `253.05 tok/s` (`63.3/s`) | `243.49 tok/s` (`60.9/s`) | `249.42 tok/s` (`62.4/s`) | **`254.11 tok/s`** (`63.5/s`) | **`+0.4%` (Crossover)** |
+| **`16k` (`c=8`)** | `417.67 tok/s` (`52.2/s`) | `409.47 tok/s` (`51.2/s`) | **`420.91 tok/s`** (`52.6/s`) | **`434.31 tok/s`** (`54.3/s`) | **`+4.0%`** |
+| **`32k` (`c=4`)** | `242.84 tok/s` (`60.7/s`) | **`245.85 tok/s`** (`61.5/s`) | **`248.70 tok/s`** (`62.2/s`) | **`253.56 tok/s`** (`63.4/s`) | **`+4.4%` (All 3 Beat Full!)** |
+| **`32k` (`c=8`)** | `397.41 tok/s` (`49.7/s`) | **`411.23 tok/s`** (`51.4/s`) | **`418.88 tok/s`** (`52.4/s`) | **`429.28 tok/s`** (`53.7/s`) | **`+8.0%`** |
+| **`64k` (`c=4`)** | `226.97 tok/s` (`56.7/s`) | **`245.11 tok/s`** (`61.3/s`) | **`247.01 tok/s`** (`61.8/s`) | **`250.53 tok/s`** (`62.6/s`) | **`+10.4%`** |
+| **`96k` (`c=4`)** | `212.64 tok/s` (`53.2/s`) | **`240.64 tok/s`** (`60.2/s`) | **`242.24 tok/s`** (`60.6/s`) | **`248.86 tok/s`** (`62.2/s`) | **`+17.0%` (All 3 Beat Full!)** |
+| **`128k` (`c=2`)** | `112.98 tok/s` (`56.5/s`) | **`121.98 tok/s`** (`61.0/s`) | **`123.01 tok/s`** (`61.5/s`) | **`124.85 tok/s`** (`62.4/s`) | **`+10.5%`** |
 
 ### 6.3 Single-Stream (`c = 1`) Cold Prefill `TTFT (s)` ↓ & `Prefill Throughput (tok/s)` ↑ Across `2k → 256k`
 
-| Horizon | Avg Prompt Tokens | `Full Attention NVFP4` | `H-NSAR @ 8,192` | `H-NSAR @ 4,096` | `Quest-Calibrated @ 2,048` |
-| :---: | ---: | ---: | ---: | ---: | ---: |
-| **`2k`** | `2,128` | **`0.20 s`** (`10,678 tok/s`) | `0.25 s` (`8,600 tok/s`) | `0.27 s` (`7,834 tok/s`) | `0.48 s` (`5,237 tok/s`) |
-| **`4k`** | `4,169` | **`0.38 s`** (`10,947 tok/s`) | `0.48 s` (`8,643 tok/s`) | `0.99 s` (`4,223 tok/s`) | `1.33 s` (`3,136 tok/s`) |
-| **`8k`** | `8,248` | **`0.78 s`** (`10,573 tok/s`) | `1.55 s` (`5,330 tok/s`) | `2.75 s` (`3,008 tok/s`) | `2.89 s` (`2,868 tok/s`) |
-| **`16k`** | `16,292` | **`1.65 s`** (`9,864 tok/s`) | `5.23 s` (`3,115 tok/s`) | `6.64 s` (`2,456 tok/s`) | `5.77 s` (`2,837 tok/s`) |
-| **`32k`** | `32,555` | **`3.63 s`** (`8,966 tok/s`) | `12.63 s` (`2,578 tok/s`) | `13.19 s` (`2,469 tok/s`) | `12.35 s` (`2,644 tok/s`) |
-| **`64k`** | `65,139` | **`8.64 s`** (`7,541 tok/s`) | `25.81 s` (`2,524 tok/s`) | `27.38 s` (`2,379 tok/s`) | `23.77 s` (`2,740 tok/s`) |
-| **`96k`** | `97,724` | **`15.10 s`** (`6,474 tok/s`) | `40.21 s` (`2,430 tok/s`) | `39.65 s` (`2,465 tok/s`) | `38.03 s` (`2,569 tok/s`) |
-| **`128k`** | `130,305` | **`22.75 s`** (`5,729 tok/s`) | `54.49 s` (`2,391 tok/s`) | `54.72 s` (`2,381 tok/s`) | `52.09 s` (`2,502 tok/s`) |
-| **`160k`** | `162,889` | **`31.86 s`** (`5,113 tok/s`) | `68.86 s` (`2,366 tok/s`) | `65.66 s` (`2,481 tok/s`) | `67.20 s` (`2,424 tok/s`) |
-| **`192k`** | `195,417` | **`42.69 s`** (`4,577 tok/s`) | `82.61 s` (`2,366 tok/s`) | `78.82 s` (`2,479 tok/s`) | `81.03 s` (`2,412 tok/s`) |
-| **`224k`** | `227,999` | **`54.32 s`** (`4,198 tok/s`) | `96.63 s` (`2,360 tok/s`) | `91.25 s` (`2,499 tok/s`) | `96.05 s` (`2,374 tok/s`) |
-| **`256k`** | `260,585` | **`67.69 s`** (`3,850 tok/s`) | `111.31 s` (`2,341 tok/s`) | `105.42 s` (`2,472 tok/s`) | `112.90 s` (`2,308 tok/s`) |
+| Horizon | Avg Prompt Tokens | `Full Attention NVFP4` | `H-NSAR @ 8,192` *(Default)* | `H-NSAR @ 4,096` | `Quest-Calibrated @ 2,048` | Best Sparse vs. `Full` |
+| :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`2k`** | `2,129` | `0.20 s` (`10,678 tok/s`) | **`0.19 s`** (`11,273 tok/s`) | **`0.19 s`** (`11,111 tok/s`) | `0.65 s`* (`5,363 tok/s`) | **`1.06×`** |
+| **`4k`** | `4,170` | **`0.38 s`** (`10,947 tok/s`) | `0.39 s` (`10,769 tok/s`) | `0.42 s` (`9,880 tok/s`) | `0.41 s` (`10,076 tok/s`) | `0.98×` |
+| **`8k`** | `8,250` | **`0.78 s`** (`10,573 tok/s`) | `0.83 s` (`9,934 tok/s`) | `0.91 s` (`9,079 tok/s`) | `0.83 s` (`9,941 tok/s`) | `0.94×` |
+| **`16k`** | `16,290` | **`1.65 s`** (`9,864 tok/s`) | `1.78 s` (`9,160 tok/s`) | `1.80 s` (`9,030 tok/s`) | **`1.65 s`** (`9,853 tok/s`) | **`1.00×` (Tie)** |
+| **`32k`** | `32,559` | `3.63 s` (`8,966 tok/s`) | `3.74 s` (`8,705 tok/s`) | `3.66 s` (`8,900 tok/s`) | **`3.42 s`** (`9,506 tok/s`) | **`1.06×` (Crossover)** |
+| **`64k`** | `65,140` | `8.64 s` (`7,541 tok/s`) | **`7.68 s`** (`8,476 tok/s`) | **`7.43 s`** (`8,765 tok/s`) | **`7.21 s`** (`9,041 tok/s`) | **`1.20×` (All 3 Beat Full!)** |
+| **`96k`** | `97,727` | `15.10 s` (`6,474 tok/s`) | **`11.67 s`** (`8,374 tok/s`) | **`12.13 s`** (`8,058 tok/s`) | **`10.60 s`** (`9,219 tok/s`) | **`1.42×`** |
+| **`128k`** | `130,309` | `22.75 s` (`5,729 tok/s`) | **`15.29 s`** (`8,522 tok/s`) | **`14.39 s`** (`9,058 tok/s`) | **`14.40 s`** (`9,046 tok/s`) | **`1.58×`** |
+| **`160k`** | `162,892` | `31.86 s` (`5,113 tok/s`) | **`20.43 s`** (`7,973 tok/s`) | **`18.41 s`** (`8,850 tok/s`) | **`18.86 s`** (`8,636 tok/s`) | **`1.73×`** |
+| **`192k`** | `195,418` | `42.69 s` (`4,577 tok/s`) | **`23.68 s`** (`8,251 tok/s`) | **`22.05 s`** (`8,860 tok/s`) | **`22.30 s`** (`8,763 tok/s`) | **`1.94×`** |
+| **`224k`** | `228,000` | `54.32 s` (`4,198 tok/s`) | **`26.36 s`** (`8,650 tok/s`) | **`25.66 s`** (`8,886 tok/s`) | **`26.41 s`** (`8,633 tok/s`) | **`2.12×`** |
+| **`256k`** | `260,586` | `67.69 s` (`3,850 tok/s`) | **`29.98 s`** (`8,690 tok/s`) | **`29.06 s`** (`8,968 tok/s`) | **`30.37 s`** (`8,580 tok/s`) | **`2.33×` (All 3 `2.23–2.33×`!)** |
+
+*Note: `Quest-Calibrated @ 2,048`'s `2k` `c=1` (`0.65 s`) reflects one-time Triton JIT specialization on the `BLOCK_K=32` mask-compaction shape (`4k` immediately drops to `0.41 s` = `10,076 tok/s`).*
 
 **Key Systems Takeaways**:
-1. **Flat `O(1)` `FULL CUDAGraph` Decode Beats `Full Attention NVFP4` at Long Context**: While `Full Attention NVFP4` declines monotonically from `66.31 tok/s` (`2k`) down to `56.20 tok/s` (`256k`) as Global KV HBM traffic grows linearly with `seq_len`, **`Quest-Calibrated @ 2,048`** stays flat at **`63.38 → 61.79 tok/s`** (`0.4 ms/tok` drift over `128×` context growth, **`+10.0%` faster than `Full Attention` at `256k`**), **`H-NSAR @ 4,096`** crosses ahead of `Full Attention` at `256k` (`56.56` vs `56.20 tok/s`), and at **`96k c=4`** **all three sparse configurations beat `Full Attention NVFP4`** (`241.2` / `219.8` / `219.1` vs `212.6 tok/s`, up to **`+13.4%`**).
-2. **`3.1×–4.3×` Speedup Over Pre-`FULL-CUDAGraph` `vLLM` Sparse Serving**: Removing the `PIECEWISE` downgrade and host syncs multiplied `H-NSAR @ 8,192` throughput from `18.7 tok/s` → `58.6 tok/s` (`16k c=1`), `57.9 tok/s` → `229.9 tok/s` (`16k c=4`), `100.0 tok/s` → `382.8 tok/s` (`32k c=8`), and `30.5 tok/s` → `112.6 tok/s` (`128k c=2`).
-3. **Why Live `vLLM V1` Chunked Prefill Differs from Standalone Prefill (`Section 2` of [`benchmarks_and_configuration.md`](./benchmarks_and_configuration.md))**: In standalone 4k-chunked prefill, `H-NSAR @ 4,096` beats Dense `256k` TTFT by `1.52×` (`46.0 s` vs `70.1 s`). Inside `vLLM V1`, default `2,048`-token chunked prefill splits `256k` into `128` chunks, and our `FlashInfer BlockSparseAttentionWrapper` prefill path currently gathers paged KV into contiguous `[2, seq_len, 128]` buffers per chunk (holding sparse prefill to a flat `O(N)` `2,308–2,499 tok/s` plateau across `32k → 256k`), whereas `vLLM`'s native FlashAttention reads paged KV zero-copy on TensorCores (`10,947 tok/s` at `4k` declining quadratically to `3,850 tok/s` at `256k`). Moving prefill from contiguous-gather `FlashInfer BSR` to a zero-copy paged sparse prefill kernel is the highest-leverage next step for prefill TTFT below `450k`.
+1. **Zero Short-Context Tax & All 3 Sparse Configs Beat `Full Attention NVFP4` on Long-Context Decode (`+8.0%–12.3%` at `256k c=1`, `+13.2%–17.0%` at `96k c=4`)**: Eliminating `torch.topk(16640, sorted=True)` and caching `phys3`-keyed `Block64` summaries inside `<= 5` fused Triton kernels brings `2k` `c=1` decode to **`65.16–65.77 tok/s`** (matching `Full Attention NVFP4`'s `66.31 tok/s` within `0.8%`). As `Full Attention` degrades monotonically to `56.20 tok/s` at `256k`, **`Quest-Calibrated @ 2,048`** crosses ahead at `64k` (`64.58` vs `63.46 tok/s`) and holds **`63.10 tok/s` at `256k` (`+12.3%`)**, **`H-NSAR @ 4,096`** crosses ahead at `96k` and hits **`60.76 tok/s` at `256k` (`+8.1%`)**, and **`H-NSAR @ 8,192`** crosses ahead at `128k` and hits **`60.71 tok/s` at `256k` (`+8.0%`)**. Under batched serving, **all three sparse configs beat `Full Attention NVFP4` from `32k` onward**, reaching **`248.9 / 242.2 / 240.6` vs `212.6 tok/s` at `96k c=4` (`+13.2%–17.0%`)** and **`124.9 / 123.0 / 122.0` vs `113.0 tok/s` at `128k c=2` (`+8.0%–10.5%`)**.
+2. **`2.23×–2.33×` Faster Live `vLLM` Cold Prefill TTFT at `256k` (`3.63×–3.72×` Speedup Over Previous Contiguous-Gather `BSR`)**: Replacing contiguous KV copies and unaligned Python fallbacks with zero-copy Triton paged block-sparse Flash-Prefill + `O(chunk)` summary updates cuts `256k` cold prefill TTFT from `105.4–112.9 s` down to **`29.06 s` (`H-NSAR @ 4,096`, `8,968 tok/s`, `2.33×` faster than `Full Attention`'s `67.69 s`)**, **`29.98 s` (`H-NSAR @ 8,192`, `8,690 tok/s`, `2.26×` faster)**, and **`30.37 s` (`Quest-Calibrated @ 2,048`, `8,580 tok/s`, `2.23×` faster)**. All three sparse configs hold flat linear `O(N)` `~8.6–9.0k tok/s` prefill scaling from `32k → 256k` and beat `Full Attention NVFP4` at every horizon from **`64k` through `256k`**.
+3. **`3.3×–4.3×` Speedup Over Pre-`FULL-CUDAGraph` `vLLM` Sparse Serving**: Relative to the initial `PIECEWISE`/eager sparse serving baseline (`18.7 tok/s` at `16k c=1`, `18.5 tok/s` at `128k c=1`), `H-NSAR @ 8,192` now delivers **`62.6 tok/s` (`3.35×`)** at `16k c=1`, **`61.8 tok/s` (`3.34×`)** at `128k c=1`, and **`411.2 tok/s` (`4.11×`)** at `32k c=8`.
 
 ---
 

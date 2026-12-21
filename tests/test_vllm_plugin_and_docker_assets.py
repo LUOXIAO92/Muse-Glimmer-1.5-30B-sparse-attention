@@ -427,14 +427,31 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         # 3. Exact scrambled paged-KV sparse prefill + decode parity (`seq_len = 1024` & partial `1045`):
         for seq_len in (1024, 1045):
             torch.manual_seed(202612 + seq_len)
-            k = F.normalize(
-                torch.randn(1, 2, seq_len, 128, device=dev), dim=-1
-            ).to(torch.bfloat16)
+            n_b = (seq_len + 63) // 64
+            blk_proto = F.normalize(torch.randn(1, 2, n_b, 1, 128, device=dev), dim=-1)
+            k = (
+                F.normalize(
+                    blk_proto + 0.35 * torch.randn(1, 2, n_b, 64, 128, device=dev),
+                    dim=-1,
+                )
+                .reshape(1, 2, n_b * 64, 128)[:, :, :seq_len, :]
+                .to(torch.bfloat16)
+            )
             v = (torch.randn(1, 2, seq_len, 128, device=dev) * 0.5).to(torch.bfloat16)
+            # Realistic sparse attention structure: each query block attends to specific past
+            # blocks (needle/topic hits) plus its own local block, avoiding isotropic 1e-5 ties.
+            k_blk_mean = k[:, :, ::64, :].repeat_interleave(16, dim=1)
+            past_tgt = (torch.arange(n_b, device=dev) * 5 + 2) % max(1, n_b - 4)
+            q_dir = (
+                0.70 * k_blk_mean[:, :, past_tgt, :]
+                + 0.55 * k_blk_mean
+                + 0.25 * torch.randn(1, 32, n_b, 128, device=dev)
+            )
             q = (
-                F.normalize(torch.randn(1, 32, seq_len, 128, device=dev), dim=-1)
-                * 3.87
-            ).to(torch.bfloat16)
+                (F.normalize(q_dir, dim=-1) * 3.87)
+                .repeat_interleave(64, dim=2)[:, :, :seq_len, :]
+                .to(torch.bfloat16)
+            )
             g = torch.sigmoid(
                 torch.randn(1, 32, seq_len, 128, device=dev, dtype=torch.bfloat16)
             )
@@ -876,6 +893,228 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
                 self.assertGreater(cos_sp, 0.9999, f"{mode} sl={sl}: cos={cos_sp}")
 
             self.assertEqual(float(out_buf[3].abs().max().item()), 0.0)
+
+    def test_08_unaligned_chunked_prefill_triton_parity_all_modes(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable for zero-copy Triton unaligned chunked prefill test.")
+        dev = torch.device("cuda")
+        mock_layer = _MockVLLMAttnLayer()
+
+        # Simulate realistic vLLM APC prefix-cached chunked prefill:
+        #   chunk 0: tokens [0, 16)       (q_offset=0,    q_len=16,   seq_len=16   -> cached chat header!)
+        #   chunk 1: tokens [16, 2064)    (q_offset=16,   q_len=2048, seq_len=2064 -> seq_len % 64 == 16!)
+        #   chunk 2: tokens [2064, 2597)  (q_offset=2064, q_len=533,  seq_len=2597 -> unaligned % 64 & % 16!)
+        total_len = 2597
+        chunk_bounds = [(0, 16), (16, 2064), (2064, 2597)]
+        budget = 512
+
+        torch.manual_seed(202619)
+        n_b = (total_len + 63) // 64
+        blk_proto = F.normalize(torch.randn(1, 2, n_b, 1, 128, device=dev), dim=-1)
+        # Match Muse-Glimmer-1.5-30B unit-RMS QK-norm (L2 norm ~ sqrt(128)) + qk_scale_factor=3.87:
+        rms_scale = 128.0 ** 0.5
+        k_all = (
+            F.normalize(
+                blk_proto + 0.30 * torch.randn(1, 2, n_b, 64, 128, device=dev), dim=-1
+            )
+            * rms_scale
+        ).reshape(1, 2, n_b * 64, 128)[:, :, :total_len, :].to(torch.bfloat16)
+        v_all = (torch.randn(1, 2, total_len, 128, device=dev) * 0.5).to(torch.bfloat16)
+        k_blk_mean = k_all[:, :, ::64, :].repeat_interleave(16, dim=1)
+        r_idx = torch.arange(n_b, device=dev)
+        past_tgt1 = torch.full_like(r_idx, 1)
+        past_tgt2 = torch.full_like(r_idx, 2)
+        past_tgt3 = torch.full_like(r_idx, 3)
+        past_tgt4 = torch.full_like(r_idx, 4)
+        q_dir = (
+            1.80 * k_blk_mean[:, :, past_tgt1, :]
+            + 1.15 * k_blk_mean[:, :, past_tgt2, :]
+            + 0.70 * k_blk_mean[:, :, past_tgt3, :]
+            + 0.40 * k_blk_mean[:, :, past_tgt4, :]
+            + 0.35 * k_blk_mean
+            + 0.08 * rms_scale * torch.randn(1, 32, n_b, 128, device=dev)
+        )
+        q_all = (
+            (F.normalize(q_dir, dim=-1) * (3.87 * 0.5 * rms_scale))
+            .repeat_interleave(64, dim=2)[:, :, :total_len, :]
+            .to(torch.bfloat16)
+        )
+        g_all = torch.sigmoid(
+            torch.randn(1, 32, total_len, 128, device=dev, dtype=torch.bfloat16)
+        )
+
+        num_pages = (total_len + 15) // 16
+        num_blocks = num_pages + 23
+        perm = torch.randperm(num_blocks, device=dev)[:num_pages].to(torch.int32)
+        kv_cache = torch.zeros((num_blocks, 2, 16, 256), dtype=torch.bfloat16, device=dev)
+        all_slots: list[int] = []
+        for t in range(total_len):
+            pb = int(perm[t // 16].item())
+            kv_cache[pb, :, t % 16, :128] = k_all[0, :, t, :]
+            kv_cache[pb, :, t % 16, 128:] = v_all[0, :, t, :]
+            all_slots.append(pb * 16 + (t % 16))
+        slots_t = torch.tensor(all_slots, dtype=torch.long, device=dev)
+
+        for mode in ("hnsar", "quest_calibrated", "quest_free"):
+            runner = VLLMPagedGlobalSparseRunner(
+                SparseServingConfig(
+                    enabled=True,
+                    mode=mode,  # type: ignore[arg-type]
+                    budget_label=str(budget),
+                    budget_cap=budget,
+                ),
+                device=dev,
+            )
+            sc = runner.get_layer_summary_cache(3, kv_cache)
+            k_pages, v_pages = sc.split_vllm_kv_cache(kv_cache)
+
+            for c0, c1 in chunk_bounds:
+                q_len = c1 - c0
+                seq_len = c1
+                np_c = (seq_len + 15) // 16
+                meta = _MockFlashAttnMetadata(
+                    num_actual_tokens=q_len,
+                    max_query_len=q_len,
+                    query_start_loc=torch.tensor([0, q_len], dtype=torch.int32, device=dev),
+                    max_seq_len=seq_len,
+                    seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=dev),
+                    block_table=perm[:np_c].unsqueeze(0),
+                    slot_mapping=slots_t[c0:c1],
+                )
+                q_c = q_all[0, :, c0:c1, :].transpose(0, 1).contiguous()
+                k_c = k_all[0, :, c0:c1, :].transpose(0, 1).contiguous()
+                v_c = v_all[0, :, c0:c1, :].transpose(0, 1).contiguous()
+                g_c = g_all[0, :, c0:c1, :].transpose(0, 1).contiguous()
+                out_c = torch.zeros_like(q_c)
+
+                runner.forward_global_layer(
+                    layer_idx=3,
+                    attn_layer=mock_layer,
+                    query=q_c,
+                    key=k_c,
+                    value=v_c,
+                    gate_sig=g_c,
+                    kv_cache=kv_cache,
+                    attn_metadata=meta,
+                    layer_slot_mapping=slots_t[c0:c1],
+                    output=out_c,
+                )
+                self.assertTrue(bool(torch.isfinite(out_c).all().item()))
+
+                if c0 == 0:
+                    continue
+
+                # Compare unaligned sparse Triton prefill against exact reference!
+                with torch.no_grad():
+                    if mode == "hnsar":
+                        assert runner.hnsar_cores is not None
+                        core = runner.hnsar_cores["3"]
+                        u_ref = core.forward_prefill(
+                            q_all[:, :, c0:c1, :],
+                            k_all[:, :, :c1, :],
+                            v_all[:, :, :c1, :],
+                            g_all[:, :, c0:c1, :],
+                            budget_cap=budget,
+                            backend="reference",
+                            q_offset=c0,
+                        ).u_fused[0].transpose(0, 1)
+                    else:
+                        # Reference CPU-exact paged sparse attention using identical Tier-1 mask:
+                        from muse_sparse.attention.baseline_quest_xattention import (
+                            apply_remainder_offset_scaling,
+                            build_tier1_prefill_block_mask,
+                            score_xattention_blocks,
+                        )
+
+                        w_lh = (
+                            runner.calib_params.w_by_layer[3]
+                            if runner.calib_params is not None
+                            else runner._ones_w32
+                        )
+                        delta_lh = (
+                            runner.calib_params.delta_by_layer[3]
+                            if runner.calib_params is not None
+                            else runner._zeros_d32
+                        )
+                        assert runner.tier1_cfg is not None
+                        gs_ref, qb0, _ = score_xattention_blocks(
+                            q_tilde_bhsd=q_all[:, :, c0:c1, :],
+                            k_tilde_bhsd=k_all[:, :, :c1, :],
+                            gate_bhsd=g_all[:, :, c0:c1, :],
+                            q_head_weights=w_lh,
+                            q_offset=c0,
+                            block_size=64,
+                            stride=8,
+                        )
+                        m_ref = build_tier1_prefill_block_mask(
+                            group_scores=gs_ref,
+                            qb_start=qb0,
+                            k_len=seq_len,
+                            config=runner.tier1_cfg,
+                        )
+                        u_slc_ref, lse_slc_ref = runner._attend_block_sparse_prefill_from_paged_kv(
+                            q_thd=q_c.cpu(),
+                            k_pages=k_pages.cpu(),
+                            v_pages=v_pages.cpu(),
+                            req_blocks=perm[:np_c].cpu(),
+                            blk_mask_2kv=m_ref.cpu(),
+                            seq_len=seq_len,
+                            q_offset=c0,
+                            qb_start=qb0,
+                            max_sel_kb=m_ref.shape[3],
+                        )
+                        u_slc_ref = u_slc_ref.to(dev)
+                        lse_slc_ref = lse_slc_ref.to(dev)
+                        if runner.tier1_cfg.calibrated:
+                            nb_r = m_ref.shape[3]
+                            mb_r = m_ref.shape[2]
+                            b_idx = torch.arange(nb_r, device=dev, dtype=torch.int32)
+                            vc64 = torch.clamp(seq_len - b_idx * 64, min=0, max=64)
+                            q_pos = torch.arange(c0, c1, device=dev, dtype=torch.long)
+                            qb_rel = (q_pos // 64) - qb0
+                            qg_v = torch.arange(qb0, qb0 + mb_r, device=dev).view(1, mb_r, 1)
+                            kg_v = torch.arange(nb_r, device=dev).view(1, 1, nb_r)
+                            unsel = (kg_v < qg_v) & (~m_ref[0])
+                            rem_qb = (unsel.to(torch.int32) * vc64.view(1, 1, nb_r)).sum(dim=-1)
+                            n_rem_t = rem_qb.index_select(1, qb_rel).unsqueeze(0)
+                            u_ref_4d, _ = apply_remainder_offset_scaling(
+                                u_slc=u_slc_ref.transpose(0, 1).unsqueeze(0),
+                                lse_slc=lse_slc_ref.transpose(0, 1).unsqueeze(0),
+                                n_rem=n_rem_t,
+                                delta_lh=delta_lh,
+                                scale_with_log_n_rem=runner.tier1_cfg.remainder_scale_with_log_n_rem,
+                            )
+                            u_ref = u_ref_4d[0].transpose(0, 1)
+                        else:
+                            u_ref = u_slc_ref
+
+                cos_chunk = float(
+                    F.cosine_similarity(
+                        u_ref.float().reshape(1, -1),
+                        out_c.float().reshape(1, -1),
+                    ).item()
+                )
+                self.assertGreater(
+                    cos_chunk,
+                    0.9999,
+                    f"{mode} unaligned chunk [{c0}, {c1}) parity cos={cos_chunk}",
+                )
+
+            # Verify 100% phys3-keyed block64 cache hit rate for H-NSAR after unaligned chunked prefill:
+            if mode == "hnsar":
+                assert sc.blk64_tag is not None
+                n_full_b64 = total_len // 64
+                p0 = perm[0 : n_full_b64 * 4 : 4]
+                p1 = perm[1 : n_full_b64 * 4 : 4]
+                p2 = perm[2 : n_full_b64 * 4 : 4]
+                p3 = perm[3 : n_full_b64 * 4 : 4].long()
+                tags = sc.blk64_tag[p3]
+                ok = (
+                    (tags[:, :, 0] == p0.unsqueeze(-1))
+                    & (tags[:, :, 1] == p1.unsqueeze(-1))
+                    & (tags[:, :, 2] == p2.unsqueeze(-1))
+                )
+                self.assertTrue(bool(ok.all().item()))
 
 
 if __name__ == "__main__":
