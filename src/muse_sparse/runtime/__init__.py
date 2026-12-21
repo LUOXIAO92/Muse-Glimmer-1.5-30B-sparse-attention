@@ -1,5 +1,18 @@
 """Blackwell sm_120 NVFP4 runtime package for Muse-Glimmer-1.5-30B."""
 
+from .bf16_lora_model import (
+    ALLOWED_LORA_TARGET_PROJECTIONS,
+    DEFAULT_LORA_TARGET_PROJECTIONS,
+    LORA_SCHEMA_VERSION,
+    BF16ModelMemoryReport,
+    GlobalNoPELoRAConfig,
+    GlobalNoPELoRALinear,
+    GlobalNoPELoRAManager,
+    MuseGlimmerBF16LoRACausalLM,
+    chunked_softcapped_full_kl_loss,
+    make_tiny_muse_glimmer_text_config,
+    resolve_global_nope_layer_indices,
+)
 from .env import (
     DEFAULT_BF16_CHECKPOINT,
     DEFAULT_BF16_MODEL_PATH,
@@ -47,18 +60,26 @@ from .vllm_replay_plugin import (
 )
 
 __all__ = [
+    "ALLOWED_LORA_TARGET_PROJECTIONS",
+    "BF16ModelMemoryReport",
     "DEFAULT_BF16_CHECKPOINT",
     "DEFAULT_BF16_MODEL_PATH",
     "DEFAULT_BUNDLED_HNSAR_MANIFEST",
     "DEFAULT_BUNDLED_HNSAR_SAFETENSORS",
     "DEFAULT_FINAL_LOGIT_SOFTCAPPING",
+    "DEFAULT_LORA_TARGET_PROJECTIONS",
     "DEFAULT_NVFP4_CHECKPOINT",
     "DEFAULT_OUTPUT_MULTIPLIER",
     "DEFAULT_SPARSE_CACHE_DIR",
     "DEFAULT_VLLM_GPU_MEMORY_UTILIZATION",
     "FrozenNVFP4Linear",
     "GLOBAL_NOPE_LAYER_INDICES",
+    "GlobalNoPELoRAConfig",
+    "GlobalNoPELoRALinear",
+    "GlobalNoPELoRAManager",
+    "LORA_SCHEMA_VERSION",
     "MAX_SAFE_GPU_MEMORY_UTILIZATION",
+    "MuseGlimmerBF16LoRACausalLM",
     "MuseGlimmerNVFP4CausalLM",
     "NVFP4Mode",
     "NVFP4ModelMemoryReport",
@@ -69,6 +90,7 @@ __all__ = [
     "SelfReplayEngine",
     "apply_logit_softcap",
     "assert_not_inside_readonly_models",
+    "chunked_softcapped_full_kl_loss",
     "chunked_softcapped_kl_loss",
     "chunked_softcapped_lm_head",
     "dequantize_nvfp4_weight",
@@ -79,7 +101,9 @@ __all__ = [
     "load_single_nvfp4_decoder_layer",
     "load_text_config",
     "load_tokenizer",
+    "make_tiny_muse_glimmer_text_config",
     "register_vllm_nvfp4_replay_plugin",
+    "resolve_global_nope_layer_indices",
     "resolve_readonly_checkpoint_dir",
     "resolve_sparse_cache_path",
     "sample_top_k_top_p",

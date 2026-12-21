@@ -337,6 +337,7 @@ class SparseServingConfig:
     fine16_budget_threshold: int = 8192
     weights_path: Path = DEFAULT_BUNDLED_HNSAR_SAFETENSORS
     calibrated_json_path: Path = DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON
+    lora_path: Path | None = None
     log_every: int = 64
 
     def __post_init__(self) -> None:
@@ -381,6 +382,8 @@ class SparseServingConfig:
             if c_override
             else DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON
         )
+        l_override = src.get("MUSE_SPARSE_LORA_PATH", "").strip()
+        lora_path = Path(l_override) if l_override else None
         log_every = max(1, int(src.get("MUSE_SPARSE_LOG_EVERY", "64").strip()))
 
         return cls(
@@ -394,6 +397,7 @@ class SparseServingConfig:
             fine16_budget_threshold=fine16_thresh,
             weights_path=weights_path,
             calibrated_json_path=calib_path,
+            lora_path=lora_path,
             log_every=log_every,
         )
 
@@ -3740,10 +3744,246 @@ class VLLMPagedGlobalSparseRunner:
                 )
 
 
+class GlobalNoPELoRALayerTensors:
+    """Pre-scaled BF16 CUDAGraph-safe LoRA matrices for one Global NoPE layer in ``vLLM``."""
+
+    def __init__(
+        self,
+        layer_idx: int,
+        *,
+        q_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+        k_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+        v_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+        o_pair: tuple[torch.Tensor, torch.Tensor] | None = None,
+        tp_all_reduce_o: bool = False,
+    ) -> None:
+        self.layer_idx = int(layer_idx)
+        self.q_a, self.q_b_scaled = q_pair if q_pair is not None else (None, None)
+        self.k_a, self.k_b_scaled = k_pair if k_pair is not None else (None, None)
+        self.v_a, self.v_b_scaled = v_pair if v_pair is not None else (None, None)
+        self.o_a, self.o_b_scaled = o_pair if o_pair is not None else (None, None)
+        self.tp_all_reduce_o = bool(tp_all_reduce_o)
+
+    def apply_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply fast TensorCore low-rank residuals onto ``q, k, v`` strictly BEFORE ``qk_norm``."""
+        if self.q_a is not None and self.q_b_scaled is not None:
+            q = q + F.linear(F.linear(hidden_states, self.q_a), self.q_b_scaled)
+        if self.k_a is not None and self.k_b_scaled is not None:
+            k = k + F.linear(F.linear(hidden_states, self.k_a), self.k_b_scaled)
+        if self.v_a is not None and self.v_b_scaled is not None:
+            v = v + F.linear(F.linear(hidden_states, self.v_a), self.v_b_scaled)
+        return q, k, v
+
+    def apply_o(
+        self,
+        attn_output: torch.Tensor,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply fast TensorCore low-rank residual onto ``o_proj`` output (TP-aware)."""
+        if self.o_a is None or self.o_b_scaled is None:
+            return output
+        delta_o = F.linear(F.linear(attn_output, self.o_a), self.o_b_scaled)
+        if self.tp_all_reduce_o:
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            delta_o = tensor_model_parallel_all_reduce(delta_o)
+        return output + delta_o
+
+
+class GlobalNoPELoRAServingPack:
+    """Process-local 13-layer Global-NoPE ``QKV(/O)`` LoRA serving pack for NVFP4 & BF16 ``vLLM``.
+
+    Folds ``scaling = alpha / rank`` into ``lora_B`` once at load time and pre-slices tensors
+    for any active Tensor Parallel rank so runtime execution uses pure static-shape cuBLAS
+    GEMMs with zero dynamic allocations and 100% ``FULL CUDAGraph`` compatibility.
+    """
+
+    def __init__(
+        self,
+        lora_path: Path,
+        layers: dict[int, GlobalNoPELoRALayerTensors],
+        *,
+        rank: int,
+        alpha: float,
+        scaling: float,
+        target_projections: tuple[str, ...],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        self.lora_path = lora_path
+        self.layers = layers
+        self.rank = int(rank)
+        self.alpha = float(alpha)
+        self.scaling = float(scaling)
+        self.target_projections = target_projections
+        self.device = device
+        self.dtype = dtype
+
+    def get_layer(self, layer_idx: int) -> GlobalNoPELoRALayerTensors | None:
+        return self.layers.get(int(layer_idx))
+
+    @classmethod
+    def from_safetensors(
+        cls,
+        lora_path: str | Path,
+        *,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
+        total_num_kv_heads: int = 2,
+    ) -> "GlobalNoPELoRAServingPack":
+        from safetensors import safe_open
+        import json as _json
+
+        path = Path(lora_path)
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"MUSE_SPARSE_LORA_PATH safetensors file not found: {path}"
+            )
+        dev = torch.device(device)
+
+        if tp_size is None or tp_rank is None:
+            resolved_tp_size = 1
+            resolved_tp_rank = 0
+            try:
+                from vllm.distributed import (
+                    get_tensor_model_parallel_rank,
+                    get_tensor_model_parallel_world_size,
+                )
+
+                resolved_tp_size = int(get_tensor_model_parallel_world_size())
+                resolved_tp_rank = int(get_tensor_model_parallel_rank())
+            except Exception:  # noqa: BLE001
+                resolved_tp_size = 1
+                resolved_tp_rank = 0
+        else:
+            resolved_tp_size = int(tp_size)
+            resolved_tp_rank = int(tp_rank)
+
+        raw_tensors: dict[str, torch.Tensor] = {}
+        header_meta: dict[str, str] = {}
+        with safe_open(str(path), framework="pt", device="cpu") as sf:
+            if sf.metadata() is not None:
+                header_meta = dict(sf.metadata())
+            for key in sf.keys():
+                raw_tensors[key] = sf.get_tensor(key)
+
+        rank = int(header_meta.get("rank", 16))
+        alpha = float(header_meta.get("alpha", float(rank) * 2.0))
+        scaling = float(header_meta.get("scaling", alpha / float(max(1, rank))))
+        if "target_projections" in header_meta:
+            target_projs = tuple(_json.loads(header_meta["target_projections"]))
+        else:
+            target_projs = ("q_proj", "k_proj", "v_proj", "o_proj")
+
+        # Discover all layers present in checkpoint keys `layers.{idx}.self_attn.{proj}.lora_{A,B}`:
+        by_layer_proj: dict[int, dict[str, dict[str, torch.Tensor]]] = {}
+        for key, tensor in raw_tensors.items():
+            parts = key.split(".")
+            if len(parts) == 5 and parts[0] == "layers" and parts[2] == "self_attn":
+                l_idx = int(parts[1])
+                proj_name = parts[3]
+                ab_tag = parts[4]
+                by_layer_proj.setdefault(l_idx, {}).setdefault(proj_name, {})[
+                    ab_tag
+                ] = tensor
+
+        layer_packs: dict[int, GlobalNoPELoRALayerTensors] = {}
+        for l_idx, proj_map in sorted(by_layer_proj.items()):
+            pairs: dict[str, tuple[torch.Tensor, torch.Tensor] | None] = {}
+            for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                entry = proj_map.get(proj_name)
+                if entry is None or "lora_A" not in entry or "lora_B" not in entry:
+                    pairs[proj_name] = None
+                    continue
+                a_t = entry["lora_A"].float()
+                b_scaled_t = entry["lora_B"].float() * scaling
+
+                if resolved_tp_size > 1:
+                    if proj_name == "q_proj":
+                        out_chunk = b_scaled_t.shape[0] // resolved_tp_size
+                        b_scaled_t = b_scaled_t[
+                            resolved_tp_rank * out_chunk : (resolved_tp_rank + 1) * out_chunk,
+                            :,
+                        ]
+                    elif proj_name in ("k_proj", "v_proj"):
+                        if total_num_kv_heads >= resolved_tp_size:
+                            kv_chunk = b_scaled_t.shape[0] // resolved_tp_size
+                            b_scaled_t = b_scaled_t[
+                                resolved_tp_rank * kv_chunk : (resolved_tp_rank + 1) * kv_chunk,
+                                :,
+                            ]
+                        else:
+                            reps = resolved_tp_size // max(1, total_num_kv_heads)
+                            kv_shard = resolved_tp_rank // max(1, reps)
+                            kv_chunk = b_scaled_t.shape[0] // max(1, total_num_kv_heads)
+                            b_scaled_t = b_scaled_t[
+                                kv_shard * kv_chunk : (kv_shard + 1) * kv_chunk,
+                                :,
+                            ]
+                    elif proj_name == "o_proj":
+                        in_chunk = a_t.shape[1] // resolved_tp_size
+                        a_t = a_t[
+                            :,
+                            resolved_tp_rank * in_chunk : (resolved_tp_rank + 1) * in_chunk,
+                        ]
+
+                pairs[proj_name] = (
+                    a_t.to(device=dev, dtype=dtype).contiguous(),
+                    b_scaled_t.to(device=dev, dtype=dtype).contiguous(),
+                )
+
+            layer_packs[l_idx] = GlobalNoPELoRALayerTensors(
+                layer_idx=l_idx,
+                q_pair=pairs["q_proj"],
+                k_pair=pairs["k_proj"],
+                v_pair=pairs["v_proj"],
+                o_pair=pairs["o_proj"],
+                tp_all_reduce_o=(resolved_tp_size > 1 and pairs["o_proj"] is not None),
+            )
+
+        return cls(
+            lora_path=path,
+            layers=layer_packs,
+            rank=rank,
+            alpha=alpha,
+            scaling=scaling,
+            target_projections=target_projs,
+            device=dev,
+            dtype=dtype,
+        )
+
+
+def load_global_nope_lora_serving_pack(
+    lora_path: str | Path,
+    *,
+    device: torch.device | str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+    tp_size: int | None = None,
+    tp_rank: int | None = None,
+) -> GlobalNoPELoRAServingPack:
+    """Load a ``global_nope_lora_bf16.safetensors`` checkpoint for ``vLLM`` Global-NoPE serving."""
+    return GlobalNoPELoRAServingPack.from_safetensors(
+        lora_path=lora_path,
+        device=device,
+        dtype=dtype,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+    )
+
+
 _PLUGIN_REGISTERED: bool = False
 _CUSTOM_OP_REGISTERED: bool = False
 _ACTIVE_CONFIG: SparseServingConfig | None = None
 _ACTIVE_RUNNERS_BY_DEVICE: dict[torch.device, VLLMPagedGlobalSparseRunner] = {}
+_ACTIVE_LORA_PACKS_BY_KEY: dict[tuple[str, torch.device, torch.dtype], GlobalNoPELoRAServingPack] = {}
 _LAYER_NAME_TO_IDX: dict[str, int] = {}
 
 
@@ -3752,6 +3992,30 @@ def get_active_sparse_serving_config() -> SparseServingConfig:
     if _ACTIVE_CONFIG is None:
         _ACTIVE_CONFIG = SparseServingConfig.from_env()
     return _ACTIVE_CONFIG
+
+
+def reset_vllm_lora_pack_cache() -> None:
+    """Clear cached ``GlobalNoPELoRAServingPack`` GPU packs (useful for unit tests)."""
+    _ACTIVE_LORA_PACKS_BY_KEY.clear()
+
+
+def _get_or_create_lora_pack(
+    device: torch.device,
+    dtype: torch.dtype = torch.bfloat16,
+) -> GlobalNoPELoRAServingPack | None:
+    cfg = get_active_sparse_serving_config()
+    if cfg.lora_path is None:
+        return None
+    cache_key = (str(cfg.lora_path), device, dtype)
+    pack = _ACTIVE_LORA_PACKS_BY_KEY.get(cache_key)
+    if pack is None:
+        pack = GlobalNoPELoRAServingPack.from_safetensors(
+            lora_path=cfg.lora_path,
+            device=device,
+            dtype=dtype,
+        )
+        _ACTIVE_LORA_PACKS_BY_KEY[cache_key] = pack
+    return pack
 
 
 def _get_or_create_runner(device: torch.device) -> VLLMPagedGlobalSparseRunner:
@@ -4117,6 +4381,20 @@ def _patch_muse_glimmer_attention(mg_mod: Any) -> None:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
+        # Optional Phase-2 Global-NoPE QKV LoRA low-rank residual (applied BEFORE qk_norm;
+        # static-shape BF16 cuBLAS ops -> 100% FULL CUDAGraph compatible on NVFP4 & BF16!):
+        lora_pack = _get_or_create_lora_pack(
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        lora_layer = (
+            lora_pack.get_layer(int(self.layer_idx))
+            if lora_pack is not None
+            else None
+        )
+        if lora_layer is not None:
+            q, k, v = lora_layer.apply_qkv(hidden_states, q, k, v)
+
         if getattr(self, "use_qk_norm", True):
             q = q.reshape(-1, self.head_dim)
             q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
@@ -4184,6 +4462,8 @@ def _patch_muse_glimmer_attention(mg_mod: Any) -> None:
         if has_gate:
             attn_output = gate_sig * attn_output
         output, _ = self.o_proj(attn_output)
+        if lora_layer is not None:
+            output = lora_layer.apply_o(attn_output, output)
         return output
 
     attn_cls.forward = _patched_muse_glimmer_attention_forward
@@ -4274,6 +4554,7 @@ def register_vllm_sparse_plugin() -> bool:
     """Idempotent ``vllm.general_plugins`` entry point invoked by API server & EngineCore workers."""
     global _PLUGIN_REGISTERED, _ACTIVE_CONFIG
     _ACTIVE_CONFIG = SparseServingConfig.from_env()
+    _ACTIVE_LORA_PACKS_BY_KEY.clear()
 
     import vllm.model_executor.models.muse_glimmer as mg_mod
 
@@ -4297,12 +4578,13 @@ def register_vllm_sparse_plugin() -> bool:
     _PLUGIN_REGISTERED = True
     logger.warning(
         "[muse_sparse] Registered Global NoPE sparse-attention plugin (13 layers=%s, "
-        "mode=%s, budget=%s, weights=%s).",
+        "mode=%s, budget=%s, weights=%s, lora=%s).",
         list(GLOBAL_NOPE_LAYER_INDICES),
         _ACTIVE_CONFIG.mode,
         _ACTIVE_CONFIG.budget_label,
         _ACTIVE_CONFIG.weights_path
         if _ACTIVE_CONFIG.mode == "hnsar"
         else _ACTIVE_CONFIG.calibrated_json_path,
+        str(_ACTIVE_CONFIG.lora_path) if _ACTIVE_CONFIG.lora_path is not None else "none",
     )
     return True
