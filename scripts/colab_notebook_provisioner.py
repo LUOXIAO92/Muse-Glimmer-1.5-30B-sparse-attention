@@ -18,18 +18,22 @@ Operational invariants:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+import uuid
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -52,6 +56,13 @@ DEFAULT_KEEPALIVE_INTERVAL_SEC = 15.0
 DEFAULT_NEW_TIMEOUT_SEC = 90.0
 DEFAULT_STOP_TIMEOUT_SEC = 45.0
 DEFAULT_MAX_TOTAL_MINUTES = 115.0
+DEFAULT_POLLING_MODE = "async_1.5s_pipeline"
+DEFAULT_MAX_INFLIGHT = 26
+DEFAULT_ASYNC_MAX_WORKERS = 32
+DEFAULT_MIN_EFFECTIVE_INFLIGHT = 3
+DEFAULT_RATE_LIMIT_PAUSE_SEC = 5.0
+DEFAULT_CRED_REFRESH_MARGIN_SEC = 300.0
+DEFAULT_ORPHAN_SWEEP_DELAYS_SEC: tuple[float, ...] = (2.0, 18.0, 38.0)
 
 DEFAULT_HF_REPO_ID = "meta-models/Muse-Glimmer-1.5-30B"
 DEFAULT_PUBLIC_REPO_URL = (
@@ -303,7 +314,485 @@ def sanitize_text_for_log(text: str, secrets: Sequence[str] = ()) -> str:
         if secret:
             cleaned = cleaned.replace(secret, "***REDACTED***")
     cleaned = re.sub(r"\bhf_[A-Za-z0-9]{10,}\b", "***REDACTED_HF_TOKEN***", cleaned)
+    cleaned = re.sub(r"\bya29\.[A-Za-z0-9._-]{16,}\b", "***REDACTED_GOOGLE_TOKEN***", cleaned)
     return cleaned
+
+
+@dataclasses.dataclass(frozen=True)
+class AllocatedAssignment:
+    """Normalized Colab server-side runtime assignment returned by `/tun/m/assign` or `/assignments`."""
+
+    endpoint: str
+    token: str
+    url: str
+    token_expires_at: datetime | None
+    variant: str = "GPU"
+    accelerator: str = "G4"
+    machine_shape: str = "STANDARD"
+
+
+@dataclasses.dataclass(frozen=True)
+class PollAttemptOutcome:
+    """Result of a single non-blocking in-process `/tun/m/assign` HTTP attempt."""
+
+    status: str  # allocated | retryable_503 | too_many_412 | rate_limited_429 | cancelled | error
+    assignment: AllocatedAssignment | None = None
+    http_status: int | None = None
+    error: str | None = None
+
+
+def resolve_colab_cli_site_packages(colab_bin: str = DEFAULT_COLAB_BIN) -> list[Path]:
+    """Locate `colab_cli`'s `site-packages` directory from the resolved `colab` CLI binary."""
+    resolved_bin = shutil.which(colab_bin)
+    if not resolved_bin:
+        return []
+    bin_path = Path(resolved_bin).resolve()
+    # Typical uv/venv layout: <venv>/bin/colab -> <venv>/lib/python*/site-packages
+    venv_root = bin_path.parent.parent
+    candidates = sorted(
+        p for p in venv_root.glob("lib/python*/site-packages") if p.is_dir()
+    )
+    return candidates
+
+
+def ensure_colab_cli_importable(colab_bin: str = DEFAULT_COLAB_BIN) -> list[Path]:
+    """Append `colab_cli`'s `site-packages` to `sys.path` idempotently when needed."""
+    added: list[Path] = []
+    for sp in resolve_colab_cli_site_packages(colab_bin):
+        sp_str = str(sp)
+        if sp_str not in sys.path:
+            sys.path.append(sp_str)
+            added.append(sp)
+    return added
+
+
+def _abort_requests_session(req_sess: Any) -> None:
+    """Close a `requests.Session` and best-effort abort any active underlying sockets."""
+    try:
+        adapters = getattr(req_sess, "adapters", None) or {}
+        for adapter in list(adapters.values()):
+            pm = getattr(adapter, "poolmanager", None)
+            pools = getattr(pm, "pools", None)
+            if pools is None:
+                continue
+            try:
+                pool_objs = list(pools.values())
+            except Exception:
+                pool_objs = []
+            for pool in pool_objs:
+                q = getattr(pool, "pool", None)
+                queue_items = getattr(q, "queue", None)
+                if queue_items is not None:
+                    for conn in list(queue_items):
+                        sock = getattr(conn, "sock", None)
+                        if sock is not None:
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except Exception:
+                                pass
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+    except Exception:
+        pass
+    try:
+        req_sess.close()
+    except Exception:
+        pass
+
+
+class LiveColabAsyncBackend:
+    """In-process Colab HTTP allocation & control client sharing ONE refreshed ADC token."""
+
+    def __init__(
+        self,
+        *,
+        colab_bin: str = DEFAULT_COLAB_BIN,
+        auth: str = DEFAULT_AUTH_MODE,
+        cred_refresh_margin_sec: float = DEFAULT_CRED_REFRESH_MARGIN_SEC,
+        connect_timeout_sec: float = 10.0,
+        read_timeout_sec: float = 45.0,
+    ) -> None:
+        ensure_colab_cli_importable(colab_bin)
+        import requests as _requests
+        from google.auth.transport.requests import (
+            AuthorizedSession as _AuthorizedSession,
+            Request as _GoogleAuthRequest,
+        )
+        from colab_cli.auth import (
+            AuthProvider as _AuthProvider,
+            _get_adc_credentials,
+            _get_google_auth_credentials,
+        )
+        from colab_cli.client import (
+            ACCEPT_JSON_HEADER,
+            COLAB_CLIENT_AGENT_HEADER,
+            COLAB_XSRF_TOKEN_HEADER,
+            Client as _ColabClient,
+            Prod as _Prod,
+            TUN_ENDPOINT,
+            XSSI_PREFIX,
+            uuid_to_web_safe_base64,
+        )
+        from colab_cli.state import SessionState as _SessionState, StateStore as _StateStore
+
+        self._requests = _requests
+        self._GoogleAuthRequest = _GoogleAuthRequest
+        self._ColabClient = _ColabClient
+        self._Prod = _Prod
+        self._SessionState = _SessionState
+        self._StateStore = _StateStore
+        self._accept_header = ACCEPT_JSON_HEADER
+        self._agent_header = COLAB_CLIENT_AGENT_HEADER
+        self._xsrf_header = COLAB_XSRF_TOKEN_HEADER
+        self._tun_endpoint = TUN_ENDPOINT
+        self._xssi_prefix = XSSI_PREFIX
+        self._uuid_to_b64 = uuid_to_web_safe_base64
+
+        self._env = _Prod()
+        self._auth_mode = auth.lower().strip()
+        self._cred_refresh_margin_sec = float(cred_refresh_margin_sec)
+        self._timeout = (float(connect_timeout_sec), float(read_timeout_sec))
+
+        self._cred_lock = threading.Lock()
+        self._control_lock = threading.Lock()
+        self._sessions_lock = threading.Lock()
+        self._active_sessions: set[Any] = set()
+        self._active_sockets: set[Any] = set()
+
+        if self._auth_mode == _AuthProvider.ADC.value:
+            self._creds = _get_adc_credentials()
+        else:
+            oauth_cfg = os.path.expanduser("~/.colab-cli-oauth-config.json")
+            self._creds = _get_google_auth_credentials(oauth_cfg)
+
+        self._control_session = _AuthorizedSession(self._creds)
+        self._control_client = _ColabClient(self._env, self._control_session)
+        self._store = _StateStore()
+
+    def _seconds_until_expiry(self) -> float:
+        expiry = getattr(self._creds, "expiry", None)
+        if expiry is None:
+            return 0.0
+        if expiry.tzinfo is None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+        else:
+            now = datetime.now(timezone.utc)
+        return (expiry - now).total_seconds()
+
+    def _get_valid_access_token(self, *, force_refresh: bool = False) -> str:
+        with self._cred_lock:
+            token = getattr(self._creds, "token", None)
+            valid = bool(getattr(self._creds, "valid", False))
+            remaining = self._seconds_until_expiry()
+            if (
+                force_refresh
+                or not token
+                or not valid
+                or remaining < self._cred_refresh_margin_sec
+            ):
+                self._creds.refresh(self._GoogleAuthRequest())
+                token = getattr(self._creds, "token", None)
+            if not token:
+                raise RuntimeError("ADC credential refresh produced empty access token")
+            return str(token)
+
+    def _build_assign_url_and_params(
+        self, target: PollTarget
+    ) -> tuple[str, dict[str, str]]:
+        nbh = self._uuid_to_b64(uuid.uuid4())
+        url = f"{self._env.domain.rstrip('/')}{self._tun_endpoint}/assign"
+        params: dict[str, str] = {
+            "nbh": nbh,
+            "variant": "GPU",
+            "accelerator": target.gpu,
+            "authuser": "0",
+        }
+        if target.high_mem:
+            params["shape"] = "hm"
+        return url, params
+
+    def _strip_xssi(self, raw_text: str) -> str:
+        if raw_text.startswith(self._xssi_prefix):
+            return raw_text[len(self._xssi_prefix) :]
+        return raw_text
+
+    def _parse_assignment_dict(
+        self, data: Mapping[str, Any], target: PollTarget
+    ) -> AllocatedAssignment:
+        proxy = data.get("runtimeProxyInfo") or {}
+        token = str(proxy.get("token") or "")
+        url = str(proxy.get("url") or "")
+        expires_in = int(proxy.get("tokenExpiresInSeconds") or 3600)
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        return AllocatedAssignment(
+            endpoint=str(data["endpoint"]),
+            token=token,
+            url=url,
+            token_expires_at=expires_at,
+            variant="GPU",
+            accelerator=str(data.get("accelerator") or target.gpu),
+            machine_shape="HIGH_RAM" if target.high_mem else "STANDARD",
+        )
+
+    def _new_tracked_session(self, access_token: str) -> tuple[Any, set[Any]]:
+        req_sess = self._requests.Session()
+        sock_set: set[Any] = set()
+        sessions_lock = self._sessions_lock
+        active_sockets = self._active_sockets
+        base_adapter_cls = self._requests.adapters.HTTPAdapter
+
+        class _AbortableHTTPAdapter(base_adapter_cls):
+            def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+                super().init_poolmanager(*args, **kwargs)
+                self.poolmanager.pool_classes_by_scheme = dict(
+                    self.poolmanager.pool_classes_by_scheme
+                )
+                orig_http = self.poolmanager.pool_classes_by_scheme["http"]
+                orig_https = self.poolmanager.pool_classes_by_scheme["https"]
+
+                class _TrackedHTTPConn(orig_http.ConnectionCls):
+                    def connect(self_conn: Any) -> None:
+                        super().connect()
+                        if self_conn.sock is not None:
+                            with sessions_lock:
+                                sock_set.add(self_conn.sock)
+                                active_sockets.add(self_conn.sock)
+
+                class _TrackedHTTPSConn(orig_https.ConnectionCls):
+                    def connect(self_conn: Any) -> None:
+                        super().connect()
+                        if self_conn.sock is not None:
+                            with sessions_lock:
+                                sock_set.add(self_conn.sock)
+                                active_sockets.add(self_conn.sock)
+
+                class _HTTPPool(orig_http):
+                    ConnectionCls = _TrackedHTTPConn
+
+                class _HTTPSPool(orig_https):
+                    ConnectionCls = _TrackedHTTPSConn
+
+                self.poolmanager.pool_classes_by_scheme["http"] = _HTTPPool
+                self.poolmanager.pool_classes_by_scheme["https"] = _HTTPSPool
+
+        adapter = _AbortableHTTPAdapter(pool_connections=1, pool_maxsize=1)
+        req_sess.mount("http://", adapter)
+        req_sess.mount("https://", adapter)
+        req_sess.headers.update(
+            {
+                "Authorization": f"Bearer {access_token}",
+                self._accept_header["key"]: self._accept_header["value"],
+                self._agent_header["key"]: self._agent_header["value"],
+            }
+        )
+        return req_sess, sock_set
+
+    def attempt_assign(
+        self,
+        target: PollTarget,
+        cancel_event: threading.Event,
+    ) -> PollAttemptOutcome:
+        if cancel_event.is_set():
+            return PollAttemptOutcome(status="cancelled")
+        try:
+            access_token = self._get_valid_access_token()
+        except Exception as exc:
+            return PollAttemptOutcome(
+                status="error",
+                error=f"credential refresh failed ({type(exc).__name__})",
+            )
+
+        req_sess, sock_set = self._new_tracked_session(access_token)
+        with self._sessions_lock:
+            if cancel_event.is_set():
+                req_sess.close()
+                return PollAttemptOutcome(status="cancelled")
+            self._active_sessions.add(req_sess)
+
+        try:
+            url, params = self._build_assign_url_and_params(target)
+            get_resp = req_sess.get(url, params=params, timeout=self._timeout)
+            if cancel_event.is_set():
+                return PollAttemptOutcome(status="cancelled")
+            if get_resp.status_code in (401, 403):
+                try:
+                    self._get_valid_access_token(force_refresh=True)
+                except Exception:
+                    pass
+                return PollAttemptOutcome(
+                    status="error",
+                    http_status=get_resp.status_code,
+                    error=f"GET /tun/m/assign returned HTTP {get_resp.status_code}",
+                )
+            if get_resp.status_code == 412:
+                return PollAttemptOutcome(
+                    status="too_many_412",
+                    http_status=412,
+                    error=f"GET /tun/m/assign returned HTTP 412 ({target.name})",
+                )
+            if get_resp.status_code == 429:
+                return PollAttemptOutcome(
+                    status="rate_limited_429",
+                    http_status=429,
+                    error=f"GET /tun/m/assign returned HTTP 429 ({target.name})",
+                )
+            if get_resp.status_code in (502, 503, 504):
+                return PollAttemptOutcome(
+                    status="retryable_503",
+                    http_status=get_resp.status_code,
+                    error=f"Backend returned HTTP {get_resp.status_code} on GET assign ({target.name})",
+                )
+            if not get_resp.ok:
+                return PollAttemptOutcome(
+                    status="error",
+                    http_status=get_resp.status_code,
+                    error=f"GET /tun/m/assign failed: HTTP {get_resp.status_code}",
+                )
+
+            get_body = json.loads(self._strip_xssi(get_resp.text))
+            if "endpoint" in get_body and "runtimeProxyInfo" in get_body:
+                return PollAttemptOutcome(
+                    status="allocated",
+                    assignment=self._parse_assignment_dict(get_body, target),
+                    http_status=200,
+                )
+            xsrf_token = str(get_body.get("token") or "")
+            if not xsrf_token:
+                return PollAttemptOutcome(
+                    status="error",
+                    error="Missing XSRF token in GET /tun/m/assign response",
+                )
+
+            if cancel_event.is_set():
+                return PollAttemptOutcome(status="cancelled")
+
+            post_resp = req_sess.post(
+                url,
+                params=params,
+                headers={self._xsrf_header["key"]: xsrf_token},
+                data=b"{}",
+                timeout=self._timeout,
+            )
+            if post_resp.ok:
+                post_body = json.loads(self._strip_xssi(post_resp.text))
+                return PollAttemptOutcome(
+                    status="allocated",
+                    assignment=self._parse_assignment_dict(post_body, target),
+                    http_status=post_resp.status_code,
+                )
+            if cancel_event.is_set():
+                return PollAttemptOutcome(status="cancelled")
+            if post_resp.status_code == 412:
+                return PollAttemptOutcome(
+                    status="too_many_412",
+                    http_status=412,
+                    error=f"Backend returned HTTP 412 while allocating {target.name}",
+                )
+            if post_resp.status_code == 429:
+                return PollAttemptOutcome(
+                    status="rate_limited_429",
+                    http_status=429,
+                    error=f"Backend returned HTTP 429 while allocating {target.name}",
+                )
+            if post_resp.status_code in (502, 503, 504):
+                return PollAttemptOutcome(
+                    status="retryable_503",
+                    http_status=post_resp.status_code,
+                    error=f"Backend returned HTTP {post_resp.status_code} while allocating {target.name}",
+                )
+            if post_resp.status_code in (401, 403):
+                try:
+                    self._get_valid_access_token(force_refresh=True)
+                except Exception:
+                    pass
+            return PollAttemptOutcome(
+                status="error",
+                http_status=post_resp.status_code,
+                error=f"POST /tun/m/assign failed ({target.name}): HTTP {post_resp.status_code}",
+            )
+        except Exception as exc:
+            if cancel_event.is_set():
+                return PollAttemptOutcome(status="cancelled")
+            return PollAttemptOutcome(
+                status="error",
+                error=f"{type(exc).__name__} while allocating {target.name}",
+            )
+        finally:
+            with self._sessions_lock:
+                self._active_sessions.discard(req_sess)
+                for sk in sock_set:
+                    self._active_sockets.discard(sk)
+            try:
+                req_sess.close()
+            except Exception:
+                pass
+
+    def cancel_all_inflight(self) -> int:
+        with self._sessions_lock:
+            sessions_snapshot = list(self._active_sessions)
+            sockets_snapshot = list(self._active_sockets)
+            self._active_sessions.clear()
+            self._active_sockets.clear()
+        for sk in sockets_snapshot:
+            try:
+                sk.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sk.close()
+            except Exception:
+                pass
+        for req_sess in sessions_snapshot:
+            _abort_requests_session(req_sess)
+        return len(sessions_snapshot)
+
+    def list_assignments(self) -> list[AllocatedAssignment]:
+        with self._control_lock:
+            self._get_valid_access_token()
+            raw_list = self._control_client.list_assignments()
+            result: list[AllocatedAssignment] = []
+            for item in raw_list:
+                proxy = item.runtime_proxy_info
+                variant_val = getattr(item.variant, "name", str(item.variant))
+                accel_val = getattr(item.accelerator, "value", str(item.accelerator))
+                shape_val = getattr(item.machine_shape, "name", str(item.machine_shape))
+                result.append(
+                    AllocatedAssignment(
+                        endpoint=str(item.endpoint),
+                        token=str(proxy.token),
+                        url=str(proxy.url),
+                        token_expires_at=proxy.expires_at(),
+                        variant=str(variant_val),
+                        accelerator=str(accel_val),
+                        machine_shape=str(shape_val),
+                    )
+                )
+            return result
+
+    def unassign(self, endpoint: str) -> None:
+        with self._control_lock:
+            self._get_valid_access_token()
+            self._control_client.unassign(endpoint)
+
+    def save_session(self, name: str, assignment: AllocatedAssignment) -> None:
+        with self._control_lock:
+            sess_state = self._SessionState(
+                name=name,
+                token=assignment.token,
+                url=assignment.url,
+                endpoint=assignment.endpoint,
+                token_expires_at=assignment.token_expires_at,
+                variant=assignment.variant,
+                accelerator=assignment.accelerator,
+                machine_shape=assignment.machine_shape,
+            )
+            self._store.add(sess_state)
+
+    def remove_session(self, name: str) -> None:
+        with self._control_lock:
+            self._store.remove(name)
 
 
 def load_hf_token_silently(token_file: str | Path | None = None) -> str | None:
@@ -1219,12 +1708,25 @@ class ProvisionerConfig:
     run_keepalive: bool = True
     clear_stale_handover_flag: bool = True
     reuse_existing_session: bool = True
-    concurrent_polling: bool = True
+    polling_mode: str = DEFAULT_POLLING_MODE
+    concurrent_polling: bool | None = None
     stagger_scale: float = 1.0
+    max_inflight: int = DEFAULT_MAX_INFLIGHT
+    async_max_workers: int = DEFAULT_ASYNC_MAX_WORKERS
+    rate_limit_pause_sec: float = DEFAULT_RATE_LIMIT_PAUSE_SEC
+    orphan_sweep_delays_sec: tuple[float, ...] = DEFAULT_ORPHAN_SWEEP_DELAYS_SEC
+
+    def resolved_polling_mode(self) -> str:
+        """Resolve effective polling mode (`async_1.5s_pipeline`, `concurrent_3way`, `sequential`)."""
+        if self.concurrent_polling is False:
+            return "sequential"
+        if self.concurrent_polling is True and self.polling_mode == DEFAULT_POLLING_MODE:
+            return "concurrent_3way"
+        return self.polling_mode
 
 
 class ColabNotebookProvisioner:
-    """Polls Colab G4/A100-80G (default 3-way concurrent staggered) & runs 100% `.ipynb` setup."""
+    """Polls Colab G4/A100-80G (default async 1.5s pipelined) & runs 100% `.ipynb` setup."""
 
     def __init__(
         self,
@@ -1234,14 +1736,17 @@ class ColabNotebookProvisioner:
         stream_cmd: Callable[[Sequence[str], Callable[[str], None]], int] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        async_backend: Any | None = None,
     ) -> None:
         self.cfg = config
         self.session: str = self.cfg.session
+        self.polling_mode: str = self.cfg.resolved_polling_mode()
         self._has_custom_run_cmd = run_cmd is not None
         self._run_cmd = run_cmd or self._default_run_cmd
         self._stream_cmd = stream_cmd or self._default_stream_cmd
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
+        self._async_backend = async_backend
         self._start_monotonic = self._monotonic()
         self._secrets: list[str] = []
         self._state_lock = threading.Lock()
@@ -1250,18 +1755,19 @@ class ColabNotebookProvisioner:
         self._winner_event = threading.Event()
         self._stop_all_event = threading.Event()
         self._inflight_procs: dict[str, subprocess.Popen[str]] = {}
+        self._sweep_threads: list[threading.Thread] = []
         slots = build_concurrent_poll_slots(self.cfg.session)
+        if self.polling_mode == "concurrent_3way":
+            active_slots = [f"{s.session}:{s.target.name}" for s in slots]
+        else:
+            active_slots = [f"{self.cfg.session}:G4", f"{self.cfg.session}:A100_HIGH_MEM"]
         self.status: dict[str, Any] = {
             "phase": "INITIALIZING",
             "session": self.session,
-            "polling_mode": (
-                "concurrent_3way" if self.cfg.concurrent_polling else "sequential"
-            ),
-            "active_slots": (
-                [f"{s.session}:{s.target.name}" for s in slots]
-                if self.cfg.concurrent_polling
-                else [f"{self.cfg.session}:G4", f"{self.cfg.session}:A100_HIGH_MEM"]
-            ),
+            "polling_mode": self.polling_mode,
+            "active_slots": active_slots,
+            "inflight_requests": 0,
+            "effective_max_inflight": self.cfg.max_inflight,
             "attempt": 0,
             "last_target": None,
             "last_error": None,
@@ -1624,7 +2130,7 @@ class ColabNotebookProvisioner:
                 notebooks["verify_setup"], session_name=sess_name
             )
             if rc == 0 and events.get("gpu_check", {}).get("ok"):
-                if self.cfg.concurrent_polling:
+                if self.polling_mode == "concurrent_3way":
                     self._cleanup_non_winning_sessions(sess_name, candidate_sessions)
                 return True, True
             if rc == LOW_VRAM_EXIT_CODE or (
@@ -1644,7 +2150,7 @@ class ColabNotebookProvisioner:
                     notebooks["verify_setup"], session_name=sess_name
                 )
                 if rc2 == 0:
-                    if self.cfg.concurrent_polling:
+                    if self.polling_mode == "concurrent_3way":
                         self._cleanup_non_winning_sessions(sess_name, candidate_sessions)
                     return True, True
                 err_msg = (
@@ -1653,7 +2159,7 @@ class ColabNotebookProvisioner:
                     + " | ".join(tail2[-5:])
                 )
                 print(f"[provisioner] ERROR: {err_msg}", flush=True)
-                if self.cfg.concurrent_polling:
+                if self.polling_mode == "concurrent_3way":
                     self._cleanup_non_winning_sessions(sess_name, candidate_sessions)
                 self._update_status(
                     phase="ENV_SETUP_FAILED_GPU_KEPT_ALIVE",
@@ -1669,11 +2175,557 @@ class ColabNotebookProvisioner:
             self._stop_session(sess_name)
         return False, False
 
+    def _get_async_backend(self) -> Any:
+        if self._async_backend is None:
+            self._async_backend = LiveColabAsyncBackend(
+                colab_bin=self.cfg.colab_bin,
+                auth=self.cfg.auth,
+            )
+        return self._async_backend
+
+    def _spawn_triple_orphan_sweep(
+        self,
+        backend: Any,
+        winner_endpoint: str,
+    ) -> threading.Thread:
+        """Spawn background server-side orphan sweep at t=+2s, +18s, +38s while Cell 2 runs."""
+        delays = tuple(float(d) for d in self.cfg.orphan_sweep_delays_sec)
+
+        def _sweep_worker() -> None:
+            elapsed = 0.0
+            for idx, target_t in enumerate(delays, start=1):
+                wait_sec = max(0.0, target_t - elapsed)
+                if wait_sec > 0.0:
+                    time.sleep(wait_sec)
+                elapsed = target_t
+                try:
+                    assignments = backend.list_assignments()
+                except Exception as exc:
+                    print(
+                        f"[provisioner] [orphan-sweep {idx}/{len(delays)} t=+{target_t:g}s] "
+                        f"list_assignments failed ({type(exc).__name__})",
+                        flush=True,
+                    )
+                    continue
+                extras = [
+                    a for a in assignments if str(a.endpoint) != str(winner_endpoint)
+                ]
+                if not extras:
+                    print(
+                        f"[provisioner] [orphan-sweep {idx}/{len(delays)} t=+{target_t:g}s] "
+                        f"Clean: only winning endpoint '{winner_endpoint}' active.",
+                        flush=True,
+                    )
+                    continue
+                for extra in extras:
+                    print(
+                        f"[provisioner] [orphan-sweep {idx}/{len(delays)} t=+{target_t:g}s] "
+                        f"Unassigning non-winning endpoint '{extra.endpoint}' "
+                        f"({extra.accelerator}) for zero double-billing...",
+                        flush=True,
+                    )
+                    try:
+                        backend.unassign(extra.endpoint)
+                    except Exception as exc:
+                        print(
+                            f"[provisioner] [orphan-sweep] Warning: unassign '{extra.endpoint}' "
+                            f"failed ({type(exc).__name__})",
+                            flush=True,
+                        )
+
+        th = threading.Thread(
+            target=_sweep_worker,
+            name="colab-triple-orphan-sweep",
+            daemon=True,
+        )
+        th.start()
+        self._sweep_threads.append(th)
+        return th
+
     def _poll_and_setup(self, notebooks: Mapping[str, Path]) -> bool:
         """Step A: Poll Colab G4 / A100 (--high-mem), verify >=75 GiB VRAM, and set up env."""
-        if self.cfg.concurrent_polling:
+        if self.polling_mode == "async_1.5s_pipeline":
+            return self._poll_and_setup_async_pipeline(notebooks)
+        if self.polling_mode == "concurrent_3way":
             return self._poll_and_setup_concurrent(notebooks)
         return self._poll_and_setup_sequential(notebooks)
+
+    def _poll_and_setup_async_pipeline(self, notebooks: Mapping[str, Path]) -> bool:
+        """True asynchronous 1.5s non-blocking metronome pipeline with instant cancellation."""
+        reused_done, reused_ok = self._try_reuse_existing_sessions(
+            notebooks, [self.session]
+        )
+        if reused_done:
+            return reused_ok
+
+        backend = self._get_async_backend()
+
+        # Also check if a server-side G4/A100 assignment exists outside local StateStore:
+        if self.cfg.reuse_existing_session:
+            try:
+                existing_server = backend.list_assignments()
+            except Exception:
+                existing_server = []
+            for item in existing_server:
+                if item.accelerator.upper() in ("G4", "A100"):
+                    print(
+                        f"[provisioner] Found unclaimed server assignment '{item.endpoint}' "
+                        f"({item.accelerator}); saving as '{self.session}' and verifying...",
+                        flush=True,
+                    )
+                    backend.save_session(self.session, item)
+                    self._update_status(
+                        phase="VERIFYING_GPU",
+                        session=self.session,
+                        inflight_requests=0,
+                        last_error=None,
+                    )
+                    sweep_started = [False]
+
+                    def _on_reuse_gpu_ok(_gpu_data: dict[str, Any]) -> None:
+                        if not sweep_started[0]:
+                            sweep_started[0] = True
+                            self._spawn_triple_orphan_sweep(backend, item.endpoint)
+
+                    rc, events, tail = self._exec_notebook(
+                        notebooks["verify_setup"],
+                        session_name=self.session,
+                        on_gpu_verified=_on_reuse_gpu_ok,
+                    )
+                    gpu_info = events.get("gpu_check", {})
+                    if rc == 0 and gpu_info.get("ok"):
+                        _on_reuse_gpu_ok(gpu_info)
+                        return True
+                    if rc == LOW_VRAM_EXIT_CODE or (gpu_info and not gpu_info.get("ok")):
+                        try:
+                            backend.unassign(item.endpoint)
+                        except Exception:
+                            pass
+                        backend.remove_session(self.session)
+                        continue
+                    if gpu_info.get("ok"):
+                        _on_reuse_gpu_ok(gpu_info)
+                        rc2, events2, tail2 = self._exec_notebook(
+                            notebooks["verify_setup"], session_name=self.session
+                        )
+                        if rc2 == 0 and events2.get("gpu_check", {}).get("ok"):
+                            return True
+                        self._update_status(
+                            phase="ENV_SETUP_FAILED_GPU_KEPT_ALIVE",
+                            session=self.session,
+                            last_error="Cell 2 failed on verified server GPU: "
+                            + " | ".join(tail2[-5:]),
+                        )
+                        return False
+                    try:
+                        backend.unassign(item.endpoint)
+                    except Exception:
+                        pass
+                    backend.remove_session(self.session)
+
+        effective_max_inflight = max(
+            DEFAULT_MIN_EFFECTIVE_INFLIGHT, int(self.cfg.max_inflight)
+        )
+        max_workers = max(
+            int(self.cfg.async_max_workers), effective_max_inflight + 6
+        )
+        executor = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="colab-async-poll"
+        )
+
+        winner_lock = threading.Lock()
+        check_412_lock = threading.Lock()
+        candidate_ready_event = threading.Event()
+        verifying_event = threading.Event()
+        stop_dispatch_event = threading.Event()
+        wave_cancel_event = threading.Event()
+
+        dispatched = int(self.status.get("attempt") or 0)
+        inflight_box = [0]
+        winner_box: list[AllocatedAssignment | None] = [None]
+        winner_target_box: list[str | None] = [None]
+        winner_attempt_box = [0]
+        pause_until_box = [0.0]
+        last_412_cap_ts = [0.0]
+
+        def _claim_candidate(
+            assignment: AllocatedAssignment,
+            attempt_num: int,
+            target_label: str,
+        ) -> bool:
+            """Claim single candidate winner under mutex; unassign duplicates immediately."""
+            with winner_lock:
+                if (
+                    winner_box[0] is not None
+                    or verifying_event.is_set()
+                    or stop_dispatch_event.is_set()
+                ):
+                    if (
+                        winner_box[0] is None
+                        or assignment.endpoint != winner_box[0].endpoint
+                    ):
+                        print(
+                            f"[provisioner] [async #{attempt_num}] Duplicate/late allocation "
+                            f"'{assignment.endpoint}' ({assignment.accelerator}); "
+                            "unassigning immediately for zero double-billing...",
+                            flush=True,
+                        )
+                        try:
+                            backend.unassign(assignment.endpoint)
+                        except Exception as exc:
+                            print(
+                                f"[provisioner] Warning: duplicate unassign failed "
+                                f"({type(exc).__name__})",
+                                flush=True,
+                            )
+                    return False
+
+                winner_box[0] = assignment
+                winner_target_box[0] = target_label
+                winner_attempt_box[0] = attempt_num
+                verifying_event.set()
+                stop_dispatch_event.set()
+                wave_cancel_event.set()
+                aborted = backend.cancel_all_inflight()
+                print(
+                    f"[provisioner] [async #{attempt_num}] ALLOCATED {assignment.accelerator} "
+                    f"endpoint='{assignment.endpoint}'! Aborted {aborted} trailing in-flight "
+                    "requests immediately.",
+                    flush=True,
+                )
+                candidate_ready_event.set()
+                return True
+
+        def _run_one_attempt(
+            my_attempt: int,
+            target: PollTarget,
+            my_wave_cancel: threading.Event,
+        ) -> None:
+            nonlocal effective_max_inflight
+            try:
+                outcome: PollAttemptOutcome = backend.attempt_assign(
+                    target, my_wave_cancel
+                )
+            except Exception as exc:
+                outcome = PollAttemptOutcome(
+                    status="error",
+                    error=f"unexpected {type(exc).__name__} on {target.name}",
+                )
+            finally:
+                with self._state_lock:
+                    inflight_box[0] = max(0, inflight_box[0] - 1)
+                    cur_inflight = inflight_box[0]
+                    if not verifying_event.is_set() and not stop_dispatch_event.is_set():
+                        self.status["inflight_requests"] = cur_inflight
+
+            if outcome.status == "allocated" and outcome.assignment is not None:
+                _claim_candidate(outcome.assignment, my_attempt, target.name)
+                return
+
+            if outcome.status == "cancelled" or my_wave_cancel.is_set():
+                return
+
+            if outcome.status == "too_many_412":
+                with check_412_lock:
+                    if my_wave_cancel.is_set() or verifying_event.is_set():
+                        return
+                    try:
+                        server_assignments = backend.list_assignments()
+                    except Exception as exc:
+                        print(
+                            f"[provisioner] [async #{my_attempt}] HTTP 412 check "
+                            f"list_assignments failed ({type(exc).__name__})",
+                            flush=True,
+                        )
+                        return
+
+                    gpu_hit = next(
+                        (
+                            a
+                            for a in server_assignments
+                            if a.accelerator.upper() in ("G4", "A100")
+                        ),
+                        None,
+                    )
+                    if gpu_hit is not None:
+                        print(
+                            f"[provisioner] [async #{my_attempt}] HTTP 412 revealed active "
+                            f"{gpu_hit.accelerator} assignment '{gpu_hit.endpoint}'; claiming!",
+                            flush=True,
+                        )
+                        _claim_candidate(gpu_hit, my_attempt, gpu_hit.accelerator)
+                        return
+
+                    # Empty assignments => server caps concurrent pending /assign calls per user.
+                    now = self._monotonic()
+                    with self._state_lock:
+                        if now - last_412_cap_ts[0] >= 2.0 or effective_max_inflight > cur_inflight + 1:
+                            observed = max(cur_inflight + 1, DEFAULT_MIN_EFFECTIVE_INFLIGHT)
+                            new_cap = max(
+                                DEFAULT_MIN_EFFECTIVE_INFLIGHT,
+                                min(effective_max_inflight, observed) - 1,
+                            )
+                            if new_cap < effective_max_inflight:
+                                effective_max_inflight = new_cap
+                                last_412_cap_ts[0] = now
+                                print(
+                                    f"[provisioner] [async #{my_attempt}] HTTP 412 with empty "
+                                    f"assignments -> dynamically capping effective_max_inflight="
+                                    f"{effective_max_inflight}",
+                                    flush=True,
+                                )
+                                self.status["effective_max_inflight"] = effective_max_inflight
+                                self.status["last_error"] = (
+                                    f"HTTP 412 concurrent limit -> effective_max_inflight={effective_max_inflight}"
+                                )
+                                write_status_atomic(self.cfg.status_file, self.status)
+                return
+
+            if outcome.status == "rate_limited_429":
+                with self._state_lock:
+                    pause_until_box[0] = max(
+                        pause_until_box[0],
+                        self._monotonic() + self.cfg.rate_limit_pause_sec,
+                    )
+                    if not verifying_event.is_set() and not stop_dispatch_event.is_set():
+                        self.status["last_error"] = (
+                            f"HTTP 429 rate-limited ({target.name}); pausing "
+                            f"{self.cfg.rate_limit_pause_sec:g}s"
+                        )
+                        write_status_atomic(self.cfg.status_file, self.status)
+                print(
+                    f"[provisioner] [async #{my_attempt}] HTTP 429 ({target.name}); "
+                    f"pausing new dispatches for {self.cfg.rate_limit_pause_sec:g}s...",
+                    flush=True,
+                )
+                return
+
+            err_msg = sanitize_text_for_log(
+                outcome.error or f"status={outcome.status}", self._secrets
+            )
+            with self._state_lock:
+                prev_err = self.status.get("last_error")
+                if not verifying_event.is_set() and not stop_dispatch_event.is_set():
+                    self.status["phase"] = "POLLING"
+                    self.status["inflight_requests"] = inflight_box[0]
+                    self.status["effective_max_inflight"] = effective_max_inflight
+                    self.status["last_error"] = err_msg
+                    write_status_atomic(self.cfg.status_file, self.status)
+            if my_attempt <= 6 or my_attempt % 20 == 0 or err_msg != prev_err:
+                print(
+                    f"[provisioner] [async #{my_attempt}] ({target.name}, "
+                    f"inflight={inflight_box[0]}/{effective_max_inflight}) {err_msg}",
+                    flush=True,
+                )
+
+        print(
+            f"[provisioner] Starting async_1.5s_pipeline metronome "
+            f"(tick={self.cfg.poll_interval_sec}s, max_inflight={effective_max_inflight}, "
+            f"workers={max_workers}, strictly G4 <-> A100 --high-mem)...",
+            flush=True,
+        )
+
+        try:
+            next_tick = self._monotonic()
+            while True:
+                # 1. If a candidate GPU arrived, verify it on the main thread!
+                if candidate_ready_event.is_set():
+                    candidate = winner_box[0]
+                    assert candidate is not None
+                    backend.save_session(self.session, candidate)
+                    self._update_status(
+                        phase="VERIFYING_GPU",
+                        session=self.session,
+                        attempt=winner_attempt_box[0],
+                        last_target=winner_target_box[0] or candidate.accelerator,
+                        inflight_requests=0,
+                        effective_max_inflight=effective_max_inflight,
+                        last_error=None,
+                    )
+
+                    sweep_started = [False]
+
+                    def _on_verified_gpu(_gpu_data: dict[str, Any]) -> None:
+                        if not sweep_started[0]:
+                            sweep_started[0] = True
+                            self._spawn_triple_orphan_sweep(backend, candidate.endpoint)
+
+                    rc, events, tail = self._exec_notebook(
+                        notebooks["verify_setup"],
+                        session_name=self.session,
+                        on_gpu_verified=_on_verified_gpu,
+                    )
+                    gpu_info = events.get("gpu_check", {})
+
+                    if rc == 0 and gpu_info.get("ok"):
+                        _on_verified_gpu(gpu_info)
+                        return True
+
+                    if rc == LOW_VRAM_EXIT_CODE or (
+                        gpu_info and not gpu_info.get("ok")
+                    ):
+                        vram_val = gpu_info.get("vram_gib")
+                        gpu_name = gpu_info.get("gpu_name")
+                        print(
+                            f"[provisioner] Rejected {gpu_name} ({vram_val} GiB < "
+                            f"{self.cfg.min_vram_gib} GiB) on '{candidate.endpoint}'. "
+                            "Unassigning and resuming 1.5s async metronome...",
+                            flush=True,
+                        )
+                        self._update_status(
+                            phase="REJECTED_LOW_VRAM",
+                            session=self.session,
+                            last_error=(
+                                f"Rejected {gpu_name}: {vram_val} GiB < {self.cfg.min_vram_gib} GiB"
+                            ),
+                        )
+                        try:
+                            backend.unassign(candidate.endpoint)
+                        except Exception:
+                            pass
+                        backend.remove_session(self.session)
+                        with winner_lock:
+                            winner_box[0] = None
+                            winner_target_box[0] = None
+                            winner_attempt_box[0] = 0
+                            candidate_ready_event.clear()
+                            verifying_event.clear()
+                            stop_dispatch_event.clear()
+                            wave_cancel_event = threading.Event()
+                        next_tick = self._monotonic()
+                        continue
+
+                    if gpu_info.get("ok"):
+                        # GPU passed >=75 GiB — NEVER unassign or stop on Cell 2 software error!
+                        _on_verified_gpu(gpu_info)
+                        recovered = False
+                        for retry in range(1, 3):
+                            print(
+                                f"[provisioner] Retrying Cell 2 env setup (attempt {retry}/2) "
+                                "without releasing verified >=75 GiB GPU...",
+                                flush=True,
+                            )
+                            rc_retry, events_retry, tail = self._exec_notebook(
+                                notebooks["verify_setup"],
+                                session_name=self.session,
+                            )
+                            if rc_retry == 0 and events_retry.get("gpu_check", {}).get("ok"):
+                                recovered = True
+                                break
+                            self._sleep(2.0)
+                        if recovered:
+                            return True
+                        err_msg = (
+                            f"Cell 2 env setup failed on verified >=75 GiB GPU "
+                            f"('{self.session}', {gpu_info.get('gpu_name')}, "
+                            f"{gpu_info.get('vram_gib')} GiB); "
+                            "session intentionally KEPT ALIVE (no colab stop): "
+                            + " | ".join(tail[-5:])
+                        )
+                        print(f"[provisioner] ERROR: {err_msg}", flush=True)
+                        self._update_status(
+                            phase="ENV_SETUP_FAILED_GPU_KEPT_ALIVE",
+                            session=self.session,
+                            last_error=err_msg,
+                        )
+                        return False
+
+                    # Broken VM before Cell 1 GPU check: unassign & resume metronome
+                    self._update_status(
+                        phase="POLLING",
+                        last_error="verify_setup failed before GPU verification: "
+                        + " | ".join(tail[-3:]),
+                    )
+                    try:
+                        backend.unassign(candidate.endpoint)
+                    except Exception:
+                        pass
+                    backend.remove_session(self.session)
+                    with winner_lock:
+                        winner_box[0] = None
+                        winner_target_box[0] = None
+                        winner_attempt_box[0] = 0
+                        candidate_ready_event.clear()
+                        verifying_event.clear()
+                        stop_dispatch_event.clear()
+                        wave_cancel_event = threading.Event()
+                    next_tick = self._monotonic()
+                    continue
+
+                # 2. Check execution time budget
+                if self._budget_exceeded():
+                    stop_dispatch_event.set()
+                    wave_cancel_event.set()
+                    backend.cancel_all_inflight()
+                    self._update_status(
+                        phase="BUDGET_EXCEEDED",
+                        inflight_requests=0,
+                        effective_max_inflight=effective_max_inflight,
+                        last_error="Execution time budget reached during polling",
+                    )
+                    return False
+
+                # 3. Check max_poll_attempts
+                if self.cfg.max_poll_attempts > 0 and dispatched >= self.cfg.max_poll_attempts:
+                    # Wait for remaining in-flight attempts to settle before declaring limit reached.
+                    while inflight_box[0] > 0 and not candidate_ready_event.is_set():
+                        if candidate_ready_event.wait(timeout=0.05):
+                            break
+                    if candidate_ready_event.is_set():
+                        continue
+                    self._update_status(
+                        phase="POLL_LIMIT_REACHED",
+                        inflight_requests=0,
+                        effective_max_inflight=effective_max_inflight,
+                        last_error=f"Reached max_poll_attempts={self.cfg.max_poll_attempts}",
+                    )
+                    return False
+
+                # 4. Respect HTTP 429 pause window
+                now = self._monotonic()
+                if now < pause_until_box[0]:
+                    wait_429 = min(0.25, pause_until_box[0] - now)
+                    candidate_ready_event.wait(timeout=wait_429)
+                    next_tick = self._monotonic()
+                    continue
+
+                # 5. Respect effective_max_inflight concurrency cap
+                if inflight_box[0] >= effective_max_inflight:
+                    candidate_ready_event.wait(timeout=0.05)
+                    continue
+
+                # 6. Exact 1.5s monotonic metronome tick wait
+                delay = next_tick - self._monotonic()
+                if delay > 0.0:
+                    if self._sleep is not time.sleep:
+                        self._sleep(delay)
+                    else:
+                        if candidate_ready_event.wait(timeout=delay):
+                            continue
+                if candidate_ready_event.is_set() or stop_dispatch_event.is_set():
+                    continue
+
+                # 7. Dispatch next asynchronous attempt without waiting for prior ~31s holds!
+                next_tick = max(
+                    self._monotonic(), next_tick + self.cfg.poll_interval_sec
+                )
+                dispatched += 1
+                target = select_poll_target(dispatched)
+                with self._state_lock:
+                    inflight_box[0] += 1
+                    cur_inflight = inflight_box[0]
+                    if not verifying_event.is_set() and not stop_dispatch_event.is_set():
+                        self.status["phase"] = "POLLING"
+                        self.status["attempt"] = dispatched
+                        self.status["last_target"] = target.name
+                        self.status["inflight_requests"] = cur_inflight
+                        self.status["effective_max_inflight"] = effective_max_inflight
+                        write_status_atomic(self.cfg.status_file, self.status)
+                executor.submit(_run_one_attempt, dispatched, target, wave_cancel_event)
+        finally:
+            stop_dispatch_event.set()
+            wave_cancel_event.set()
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _poll_and_setup_concurrent(self, notebooks: Mapping[str, Path]) -> bool:
         """3-way staggered concurrent G4 + A100 (--high-mem) poller with single-winner mutex."""
@@ -2240,24 +3292,29 @@ class ColabNotebookProvisioner:
             keepalive_interval_sec=self.cfg.keepalive_interval_sec,
         )
 
-        while True:
-            if not self._poll_and_setup(notebooks):
-                return 1
-            if not self._download_weights(notebooks):
-                if self._budget_exceeded():
+        try:
+            while True:
+                if not self._poll_and_setup(notebooks):
                     return 1
-                if not self._check_session_exists():
+                if not self._download_weights(notebooks):
+                    if self._budget_exceeded():
+                        return 1
+                    if not self._check_session_exists():
+                        continue
+                    self._update_status(phase="DOWNLOAD_FAILED")
+                    return 1
+                if not self.cfg.run_keepalive:
+                    self._update_status(phase="READY_KEEPALIVE", last_error=None)
+                    return 0
+                ka_rc = self._keepalive_loop(notebooks)
+                if ka_rc == 2:
+                    # Session was lost mid-keepalive; re-poll automatically while budget allows.
                     continue
-                self._update_status(phase="DOWNLOAD_FAILED")
-                return 1
-            if not self.cfg.run_keepalive:
-                self._update_status(phase="READY_KEEPALIVE", last_error=None)
-                return 0
-            ka_rc = self._keepalive_loop(notebooks)
-            if ka_rc == 2:
-                # Session was lost mid-keepalive; re-poll automatically while budget allows.
-                continue
-            return ka_rc
+                return ka_rc
+        finally:
+            for th in list(self._sweep_threads):
+                if th.is_alive():
+                    th.join(timeout=45.0)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -2356,9 +3413,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip checking for an existing session before polling.",
     )
     p_prov.add_argument(
+        "--max-inflight",
+        type=int,
+        default=DEFAULT_MAX_INFLIGHT,
+        help="Max concurrent in-flight HTTP assign requests in async_1.5s_pipeline mode (default: 26).",
+    )
+    p_prov.add_argument(
+        "--polling-mode",
+        type=str,
+        choices=("async_1.5s_pipeline", "concurrent_3way", "sequential"),
+        default=DEFAULT_POLLING_MODE,
+        help="Polling strategy (default: async_1.5s_pipeline).",
+    )
+    p_prov.add_argument(
+        "--concurrent-3way",
+        action="store_true",
+        help="Shortcut for --polling-mode concurrent_3way (3 staggered CLI workers).",
+    )
+    p_prov.add_argument(
         "--sequential",
         action="store_true",
-        help="Use legacy single-threaded alternating G4 -> A100 (--high-mem) polling instead of 3-way concurrent polling.",
+        help="Shortcut for --polling-mode sequential (legacy single-threaded alternating poller).",
     )
     return parser
 
@@ -2388,6 +3463,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    polling_mode = args.polling_mode
+    if args.sequential:
+        polling_mode = "sequential"
+    elif args.concurrent_3way:
+        polling_mode = "concurrent_3way"
+
     cfg = ProvisionerConfig(
         colab_bin=args.colab_bin,
         auth=args.auth,
@@ -2415,7 +3496,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_keepalive=not args.no_keepalive,
         clear_stale_handover_flag=not args.keep_existing_handover_flag,
         reuse_existing_session=not args.no_reuse_existing_session,
-        concurrent_polling=not args.sequential,
+        polling_mode=polling_mode,
+        max_inflight=args.max_inflight,
     )
     return ColabNotebookProvisioner(cfg).run()
 

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -515,11 +516,17 @@ class TestColabNotebookProvisioner(unittest.TestCase):
             cmd = prov.build_colab_new_command(session=slot.session, target=slot.target)
             self.assertNotIn("H100", cmd)
 
-        # Default ProvisionerConfig & CLI `provision` both enable 3-way concurrent polling:
-        self.assertTrue(prov.ProvisionerConfig().concurrent_polling)
+        # Default ProvisionerConfig & CLI `provision` both default to `async_1.5s_pipeline`:
+        default_cfg = prov.ProvisionerConfig()
+        self.assertEqual(default_cfg.resolved_polling_mode(), "async_1.5s_pipeline")
+        self.assertEqual(default_cfg.max_inflight, 26)
         parser = prov.build_arg_parser()
         parsed_default = parser.parse_args(["provision"])
+        self.assertEqual(parsed_default.polling_mode, "async_1.5s_pipeline")
         self.assertFalse(parsed_default.sequential)
+        self.assertFalse(parsed_default.concurrent_3way)
+        parsed_c3 = parser.parse_args(["provision", "--concurrent-3way"])
+        self.assertTrue(parsed_c3.concurrent_3way)
         parsed_seq = parser.parse_args(["provision", "--sequential"])
         self.assertTrue(parsed_seq.sequential)
 
@@ -889,6 +896,602 @@ class TestColabNotebookProvisioner(unittest.TestCase):
             status = json.loads(status_file.read_text(encoding="utf-8"))
             self.assertEqual(status["phase"], "ENV_SETUP_FAILED_GPU_KEPT_ALIVE")
             self.assertEqual(status["session"], "muse-train-g4b")
+
+    def test_13_async_pipeline_nonblocking_1_5s_overlapping_and_no_h100(self) -> None:
+        """Verify true non-blocking pipelining: multiple attempts overlap concurrently before 503s return."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+
+            lock = threading.Lock()
+            dispatched_targets: list[str] = []
+            current_inflight = 0
+            peak_inflight = 0
+            release_503 = threading.Event()
+
+            class FakeAsyncBackend:
+                def attempt_assign(
+                    self, target: Any, cancel_event: threading.Event
+                ) -> Any:
+                    nonlocal current_inflight, peak_inflight
+                    with lock:
+                        dispatched_targets.append(target.name)
+                        current_inflight += 1
+                        peak_inflight = max(peak_inflight, current_inflight)
+                        if len(dispatched_targets) >= 4:
+                            release_503.set()
+                    release_503.wait(timeout=2.0)
+                    with lock:
+                        current_inflight -= 1
+                    return prov.PollAttemptOutcome(
+                        status="retryable_503",
+                        http_status=503,
+                        error=f"HTTP 503 while allocating {target.name}",
+                    )
+
+                def cancel_all_inflight(self) -> int:
+                    release_503.set()
+                    return 0
+
+                def list_assignments(self) -> list[Any]:
+                    return []
+
+                def unassign(self, endpoint: str) -> None:
+                    pass
+
+                def save_session(self, name: str, assignment: Any) -> None:
+                    pass
+
+                def remove_session(self, name: str) -> None:
+                    pass
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=0.01,
+                max_poll_attempts=6,
+                max_inflight=26,
+                run_keepalive=False,
+                reuse_existing_session=False,
+                polling_mode="async_1.5s_pipeline",
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+                async_backend=FakeAsyncBackend(),
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 1)
+            # Multiple attempts MUST have overlapped concurrently in flight!
+            self.assertGreaterEqual(peak_inflight, 3)
+            self.assertEqual(len(dispatched_targets), 6)
+            # Strictly alternating G4 <-> A100_HIGH_MEM, ZERO H100!
+            self.assertEqual(
+                set(dispatched_targets), {"G4", "A100_HIGH_MEM"}
+            )
+            self.assertEqual(dispatched_targets.count("G4"), 3)
+            self.assertEqual(dispatched_targets.count("A100_HIGH_MEM"), 3)
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(status["polling_mode"], "async_1.5s_pipeline")
+            self.assertEqual(status["phase"], "POLL_LIMIT_REACHED")
+            self.assertIn("inflight_requests", status)
+            self.assertEqual(status["attempt"], 6)
+
+    def test_14_async_pipeline_winner_cancels_inflight_unassigns_dups_and_triple_sweeps(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+            handover_flag.write_text("ready\n", encoding="utf-8")
+
+            lock = threading.Lock()
+            attempt_counter = 0
+            cancel_calls = 0
+            saved_sessions: list[tuple[str, str]] = []
+            unassigned_endpoints: list[str] = []
+            list_calls = 0
+            hold_trailing = threading.Event()
+            dup_go = threading.Event()
+
+            winner_a = prov.AllocatedAssignment(
+                endpoint="m-s-win-g4",
+                token="tok-win",
+                url="https://win.example",
+                token_expires_at=None,
+                variant="GPU",
+                accelerator="G4",
+                machine_shape="STANDARD",
+            )
+            dup_a = prov.AllocatedAssignment(
+                endpoint="m-s-dup-g4",
+                token="tok-dup",
+                url="https://dup.example",
+                token_expires_at=None,
+                variant="GPU",
+                accelerator="G4",
+                machine_shape="STANDARD",
+            )
+            late_orphan_a = prov.AllocatedAssignment(
+                endpoint="m-s-late-orphan",
+                token="tok-orphan",
+                url="https://orphan.example",
+                token_expires_at=None,
+                variant="GPU",
+                accelerator="G4",
+                machine_shape="STANDARD",
+            )
+
+            class FakeAsyncBackend:
+                def attempt_assign(
+                    self, target: Any, cancel_event: threading.Event
+                ) -> Any:
+                    nonlocal attempt_counter
+                    with lock:
+                        attempt_counter += 1
+                        idx = attempt_counter
+                    if idx == 3:
+                        # Attempt #3 wins after attempts 1 & 2 are in flight!
+                        time.sleep(0.03)
+                        return prov.PollAttemptOutcome(
+                            status="allocated", assignment=winner_a, http_status=200
+                        )
+                    if idx == 2:
+                        # Attempt #2 returns a late duplicate 200 OK right after cancel!
+                        dup_go.wait(timeout=2.0)
+                        return prov.PollAttemptOutcome(
+                            status="allocated", assignment=dup_a, http_status=200
+                        )
+                    # Other attempts stay in flight until cancelled!
+                    hold_trailing.wait(timeout=2.0)
+                    return prov.PollAttemptOutcome(status="cancelled")
+
+                def cancel_all_inflight(self) -> int:
+                    nonlocal cancel_calls
+                    with lock:
+                        cancel_calls += 1
+                    hold_trailing.set()
+                    dup_go.set()
+                    return 3
+
+                def list_assignments(self) -> list[Any]:
+                    nonlocal list_calls
+                    with lock:
+                        list_calls += 1
+                        call_no = list_calls
+                    # Simulate a late server orphan appearing on sweep #2 (t=+18s)!
+                    if call_no == 2 and "m-s-late-orphan" not in unassigned_endpoints:
+                        return [winner_a, late_orphan_a]
+                    return [winner_a]
+
+                def unassign(self, endpoint: str) -> None:
+                    with lock:
+                        unassigned_endpoints.append(endpoint)
+
+                def save_session(self, name: str, assignment: Any) -> None:
+                    with lock:
+                        saved_sessions.append((name, assignment.endpoint))
+
+                def remove_session(self, name: str) -> None:
+                    pass
+
+            def fake_stream_cmd(
+                cmd: Sequence[str], on_line: Callable[[str], None]
+            ) -> int:
+                nb_name = Path(cmd[-1]).name
+                # Confirm session was persisted into StateStore BEFORE verify_setup runs!
+                self.assertIn(("muse-train", "m-s-win-g4"), saved_sessions)
+                if nb_name == "01_verify_and_setup_env.ipynb":
+                    on_line(
+                        '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", '
+                        '"vram_gib": 94.971, "free_disk_gib": 235.5, "ok": true}\n'
+                    )
+                    on_line(
+                        '[ENV_SETUP_JSON] {"ok": true, "transformers_version": "5.27.1", '
+                        '"repo_commit": "04e5c0c", "router_weights_ok": true, "free_disk_gib": 234.1}\n'
+                    )
+                    return 0
+                if nb_name == "02_download_weights.ipynb":
+                    on_line(
+                        '[WEIGHTS_VERIFY_JSON] {"ok": true, "verified_shards": 12, '
+                        '"expected_shards": 12, "total_shard_gib": 55.46, "free_disk_gib": 178.6}\n'
+                    )
+                    return 0
+                raise AssertionError(f"Unexpected notebook: {nb_name}")
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=0.005,
+                max_inflight=26,
+                run_keepalive=True,
+                clear_stale_handover_flag=False,
+                reuse_existing_session=False,
+                polling_mode="async_1.5s_pipeline",
+                orphan_sweep_delays_sec=(0.01, 0.03, 0.05),
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+                stream_cmd=fake_stream_cmd,
+                async_backend=FakeAsyncBackend(),
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(cancel_calls, 1)
+            self.assertEqual(list_calls, 3)  # All 3 background sweeps executed!
+            self.assertIn("m-s-dup-g4", unassigned_endpoints)
+            self.assertIn("m-s-late-orphan", unassigned_endpoints)
+            self.assertNotIn("m-s-win-g4", unassigned_endpoints)
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(status["phase"], "HANDED_OVER")
+            self.assertEqual(status["session"], "muse-train")
+            self.assertEqual(status["polling_mode"], "async_1.5s_pipeline")
+
+    def test_15_async_pipeline_low_vram_unassigns_and_resumes_metronome(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+            handover_flag.write_text("ready\n", encoding="utf-8")
+
+            lock = threading.Lock()
+            calls = 0
+            unassigned: list[str] = []
+            removed_sessions: list[str] = []
+            saved_endpoints: list[str] = []
+
+            low_a = prov.AllocatedAssignment(
+                endpoint="m-s-a100-40g",
+                token="t1",
+                url="https://low.example",
+                token_expires_at=None,
+                accelerator="A100",
+                machine_shape="HIGH_RAM",
+            )
+            good_a = prov.AllocatedAssignment(
+                endpoint="m-s-g4-96g",
+                token="t2",
+                url="https://good.example",
+                token_expires_at=None,
+                accelerator="G4",
+                machine_shape="STANDARD",
+            )
+
+            class FakeAsyncBackend:
+                def attempt_assign(self, target: Any, cancel_event: threading.Event) -> Any:
+                    nonlocal calls
+                    with lock:
+                        calls += 1
+                        n = calls
+                    if n == 1:
+                        return prov.PollAttemptOutcome(status="allocated", assignment=low_a)
+                    if "m-s-a100-40g" in unassigned:
+                        return prov.PollAttemptOutcome(status="allocated", assignment=good_a)
+                    return prov.PollAttemptOutcome(status="retryable_503", http_status=503)
+
+                def cancel_all_inflight(self) -> int:
+                    return 0
+
+                def list_assignments(self) -> list[Any]:
+                    return [good_a]
+
+                def unassign(self, endpoint: str) -> None:
+                    with lock:
+                        unassigned.append(endpoint)
+
+                def save_session(self, name: str, assignment: Any) -> None:
+                    with lock:
+                        saved_endpoints.append(assignment.endpoint)
+
+                def remove_session(self, name: str) -> None:
+                    with lock:
+                        removed_sessions.append(name)
+
+            def fake_stream_cmd(cmd: Sequence[str], on_line: Callable[[str], None]) -> int:
+                nb_name = Path(cmd[-1]).name
+                if nb_name == "01_verify_and_setup_env.ipynb":
+                    if saved_endpoints[-1] == "m-s-a100-40g":
+                        on_line(
+                            '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA A100-SXM4-40GB", '
+                            '"vram_gib": 39.56, "free_disk_gib": 165.0, "ok": false}\n'
+                        )
+                        return prov.LOW_VRAM_EXIT_CODE
+                    on_line(
+                        '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", '
+                        '"vram_gib": 94.971, "free_disk_gib": 235.0, "ok": true}\n'
+                    )
+                    on_line(
+                        '[ENV_SETUP_JSON] {"ok": true, "transformers_version": "5.27.1", '
+                        '"repo_commit": "04e5c0c", "router_weights_ok": true, "free_disk_gib": 234.0}\n'
+                    )
+                    return 0
+                if nb_name == "02_download_weights.ipynb":
+                    on_line(
+                        '[WEIGHTS_VERIFY_JSON] {"ok": true, "verified_shards": 12, '
+                        '"expected_shards": 12, "total_shard_gib": 55.46, "free_disk_gib": 178.5}\n'
+                    )
+                    return 0
+                raise AssertionError(f"Unexpected notebook: {nb_name}")
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=0.005,
+                max_inflight=6,
+                run_keepalive=True,
+                clear_stale_handover_flag=False,
+                reuse_existing_session=False,
+                polling_mode="async_1.5s_pipeline",
+                orphan_sweep_delays_sec=(0.005, 0.01, 0.015),
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+                stream_cmd=fake_stream_cmd,
+                async_backend=FakeAsyncBackend(),
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 0)
+            self.assertIn("m-s-a100-40g", unassigned)
+            self.assertNotIn("m-s-g4-96g", unassigned)
+            self.assertIn("muse-train", removed_sessions)
+            self.assertEqual(saved_endpoints[-1], "m-s-g4-96g")
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(status["phase"], "HANDED_OVER")
+
+    def test_16_async_pipeline_412_caps_empty_and_claims_existing_gpu(self) -> None:
+        # Subtest A: HTTP 412 with empty list_assignments dynamically caps effective_max_inflight.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+
+            class Empty412Backend:
+                def attempt_assign(self, target: Any, cancel_event: threading.Event) -> Any:
+                    return prov.PollAttemptOutcome(
+                        status="too_many_412", http_status=412, error="HTTP 412"
+                    )
+
+                def cancel_all_inflight(self) -> int:
+                    return 0
+
+                def list_assignments(self) -> list[Any]:
+                    return []
+
+                def unassign(self, endpoint: str) -> None:
+                    pass
+
+                def save_session(self, name: str, assignment: Any) -> None:
+                    pass
+
+                def remove_session(self, name: str) -> None:
+                    pass
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=0.005,
+                max_poll_attempts=4,
+                max_inflight=10,
+                run_keepalive=False,
+                reuse_existing_session=False,
+                polling_mode="async_1.5s_pipeline",
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+                async_backend=Empty412Backend(),
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 1)
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertLess(status["effective_max_inflight"], 10)
+            self.assertGreaterEqual(status["effective_max_inflight"], 3)
+
+        # Subtest B: HTTP 412 when server already has an active G4 claims it immediately!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+            handover_flag.write_text("ready\n", encoding="utf-8")
+
+            claimed_g4 = prov.AllocatedAssignment(
+                endpoint="m-s-412-claimed-g4",
+                token="tok-412",
+                url="https://claimed.example",
+                token_expires_at=None,
+                accelerator="G4",
+                machine_shape="STANDARD",
+            )
+            saved: list[str] = []
+
+            class Claim412Backend:
+                def attempt_assign(self, target: Any, cancel_event: threading.Event) -> Any:
+                    return prov.PollAttemptOutcome(
+                        status="too_many_412", http_status=412, error="HTTP 412"
+                    )
+
+                def cancel_all_inflight(self) -> int:
+                    return 0
+
+                def list_assignments(self) -> list[Any]:
+                    return [claimed_g4]
+
+                def unassign(self, endpoint: str) -> None:
+                    raise AssertionError(f"Should not unassign claimed winner: {endpoint}")
+
+                def save_session(self, name: str, assignment: Any) -> None:
+                    saved.append(assignment.endpoint)
+
+                def remove_session(self, name: str) -> None:
+                    pass
+
+            def fake_stream_cmd(cmd: Sequence[str], on_line: Callable[[str], None]) -> int:
+                nb_name = Path(cmd[-1]).name
+                if nb_name == "01_verify_and_setup_env.ipynb":
+                    on_line(
+                        '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", '
+                        '"vram_gib": 94.971, "free_disk_gib": 235.0, "ok": true}\n'
+                    )
+                    on_line(
+                        '[ENV_SETUP_JSON] {"ok": true, "transformers_version": "5.27.1", '
+                        '"repo_commit": "04e5c0c", "router_weights_ok": true, "free_disk_gib": 234.0}\n'
+                    )
+                    return 0
+                if nb_name == "02_download_weights.ipynb":
+                    on_line(
+                        '[WEIGHTS_VERIFY_JSON] {"ok": true, "verified_shards": 12, '
+                        '"expected_shards": 12, "total_shard_gib": 55.46, "free_disk_gib": 178.5}\n'
+                    )
+                    return 0
+                raise AssertionError(f"Unexpected notebook: {nb_name}")
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=0.005,
+                max_inflight=6,
+                run_keepalive=True,
+                clear_stale_handover_flag=False,
+                reuse_existing_session=False,
+                polling_mode="async_1.5s_pipeline",
+                orphan_sweep_delays_sec=(0.005, 0.01, 0.015),
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+                stream_cmd=fake_stream_cmd,
+                async_backend=Claim412Backend(),
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 0)
+            self.assertEqual(saved, ["m-s-412-claimed-g4"])
+
+    def test_17_async_pipeline_429_pauses_and_cell2_error_keeps_verified_gpu_alive(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+
+            lock = threading.Lock()
+            calls = 0
+            unassigned: list[str] = []
+            win_g4 = prov.AllocatedAssignment(
+                endpoint="m-s-keep-alive-g4",
+                token="tok-ka",
+                url="https://ka.example",
+                token_expires_at=None,
+                accelerator="G4",
+                machine_shape="STANDARD",
+            )
+            extra_orphan = prov.AllocatedAssignment(
+                endpoint="m-s-extra-to-sweep",
+                token="tok-ex",
+                url="https://ex.example",
+                token_expires_at=None,
+                accelerator="G4",
+                machine_shape="STANDARD",
+            )
+
+            class Rate429ThenWinBackend:
+                def attempt_assign(self, target: Any, cancel_event: threading.Event) -> Any:
+                    nonlocal calls
+                    with lock:
+                        calls += 1
+                        n = calls
+                    if n == 1:
+                        return prov.PollAttemptOutcome(
+                            status="rate_limited_429", http_status=429, error="HTTP 429"
+                        )
+                    return prov.PollAttemptOutcome(status="allocated", assignment=win_g4)
+
+                def cancel_all_inflight(self) -> int:
+                    return 0
+
+                def list_assignments(self) -> list[Any]:
+                    if "m-s-extra-to-sweep" not in unassigned:
+                        return [win_g4, extra_orphan]
+                    return [win_g4]
+
+                def unassign(self, endpoint: str) -> None:
+                    with lock:
+                        unassigned.append(endpoint)
+
+                def save_session(self, name: str, assignment: Any) -> None:
+                    pass
+
+                def remove_session(self, name: str) -> None:
+                    raise AssertionError("MUST NOT remove verified >=75 GiB GPU on Cell 2 error!")
+
+            def fake_stream_cmd(cmd: Sequence[str], on_line: Callable[[str], None]) -> int:
+                on_line(
+                    '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", '
+                    '"vram_gib": 94.971, "free_disk_gib": 235.5, "ok": true}\n'
+                )
+                on_line("[ENV_SETUP_PROBE_STDERR] Simulated Cell 2 failure\n")
+                return 1
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=0.005,
+                rate_limit_pause_sec=0.03,
+                max_inflight=4,
+                run_keepalive=False,
+                reuse_existing_session=False,
+                polling_mode="async_1.5s_pipeline",
+                orphan_sweep_delays_sec=(0.005, 0.01, 0.015),
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+                stream_cmd=fake_stream_cmd,
+                sleep_fn=lambda _s: None,
+                async_backend=Rate429ThenWinBackend(),
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 1)
+            # Verified GPU NEVER unassigned; extra orphan WAS unassigned by background sweep!
+            self.assertNotIn("m-s-keep-alive-g4", unassigned)
+            self.assertIn("m-s-extra-to-sweep", unassigned)
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(status["phase"], "ENV_SETUP_FAILED_GPU_KEPT_ALIVE")
+            self.assertEqual(status["session"], "muse-train")
 
 
 if __name__ == "__main__":
