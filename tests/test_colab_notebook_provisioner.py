@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -337,6 +338,7 @@ class TestColabNotebookProvisioner(unittest.TestCase):
                 run_keepalive=True,
                 clear_stale_handover_flag=True,
                 reuse_existing_session=True,
+                concurrent_polling=False,
             )
             runner = prov.ColabNotebookProvisioner(
                 cfg,
@@ -449,6 +451,7 @@ class TestColabNotebookProvisioner(unittest.TestCase):
                 min_vram_gib=75.0,
                 run_keepalive=False,
                 reuse_existing_session=True,
+                concurrent_polling=False,
             )
             runner = prov.ColabNotebookProvisioner(
                 cfg,
@@ -494,6 +497,398 @@ class TestColabNotebookProvisioner(unittest.TestCase):
             ")"
         )
         self.assertIn(expected_vllm_block, nvfp4_src)
+
+    def test_09_concurrent_3way_slots_strictly_g4_and_a100_no_h100(self) -> None:
+        slots = prov.build_concurrent_poll_slots("muse-train")
+        self.assertEqual(len(slots), 3)
+        self.assertEqual(
+            [(s.slot_id, s.session, s.target.gpu, s.target.high_mem, s.stagger_sec) for s in slots],
+            [
+                (1, "muse-train", "G4", False, 0.0),
+                (2, "muse-train-g4b", "G4", False, 15.0),
+                (3, "muse-train-a100", "A100", True, 7.5),
+            ],
+        )
+        # Strictly NO H100 anywhere in slots or commands:
+        for slot in slots:
+            self.assertNotEqual(slot.target.gpu.upper(), "H100")
+            cmd = prov.build_colab_new_command(session=slot.session, target=slot.target)
+            self.assertNotIn("H100", cmd)
+
+        # Default ProvisionerConfig & CLI `provision` both enable 3-way concurrent polling:
+        self.assertTrue(prov.ProvisionerConfig().concurrent_polling)
+        parser = prov.build_arg_parser()
+        parsed_default = parser.parse_args(["provision"])
+        self.assertFalse(parsed_default.sequential)
+        parsed_seq = parser.parse_args(["provision", "--sequential"])
+        self.assertTrue(parsed_seq.sequential)
+
+        # Listing parser captures named sessions AND orphaned `[?]` endpoints while ignoring `[colab]`:
+        sample_listing = (
+            "[colab] Checking sessions...\n"
+            "[muse-train-g4b] m-s-win123 | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+            "[muse-train-a100] m-s-extra456 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"
+            "[?] m-s-orphan789 | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+        )
+        self.assertEqual(
+            prov.parse_sessions_from_listing(sample_listing),
+            [
+                ("muse-train-g4b", "m-s-win123"),
+                ("muse-train-a100", "m-s-extra456"),
+                ("?", "m-s-orphan789"),
+            ],
+        )
+
+    def test_10_concurrent_3way_single_winner_updates_session_and_cleans_up_extras(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+            handover_flag.write_text("ready\n", encoding="utf-8")
+            token_file = root / "hf_token"
+            fake_token = "hf" + "_" + "ConcurrentTestSecret987654"
+            token_file.write_text(fake_token + "\n", encoding="utf-8")
+
+            lock = threading.Lock()
+            recorded_cmds: list[list[str]] = []
+            exec_sessions: list[tuple[str, str]] = []
+            stopped_targets: list[str] = []
+            active_on_server: dict[str, str] = {}
+            slot_new_counts: dict[str, int] = {}
+            both_hit_barrier = threading.Barrier(2, timeout=5.0)
+
+            def fake_run_cmd(
+                cmd: Sequence[str],
+                *,
+                timeout: float | None = None,
+                env: dict[str, str] | None = None,
+            ) -> subprocess.CompletedProcess[str]:
+                subcmd = cmd[2]
+                with lock:
+                    recorded_cmds.append(list(cmd))
+
+                if subcmd == "sessions":
+                    with lock:
+                        lines = [
+                            f"[{name}] {ep} | Hardware: G4 | Shape: Standard | Variant: GPU"
+                            for name, ep in active_on_server.items()
+                        ]
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="\n".join(lines) + ("\n" if lines else ""), stderr=""
+                    )
+
+                if subcmd == "new":
+                    sess = cmd[cmd.index("-s") + 1]
+                    assert env is not None
+                    self.assertEqual(env.get("COLAB_CLI_ASSIGN_RETRIES"), "0")
+                    self.assertEqual(env.get("COLAB_CLI_RETRY_BACKOFF"), "0")
+                    with lock:
+                        slot_new_counts[sess] = slot_new_counts.get(sess, 0) + 1
+                        cnt = slot_new_counts[sess]
+                    if sess == "muse-train":
+                        return subprocess.CompletedProcess(
+                            cmd, 1, stdout="", stderr="[colab] Backend returned HTTP 503"
+                        )
+                    # Simulate worst-case race: BOTH muse-train-g4b AND muse-train-a100
+                    # allocate on attempt 1 simultaneously, plus an orphaned [?] VM on server!
+                    if sess == "muse-train-g4b" and cnt == 1:
+                        with lock:
+                            active_on_server["muse-train-g4b"] = "m-s-g4b-win"
+                            active_on_server["?"] = "m-s-orphan-999"
+                        both_hit_barrier.wait()
+                        return subprocess.CompletedProcess(
+                            cmd, 0, stdout="[colab] Session READY.\n", stderr=""
+                        )
+                    if sess == "muse-train-a100" and cnt == 1:
+                        with lock:
+                            active_on_server["muse-train-a100"] = "m-s-a100-extra"
+                        both_hit_barrier.wait()
+                        # Small yield so muse-train-g4b wins first deterministically:
+                        threading.Event().wait(0.05)
+                        return subprocess.CompletedProcess(
+                            cmd, 0, stdout="[colab] Session READY.\n", stderr=""
+                        )
+                    return subprocess.CompletedProcess(
+                        cmd, 1, stdout="", stderr="[colab] Backend returned HTTP 503"
+                    )
+
+                if subcmd == "stop":
+                    target = cmd[cmd.index("-s") + 1]
+                    with lock:
+                        stopped_targets.append(target)
+                        if target in active_on_server:
+                            del active_on_server[target]
+                        for k, v in list(active_on_server.items()):
+                            if v == target:
+                                del active_on_server[k]
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="[colab] Session terminated.\n", stderr=""
+                    )
+
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            def fake_stream_cmd(
+                cmd: Sequence[str], on_line: Callable[[str], None]
+            ) -> int:
+                sess = cmd[cmd.index("-s") + 1]
+                nb_name = Path(cmd[-1]).name
+                with lock:
+                    exec_sessions.append((sess, nb_name))
+                if nb_name == "01_verify_and_setup_env.ipynb":
+                    on_line(
+                        '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", '
+                        '"vram_gib": 94.971, "free_disk_gib": 235.5, "ok": true}\n'
+                    )
+                    on_line(
+                        '[ENV_SETUP_JSON] {"ok": true, "transformers_version": "5.27.1", '
+                        '"repo_commit": "04e5c0c", "router_weights_ok": true, "free_disk_gib": 234.1}\n'
+                    )
+                    return 0
+                if nb_name == "02_download_weights.ipynb":
+                    on_line(
+                        '[HF_DL_START_JSON] {"download_mode": "full", "total_gib": 55.49, '
+                        '"free_disk_gib": 234.1, "has_auth_token": true}\n'
+                    )
+                    on_line("[HF_DL] gib=55.49/55.49 speed_mbs=600.0 eta_s=0 elapsed_s=99\n")
+                    on_line(
+                        '[WEIGHTS_VERIFY_JSON] {"ok": true, "verified_shards": 12, '
+                        '"expected_shards": 12, "total_shard_gib": 55.46, "free_disk_gib": 178.6}\n'
+                    )
+                    return 0
+                raise AssertionError(f"Unexpected notebook exec: {nb_name}")
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                hf_token_file=token_file,
+                poll_interval_sec=0.01,
+                min_vram_gib=75.0,
+                run_keepalive=True,
+                clear_stale_handover_flag=False,
+                reuse_existing_session=True,
+                concurrent_polling=True,
+                stagger_scale=0.0,
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=fake_run_cmd,
+                stream_cmd=fake_stream_cmd,
+                sleep_fn=lambda _s: None,
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 0)
+
+            # Winner must be muse-train-g4b, and ALL subsequent notebook execs ran on muse-train-g4b!
+            self.assertEqual(runner.session, "muse-train-g4b")
+            self.assertEqual(
+                exec_sessions,
+                [
+                    ("muse-train-g4b", "01_verify_and_setup_env.ipynb"),
+                    ("muse-train-g4b", "02_download_weights.ipynb"),
+                ],
+            )
+            # Zero double-billing: winner NEVER stopped; every other candidate + orphan WAS stopped!
+            self.assertNotIn("muse-train-g4b", stopped_targets)
+            self.assertIn("muse-train", stopped_targets)
+            self.assertIn("muse-train-a100", stopped_targets)
+            self.assertIn("m-s-orphan-999", stopped_targets)
+            self.assertEqual(active_on_server, {"muse-train-g4b": "m-s-g4b-win"})
+
+            raw_status = status_file.read_text(encoding="utf-8")
+            self.assertNotIn(fake_token, raw_status)
+            status = json.loads(raw_status)
+            self.assertEqual(status["phase"], "HANDED_OVER")
+            self.assertEqual(status["session"], "muse-train-g4b")
+            self.assertEqual(status["polling_mode"], "concurrent_3way")
+            self.assertEqual(status["verified_shards"], 12)
+
+    def test_11_concurrent_3way_low_vram_rejected_and_resumes_until_valid_winner(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+            handover_flag.write_text("ready\n", encoding="utf-8")
+
+            lock = threading.Lock()
+            stopped_targets: list[str] = []
+            a100_rejected = threading.Event()
+            a100_calls = 0
+
+            def fake_run_cmd(
+                cmd: Sequence[str],
+                *,
+                timeout: float | None = None,
+                env: dict[str, str] | None = None,
+            ) -> subprocess.CompletedProcess[str]:
+                nonlocal a100_calls
+                subcmd = cmd[2]
+                if subcmd == "sessions":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if subcmd == "stop":
+                    target = cmd[cmd.index("-s") + 1]
+                    with lock:
+                        stopped_targets.append(target)
+                    if target == "muse-train-a100":
+                        a100_rejected.set()
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if subcmd == "new":
+                    sess = cmd[cmd.index("-s") + 1]
+                    if sess == "muse-train-a100":
+                        with lock:
+                            a100_calls += 1
+                            cnt = a100_calls
+                        if cnt == 1:
+                            return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="503")
+                    if sess == "muse-train":
+                        # Only succeed after muse-train-a100's 40GB card is rejected & stopped!
+                        if a100_rejected.wait(timeout=2.0):
+                            return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="503")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            def fake_stream_cmd(
+                cmd: Sequence[str], on_line: Callable[[str], None]
+            ) -> int:
+                sess = cmd[cmd.index("-s") + 1]
+                nb_name = Path(cmd[-1]).name
+                if nb_name == "01_verify_and_setup_env.ipynb":
+                    if sess == "muse-train-a100":
+                        on_line(
+                            '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA A100-SXM4-40GB", '
+                            '"vram_gib": 39.56, "free_disk_gib": 165.0, "ok": false}\n'
+                        )
+                        return prov.LOW_VRAM_EXIT_CODE
+                    on_line(
+                        '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", '
+                        '"vram_gib": 94.971, "free_disk_gib": 235.0, "ok": true}\n'
+                    )
+                    on_line(
+                        '[ENV_SETUP_JSON] {"ok": true, "transformers_version": "5.27.1", '
+                        '"repo_commit": "04e5c0c", "router_weights_ok": true, "free_disk_gib": 234.0}\n'
+                    )
+                    return 0
+                if nb_name == "02_download_weights.ipynb":
+                    on_line(
+                        '[WEIGHTS_VERIFY_JSON] {"ok": true, "verified_shards": 12, '
+                        '"expected_shards": 12, "total_shard_gib": 55.46, "free_disk_gib": 178.5}\n'
+                    )
+                    return 0
+                raise AssertionError(f"Unexpected notebook: {nb_name}")
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=0.01,
+                min_vram_gib=75.0,
+                run_keepalive=True,
+                clear_stale_handover_flag=False,
+                reuse_existing_session=True,
+                concurrent_polling=True,
+                stagger_scale=0.0,
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=fake_run_cmd,
+                stream_cmd=fake_stream_cmd,
+                sleep_fn=lambda _s: None,
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 0)
+            self.assertEqual(runner.session, "muse-train")
+            self.assertIn("muse-train-a100", stopped_targets)
+            self.assertNotIn("muse-train", stopped_targets)
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(status["phase"], "HANDED_OVER")
+            self.assertEqual(status["session"], "muse-train")
+
+    def test_12_concurrent_3way_verified_gpu_kept_alive_on_cell2_error_with_cleanup(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+
+            lock = threading.Lock()
+            stopped_targets: list[str] = []
+
+            def fake_run_cmd(
+                cmd: Sequence[str],
+                *,
+                timeout: float | None = None,
+                env: dict[str, str] | None = None,
+            ) -> subprocess.CompletedProcess[str]:
+                subcmd = cmd[2]
+                if subcmd == "sessions":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if subcmd == "stop":
+                    target = cmd[cmd.index("-s") + 1]
+                    with lock:
+                        stopped_targets.append(target)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if subcmd == "new":
+                    sess = cmd[cmd.index("-s") + 1]
+                    if sess == "muse-train-g4b":
+                        return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="503")
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            def fake_stream_cmd(
+                cmd: Sequence[str], on_line: Callable[[str], None]
+            ) -> int:
+                on_line(
+                    '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", '
+                    '"vram_gib": 94.971, "free_disk_gib": 235.5, "ok": true}\n'
+                )
+                on_line("[ENV_SETUP_PROBE_STDERR] Simulated Cell 2 import error\n")
+                return 1
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=0.01,
+                min_vram_gib=75.0,
+                run_keepalive=False,
+                reuse_existing_session=True,
+                concurrent_polling=True,
+                stagger_scale=0.0,
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=fake_run_cmd,
+                stream_cmd=fake_stream_cmd,
+                sleep_fn=lambda _s: None,
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 1)
+            self.assertEqual(runner.session, "muse-train-g4b")
+            # Winning verified >=75 GiB GPU MUST NOT be stopped; non-winning candidates ARE cleaned up!
+            self.assertNotIn("muse-train-g4b", stopped_targets)
+            self.assertIn("muse-train", stopped_targets)
+            self.assertIn("muse-train-a100", stopped_targets)
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(status["phase"], "ENV_SETUP_FAILED_GPU_KEPT_ALIVE")
+            self.assertEqual(status["session"], "muse-train-g4b")
 
 
 if __name__ == "__main__":

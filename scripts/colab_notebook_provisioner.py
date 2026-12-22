@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -116,6 +117,69 @@ ALTERNATING_POLL_TARGETS: tuple[PollTarget, PollTarget] = (
     PollTarget(name="G4", gpu="G4", high_mem=False),
     PollTarget(name="A100_HIGH_MEM", gpu="A100", high_mem=True),
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class ConcurrentPollSlot:
+    """Single staggered worker slot in the 3-way concurrent G4 + A100 (--high-mem) poller."""
+
+    slot_id: int
+    session: str
+    target: PollTarget
+    stagger_sec: float
+
+
+def build_concurrent_poll_slots(
+    base_session: str = DEFAULT_SESSION_NAME,
+) -> tuple[ConcurrentPollSlot, ...]:
+    """Build the 3 concurrent staggered worker slots (strictly G4 and A100 --high-mem; NO H100).
+
+    Stagger schedule (0s, 15s, 7.5s) overlaps two G4 workers across Google's ~31s server-side
+    assign hold for continuous zero-gap G4 queue coverage alongside continuous A100 (--high-mem).
+    """
+    return (
+        ConcurrentPollSlot(
+            slot_id=1,
+            session=base_session,
+            target=PollTarget(name="G4", gpu="G4", high_mem=False),
+            stagger_sec=0.0,
+        ),
+        ConcurrentPollSlot(
+            slot_id=2,
+            session=f"{base_session}-g4b",
+            target=PollTarget(name="G4", gpu="G4", high_mem=False),
+            stagger_sec=15.0,
+        ),
+        ConcurrentPollSlot(
+            slot_id=3,
+            session=f"{base_session}-a100",
+            target=PollTarget(name="A100_HIGH_MEM", gpu="A100", high_mem=True),
+            stagger_sec=7.5,
+        ),
+    )
+
+
+_SESSION_LISTING_LINE_RE = re.compile(r"^\[([^\]]+)\]\s+(\S+)")
+
+
+def parse_sessions_from_listing(listing_output: str) -> list[tuple[str, str]]:
+    """Parse `(session_name, endpoint)` pairs from `colab --auth=adc sessions` output."""
+    parsed: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_line in listing_output.splitlines():
+        stripped = raw_line.strip()
+        match = _SESSION_LISTING_LINE_RE.match(stripped)
+        if not match:
+            continue
+        name = match.group(1).strip()
+        endpoint = match.group(2).strip()
+        if not name or name.lower() == "colab":
+            continue
+        pair = (name, endpoint)
+        if pair not in seen:
+            seen.add(pair)
+            parsed.append(pair)
+    return parsed
 
 
 def utc_now_iso() -> str:
@@ -1155,10 +1219,12 @@ class ProvisionerConfig:
     run_keepalive: bool = True
     clear_stale_handover_flag: bool = True
     reuse_existing_session: bool = True
+    concurrent_polling: bool = True
+    stagger_scale: float = 1.0
 
 
 class ColabNotebookProvisioner:
-    """Polls Colab G4/A100-80G at 1.5s cadence and executes 100% `.ipynb` setup/download/keepalive."""
+    """Polls Colab G4/A100-80G (default 3-way concurrent staggered) & runs 100% `.ipynb` setup."""
 
     def __init__(
         self,
@@ -1170,15 +1236,32 @@ class ColabNotebookProvisioner:
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cfg = config
+        self.session: str = self.cfg.session
+        self._has_custom_run_cmd = run_cmd is not None
         self._run_cmd = run_cmd or self._default_run_cmd
         self._stream_cmd = stream_cmd or self._default_stream_cmd
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
         self._start_monotonic = self._monotonic()
         self._secrets: list[str] = []
+        self._state_lock = threading.Lock()
+        self._alloc_lock = threading.Lock()
+        self._pause_polling_event = threading.Event()
+        self._winner_event = threading.Event()
+        self._stop_all_event = threading.Event()
+        self._inflight_procs: dict[str, subprocess.Popen[str]] = {}
+        slots = build_concurrent_poll_slots(self.cfg.session)
         self.status: dict[str, Any] = {
             "phase": "INITIALIZING",
-            "session": self.cfg.session,
+            "session": self.session,
+            "polling_mode": (
+                "concurrent_3way" if self.cfg.concurrent_polling else "sequential"
+            ),
+            "active_slots": (
+                [f"{s.session}:{s.target.name}" for s in slots]
+                if self.cfg.concurrent_polling
+                else [f"{self.cfg.session}:G4", f"{self.cfg.session}:A100_HIGH_MEM"]
+            ),
             "attempt": 0,
             "last_target": None,
             "last_error": None,
@@ -1220,6 +1303,94 @@ class ColabNotebookProvisioner:
             check=False,
         )
 
+    def _run_cancellable_new_cmd(
+        self,
+        slot_session: str,
+        cmd: Sequence[str],
+        *,
+        timeout: float | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Execute `colab new` via a cancellable `Popen` when using the real subprocess runner."""
+        if self._has_custom_run_cmd:
+            return self._run_cmd(cmd, timeout=timeout, env=env)
+        merged_env = None
+        if env is not None:
+            merged_env = dict(os.environ)
+            merged_env.update(env)
+        proc = subprocess.Popen(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=merged_env,
+        )
+        with self._state_lock:
+            self._inflight_procs[slot_session] = proc
+            if self._stop_all_event.is_set():
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(
+                list(cmd), proc.returncode, stdout=stdout, stderr=stderr
+            )
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=5.0)
+            except Exception:
+                pass
+            raise
+        finally:
+            with self._state_lock:
+                if self._inflight_procs.get(slot_session) is proc:
+                    self._inflight_procs.pop(slot_session, None)
+
+    def _terminate_inflight_new_procs(
+        self, *, exclude_session: str | None = None
+    ) -> None:
+        """Immediately terminate all still-in-flight sibling `colab new` subprocesses."""
+        with self._state_lock:
+            targets = [
+                (sess, proc)
+                for sess, proc in self._inflight_procs.items()
+                if sess != exclude_session
+            ]
+        for sess, proc in targets:
+            if proc.poll() is None:
+                print(
+                    f"[provisioner] Terminating in-flight sibling poll subprocess for '{sess}'...",
+                    flush=True,
+                )
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        for _sess, proc in targets:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+    def _wait_interruptible(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, returning True early if `_stop_all_event` is set."""
+        if seconds <= 0.0:
+            return self._stop_all_event.is_set()
+        if self._sleep is not time.sleep:
+            self._sleep(seconds)
+            return self._stop_all_event.is_set()
+        return self._stop_all_event.wait(timeout=seconds)
+
     def _default_stream_cmd(
         self, cmd: Sequence[str], on_line: Callable[[str], None]
     ) -> int:
@@ -1245,13 +1416,14 @@ class ColabNotebookProvisioner:
         return elapsed_min >= self.cfg.max_total_minutes
 
     def _update_status(self, **updates: Any) -> None:
-        for k, v in updates.items():
-            if isinstance(v, str):
-                v = sanitize_text_for_log(v, self._secrets)
-            self.status[k] = v
-        write_status_atomic(self.cfg.status_file, self.status)
+        with self._state_lock:
+            for k, v in updates.items():
+                if isinstance(v, str):
+                    v = sanitize_text_for_log(v, self._secrets)
+                self.status[k] = v
+            write_status_atomic(self.cfg.status_file, self.status)
 
-    def _check_session_exists(self) -> bool:
+    def _list_active_sessions(self) -> tuple[bool, list[tuple[str, str]], str]:
         cmd = build_colab_sessions_command(
             colab_bin=self.cfg.colab_bin,
             auth=self.cfg.auth,
@@ -1259,36 +1431,86 @@ class ColabNotebookProvisioner:
         try:
             res = self._run_cmd(cmd, timeout=30.0)
         except Exception:
-            return False
+            return False, [], ""
         if res.returncode != 0:
-            return False
-        return session_exists_in_listing(res.stdout or "", self.cfg.session)
+            return False, [], res.stdout or ""
+        out = res.stdout or ""
+        return True, parse_sessions_from_listing(out), out
 
-    def _stop_session(self) -> None:
+    def _check_session_exists(self, session_name: str | None = None) -> bool:
+        target_session = session_name or self.session
+        ok, _pairs, raw_out = self._list_active_sessions()
+        if not ok:
+            return False
+        return session_exists_in_listing(raw_out, target_session)
+
+    def _stop_session(self, session_name: str | None = None) -> None:
+        target_session = session_name or self.session
         cmd = build_colab_stop_command(
             colab_bin=self.cfg.colab_bin,
             auth=self.cfg.auth,
-            session=self.cfg.session,
+            session=target_session,
         )
         print(f"[provisioner] Running: {' '.join(redact_command_for_log(cmd))}", flush=True)
         try:
             self._run_cmd(cmd, timeout=self.cfg.stop_timeout_sec)
         except Exception as exc:
             print(
-                f"[provisioner] Warning: stop session failed ({type(exc).__name__})",
+                f"[provisioner] Warning: stop session '{target_session}' failed ({type(exc).__name__})",
                 flush=True,
             )
+
+    def _cleanup_non_winning_sessions(
+        self,
+        winning_session: str,
+        candidate_sessions: Sequence[str],
+    ) -> list[str]:
+        """Stop every non-winning candidate session and any extra server session to guarantee <=1 VM."""
+        stopped: list[str] = []
+        stop_targets: list[str] = []
+        for cand in candidate_sessions:
+            if cand != winning_session and cand not in stop_targets:
+                stop_targets.append(cand)
+
+        ok, listed_pairs, _raw = self._list_active_sessions()
+        if ok:
+            for listed_name, listed_endpoint in listed_pairs:
+                if listed_name == winning_session:
+                    continue
+                target = listed_name if listed_name != "?" else listed_endpoint
+                if target and target != winning_session and target not in stop_targets:
+                    stop_targets.append(target)
+
+        for target in stop_targets:
+            self._stop_session(target)
+            stopped.append(target)
+
+        # Second verification pass against server listing in case a terminated `colab new`
+        # landed an assignment milliseconds before SIGTERM.
+        ok2, remaining_pairs, _raw2 = self._list_active_sessions()
+        if ok2:
+            for listed_name, listed_endpoint in remaining_pairs:
+                if listed_name == winning_session:
+                    continue
+                target = listed_name if listed_name != "?" else listed_endpoint
+                if target and target != winning_session and target not in stopped:
+                    self._stop_session(target)
+                    stopped.append(target)
+        return stopped
 
     def _exec_notebook(
         self,
         notebook_path: Path,
         *,
         env_vars: Mapping[str, str] | None = None,
+        session_name: str | None = None,
+        on_gpu_verified: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[int, dict[str, dict[str, Any]], list[str]]:
+        active_session = session_name or self.session
         cmd = build_colab_exec_command(
             colab_bin=self.cfg.colab_bin,
             auth=self.cfg.auth,
-            session=self.cfg.session,
+            session=active_session,
             notebook_path=notebook_path,
             timeout=0,
             env_vars=env_vars,
@@ -1296,8 +1518,10 @@ class ColabNotebookProvisioner:
         print(f"[provisioner] Running: {' '.join(redact_command_for_log(cmd))}", flush=True)
         events: dict[str, dict[str, Any]] = {}
         tail_lines: list[str] = []
+        gpu_verified_fired = False
 
         def _on_line(raw_line: str) -> None:
+            nonlocal gpu_verified_fired
             safe_line = sanitize_text_for_log(raw_line.rstrip("\r\n"), self._secrets)
             if safe_line:
                 print(safe_line, flush=True)
@@ -1311,6 +1535,7 @@ class ColabNotebookProvisioner:
             events[event_name] = data
             if event_name == "gpu_check":
                 updates: dict[str, Any] = {
+                    "session": active_session,
                     "allocated_gpu": data.get("gpu_name"),
                     "vram_gib": data.get("vram_gib"),
                     "free_disk_gib": data.get("free_disk_gib"),
@@ -1319,8 +1544,12 @@ class ColabNotebookProvisioner:
                     updates["phase"] = "SETTING_UP_ENV"
                     updates["last_error"] = None
                 self._update_status(**updates)
+                if data.get("ok") and on_gpu_verified is not None and not gpu_verified_fired:
+                    gpu_verified_fired = True
+                    on_gpu_verified(data)
             elif event_name == "env_setup":
                 self._update_status(
+                    session=active_session,
                     transformers_version=data.get("transformers_version"),
                     repo_commit=data.get("repo_commit"),
                     router_weights_ok=bool(data.get("router_weights_ok")),
@@ -1357,48 +1586,397 @@ class ColabNotebookProvisioner:
         rc = self._stream_cmd(cmd, _on_line)
         return rc, events, tail_lines
 
-    def _poll_and_setup(self, notebooks: Mapping[str, Path]) -> bool:
-        """Step A: Alternate G4 -> A100 (--high-mem) every 1.5s, verify >=75 GiB VRAM, setup env."""
-        if self.cfg.reuse_existing_session and self._check_session_exists():
+    def _try_reuse_existing_sessions(
+        self,
+        notebooks: Mapping[str, Path],
+        candidate_sessions: Sequence[str],
+    ) -> tuple[bool, bool]:
+        """Inspect active sessions for a reusable >=75 GiB GPU.
+
+        Returns `(done, ok)`:
+        - `(True, True)`: Verified & set up an existing >=75 GiB GPU (extras stopped).
+        - `(True, False)`: Verified >=75 GiB GPU exists, Cell 2 failed (kept alive, do not poll).
+        - `(False, False)`: No usable existing session found; proceed to polling.
+        """
+        if not self.cfg.reuse_existing_session:
+            return False, False
+
+        ok_list, listed_pairs, raw_out = self._list_active_sessions()
+        if not ok_list:
+            return False, False
+
+        existing_to_check: list[str] = []
+        for cand in candidate_sessions:
+            if session_exists_in_listing(raw_out, cand) and cand not in existing_to_check:
+                existing_to_check.append(cand)
+        for listed_name, _endpoint in listed_pairs:
+            if listed_name != "?" and listed_name not in existing_to_check:
+                existing_to_check.append(listed_name)
+
+        for sess_name in existing_to_check:
             print(
-                f"[provisioner] Found existing session '{self.cfg.session}'; verifying via notebook...",
+                f"[provisioner] Found existing session '{sess_name}'; verifying via notebook...",
                 flush=True,
             )
-            self._update_status(phase="VERIFYING_GPU", last_error=None)
-            rc, events, tail = self._exec_notebook(notebooks["verify_setup"])
+            self.session = sess_name
+            self._update_status(phase="VERIFYING_GPU", session=sess_name, last_error=None)
+            rc, events, tail = self._exec_notebook(
+                notebooks["verify_setup"], session_name=sess_name
+            )
             if rc == 0 and events.get("gpu_check", {}).get("ok"):
-                return True
+                if self.cfg.concurrent_polling:
+                    self._cleanup_non_winning_sessions(sess_name, candidate_sessions)
+                return True, True
             if rc == LOW_VRAM_EXIT_CODE or (
                 "gpu_check" in events and not events["gpu_check"].get("ok")
             ):
                 vram = events.get("gpu_check", {}).get("vram_gib")
                 self._update_status(
                     phase="REJECTED_LOW_VRAM",
-                    last_error=f"Existing session VRAM {vram} GiB < {self.cfg.min_vram_gib} GiB",
+                    session=sess_name,
+                    last_error=f"Existing session '{sess_name}' VRAM {vram} GiB < {self.cfg.min_vram_gib} GiB",
                 )
-                self._stop_session()
-            elif events.get("gpu_check", {}).get("ok"):
-                # GPU passed >=75 GiB, retry env setup once — NEVER stop a verified >=75 GiB GPU on Cell 2 errors.
-                rc2, _, tail2 = self._exec_notebook(notebooks["verify_setup"])
+                self._stop_session(sess_name)
+                continue
+            if events.get("gpu_check", {}).get("ok"):
+                # GPU passed >=75 GiB; retry Cell 2 once — NEVER stop a verified >=75 GiB GPU!
+                rc2, _, tail2 = self._exec_notebook(
+                    notebooks["verify_setup"], session_name=sess_name
+                )
                 if rc2 == 0:
-                    return True
+                    if self.cfg.concurrent_polling:
+                        self._cleanup_non_winning_sessions(sess_name, candidate_sessions)
+                    return True, True
                 err_msg = (
-                    "Cell 2 env setup failed on verified >=75 GiB existing session "
+                    f"Cell 2 env setup failed on verified >=75 GiB existing session '{sess_name}' "
                     "(session intentionally kept alive, NOT stopped): "
                     + " | ".join(tail2[-5:])
                 )
                 print(f"[provisioner] ERROR: {err_msg}", flush=True)
+                if self.cfg.concurrent_polling:
+                    self._cleanup_non_winning_sessions(sess_name, candidate_sessions)
                 self._update_status(
                     phase="ENV_SETUP_FAILED_GPU_KEPT_ALIVE",
+                    session=sess_name,
                     last_error=err_msg,
                 )
-                return False
-            else:
-                self._update_status(
-                    phase="POLLING",
-                    last_error="Existing session unusable: " + " | ".join(tail[-3:]),
+                return True, False
+            self._update_status(
+                phase="POLLING",
+                last_error=f"Existing session '{sess_name}' unusable: "
+                + " | ".join(tail[-3:]),
+            )
+            self._stop_session(sess_name)
+        return False, False
+
+    def _poll_and_setup(self, notebooks: Mapping[str, Path]) -> bool:
+        """Step A: Poll Colab G4 / A100 (--high-mem), verify >=75 GiB VRAM, and set up env."""
+        if self.cfg.concurrent_polling:
+            return self._poll_and_setup_concurrent(notebooks)
+        return self._poll_and_setup_sequential(notebooks)
+
+    def _poll_and_setup_concurrent(self, notebooks: Mapping[str, Path]) -> bool:
+        """3-way staggered concurrent G4 + A100 (--high-mem) poller with single-winner mutex."""
+        slots = build_concurrent_poll_slots(self.cfg.session)
+        candidate_sessions = [slot.session for slot in slots]
+
+        reused_done, reused_ok = self._try_reuse_existing_sessions(
+            notebooks, candidate_sessions
+        )
+        if reused_done:
+            return reused_ok
+
+        self._pause_polling_event.clear()
+        self._winner_event.clear()
+        self._stop_all_event.clear()
+
+        attempt_box = [int(self.status.get("attempt") or 0)]
+        winner_session_box: list[str | None] = [None]
+        setup_ok_box = [False]
+
+        def _worker(slot: ConcurrentPollSlot) -> None:
+            stagger = max(0.0, slot.stagger_sec * self.cfg.stagger_scale)
+            if stagger > 0.0:
+                print(
+                    f"[provisioner] [slot-{slot.slot_id}:{slot.session}] "
+                    f"Starting {slot.target.name} worker after {stagger:.1f}s stagger...",
+                    flush=True,
                 )
-                self._stop_session()
+                if self._wait_interruptible(stagger):
+                    return
+            else:
+                print(
+                    f"[provisioner] [slot-{slot.slot_id}:{slot.session}] "
+                    f"Starting {slot.target.name} worker immediately (0.0s stagger)...",
+                    flush=True,
+                )
+
+            while not self._stop_all_event.is_set():
+                while (
+                    self._pause_polling_event.is_set()
+                    and not self._stop_all_event.is_set()
+                ):
+                    if self._wait_interruptible(0.1):
+                        return
+                if self._stop_all_event.is_set():
+                    return
+
+                with self._state_lock:
+                    if self._stop_all_event.is_set():
+                        return
+                    if self._budget_exceeded():
+                        self._stop_all_event.set()
+                        self.status["phase"] = "BUDGET_EXCEEDED"
+                        self.status["last_error"] = (
+                            "Execution time budget reached during polling"
+                        )
+                        write_status_atomic(self.cfg.status_file, self.status)
+                        return
+                    if (
+                        self.cfg.max_poll_attempts > 0
+                        and attempt_box[0] >= self.cfg.max_poll_attempts
+                    ):
+                        self._stop_all_event.set()
+                        self.status["phase"] = "POLL_LIMIT_REACHED"
+                        self.status["last_error"] = (
+                            f"Reached max_poll_attempts={self.cfg.max_poll_attempts}"
+                        )
+                        write_status_atomic(self.cfg.status_file, self.status)
+                        return
+                    attempt_box[0] += 1
+                    my_attempt = attempt_box[0]
+                    if not self._pause_polling_event.is_set() and not self._winner_event.is_set():
+                        self.status["phase"] = "POLLING"
+                        self.status["attempt"] = my_attempt
+                        self.status["last_target"] = f"{slot.target.name}({slot.session})"
+                        write_status_atomic(self.cfg.status_file, self.status)
+
+                new_cmd = build_colab_new_command(
+                    colab_bin=self.cfg.colab_bin,
+                    auth=self.cfg.auth,
+                    session=slot.session,
+                    target=slot.target,
+                )
+                new_env = {
+                    "COLAB_CLI_ASSIGN_RETRIES": "0",
+                    "COLAB_CLI_RETRY_BACKOFF": "0",
+                }
+                try:
+                    res = self._run_cancellable_new_cmd(
+                        slot.session,
+                        new_cmd,
+                        timeout=self.cfg.new_timeout_sec,
+                        env=new_env,
+                    )
+                    new_rc = res.returncode
+                    err_text = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+                except subprocess.TimeoutExpired:
+                    new_rc = -1
+                    err_text = f"colab new timed out after {self.cfg.new_timeout_sec}s"
+                    if self._check_session_exists(slot.session):
+                        new_rc = 0
+                        err_text = ""
+
+                if self._stop_all_event.is_set():
+                    if new_rc == 0 and winner_session_box[0] != slot.session:
+                        print(
+                            f"[provisioner] [slot-{slot.slot_id}:{slot.session}] "
+                            "Allocated after winner already verified; stopping immediately "
+                            "to guarantee zero double-billing...",
+                            flush=True,
+                        )
+                        self._stop_session(slot.session)
+                    return
+
+                if new_rc != 0:
+                    short_err = " | ".join(
+                        line.strip() for line in err_text.splitlines() if line.strip()
+                    )[-400:]
+                    with self._state_lock:
+                        prev_err = self.status.get("last_error")
+                        if (
+                            not self._pause_polling_event.is_set()
+                            and not self._winner_event.is_set()
+                            and not self._stop_all_event.is_set()
+                        ):
+                            self.status["phase"] = "POLLING"
+                            self.status["attempt"] = max(
+                                int(self.status.get("attempt") or 0), my_attempt
+                            )
+                            self.status["last_target"] = (
+                                f"{slot.target.name}({slot.session})"
+                            )
+                            self.status["last_error"] = sanitize_text_for_log(
+                                short_err or f"exit_code={new_rc}", self._secrets
+                            )
+                            write_status_atomic(self.cfg.status_file, self.status)
+                    if my_attempt <= 6 or my_attempt % 10 == 0 or short_err != prev_err:
+                        print(
+                            f"[provisioner] [slot-{slot.slot_id}:{slot.session}] "
+                            f"Poll #{my_attempt} ({slot.target.name}) failed: {short_err}",
+                            flush=True,
+                        )
+                    if self._wait_interruptible(self.cfg.poll_interval_sec):
+                        return
+                    continue
+
+                # Allocation succeeded! Pause sibling polling and enter single-winner verification mutex.
+                self._pause_polling_event.set()
+                need_post_reject_sleep = False
+                with self._alloc_lock:
+                    if self._winner_event.is_set() or self._stop_all_event.is_set():
+                        if winner_session_box[0] != slot.session:
+                            print(
+                                f"[provisioner] [slot-{slot.slot_id}:{slot.session}] "
+                                "Sibling already won verification mutex; stopping redundant session...",
+                                flush=True,
+                            )
+                            self._stop_session(slot.session)
+                        return
+
+                    self._pause_polling_event.set()
+                    print(
+                        f"[provisioner] [slot-{slot.slot_id}:{slot.session}] "
+                        f"Poll #{my_attempt} ({slot.target.name}) ALLOCATED! "
+                        "Running 01_verify_and_setup_env.ipynb...",
+                        flush=True,
+                    )
+                    self.session = slot.session
+                    self._update_status(
+                        phase="VERIFYING_GPU",
+                        session=slot.session,
+                        attempt=my_attempt,
+                        last_target=slot.target.name,
+                        last_error=None,
+                    )
+
+                    def _on_gpu_ok(_gpu_data: dict[str, Any]) -> None:
+                        winner_session_box[0] = slot.session
+                        self.session = slot.session
+                        self._winner_event.set()
+                        self._stop_all_event.set()
+                        self._terminate_inflight_new_procs(exclude_session=slot.session)
+
+                    rc, events, tail = self._exec_notebook(
+                        notebooks["verify_setup"],
+                        session_name=slot.session,
+                        on_gpu_verified=_on_gpu_ok,
+                    )
+                    gpu_info = events.get("gpu_check", {})
+
+                    if rc == 0 and gpu_info.get("ok"):
+                        _on_gpu_ok(gpu_info)
+                        setup_ok_box[0] = True
+                        return
+
+                    if rc == LOW_VRAM_EXIT_CODE or (gpu_info and not gpu_info.get("ok")):
+                        vram_val = gpu_info.get("vram_gib")
+                        gpu_name = gpu_info.get("gpu_name")
+                        print(
+                            f"[provisioner] [slot-{slot.slot_id}:{slot.session}] "
+                            f"Rejected {gpu_name} ({vram_val} GiB < {self.cfg.min_vram_gib} GiB). "
+                            "Stopping session and resuming concurrent polling...",
+                            flush=True,
+                        )
+                        self._update_status(
+                            phase="REJECTED_LOW_VRAM",
+                            session=slot.session,
+                            last_error=(
+                                f"Rejected {gpu_name} on '{slot.session}': "
+                                f"{vram_val} GiB < {self.cfg.min_vram_gib} GiB"
+                            ),
+                        )
+                        self._stop_session(slot.session)
+                        self._pause_polling_event.clear()
+                        need_post_reject_sleep = True
+                    elif gpu_info.get("ok"):
+                        # GPU passed >=75 GiB check — NEVER release it on Cell 2 software errors!
+                        _on_gpu_ok(gpu_info)
+                        recovered = False
+                        for retry in range(1, 3):
+                            print(
+                                f"[provisioner] [slot-{slot.slot_id}:{slot.session}] "
+                                f"Retrying Cell 2 env setup (attempt {retry}/2) "
+                                "without releasing verified >=75 GiB GPU...",
+                                flush=True,
+                            )
+                            rc_retry, events_retry, tail = self._exec_notebook(
+                                notebooks["verify_setup"],
+                                session_name=slot.session,
+                            )
+                            if rc_retry == 0 and events_retry.get("gpu_check", {}).get("ok"):
+                                recovered = True
+                                break
+                            self._sleep(2.0)
+                        if recovered:
+                            setup_ok_box[0] = True
+                            return
+                        err_msg = (
+                            f"Cell 2 env setup failed on verified >=75 GiB GPU "
+                            f"('{slot.session}', {gpu_info.get('gpu_name')}, "
+                            f"{gpu_info.get('vram_gib')} GiB); "
+                            "session intentionally KEPT ALIVE (no colab stop): "
+                            + " | ".join(tail[-5:])
+                        )
+                        print(f"[provisioner] ERROR: {err_msg}", flush=True)
+                        self._update_status(
+                            phase="ENV_SETUP_FAILED_GPU_KEPT_ALIVE",
+                            session=slot.session,
+                            last_error=err_msg,
+                        )
+                        return
+                    else:
+                        self._update_status(
+                            phase="POLLING",
+                            last_error=(
+                                f"verify_setup failed on '{slot.session}' before GPU verification: "
+                                + " | ".join(tail[-3:])
+                            ),
+                        )
+                        self._stop_session(slot.session)
+                        self._pause_polling_event.clear()
+                        need_post_reject_sleep = True
+
+                if need_post_reject_sleep:
+                    if self._wait_interruptible(self.cfg.poll_interval_sec):
+                        return
+
+        threads = [
+            threading.Thread(
+                target=_worker,
+                args=(slot,),
+                name=f"colab-poll-{slot.slot_id}-{slot.session}",
+                daemon=True,
+            )
+            for slot in slots
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+
+        winning_session = winner_session_box[0]
+        if winning_session is not None:
+            self._terminate_inflight_new_procs(exclude_session=winning_session)
+            cleaned = self._cleanup_non_winning_sessions(
+                winning_session, candidate_sessions
+            )
+            if cleaned:
+                print(
+                    f"[provisioner] Post-win single-VM cleanup stopped non-winning targets: {cleaned}",
+                    flush=True,
+                )
+            self.session = winning_session
+            self._update_status(session=winning_session)
+        return setup_ok_box[0]
+
+    def _poll_and_setup_sequential(self, notebooks: Mapping[str, Path]) -> bool:
+        """Sequential alternating G4 -> A100 (--high-mem) poller fallback."""
+        reused_done, reused_ok = self._try_reuse_existing_sessions(
+            notebooks, [self.session]
+        )
+        if reused_done:
+            return reused_ok
 
         attempt = int(self.status.get("attempt") or 0)
         while True:
@@ -1426,7 +2004,7 @@ class ColabNotebookProvisioner:
             new_cmd = build_colab_new_command(
                 colab_bin=self.cfg.colab_bin,
                 auth=self.cfg.auth,
-                session=self.cfg.session,
+                session=self.session,
                 target=target,
             )
             # Disable colab-cli's internal 10s+20s+40s exponential retry sleep so the
@@ -1444,7 +2022,7 @@ class ColabNotebookProvisioner:
             except subprocess.TimeoutExpired:
                 new_rc = -1
                 err_text = f"colab new timed out after {self.cfg.new_timeout_sec}s"
-                if self._check_session_exists():
+                if self._check_session_exists(self.session):
                     new_rc = 0
                     err_text = ""
 
@@ -1474,6 +2052,7 @@ class ColabNotebookProvisioner:
             )
             self._update_status(
                 phase="VERIFYING_GPU",
+                session=self.session,
                 attempt=attempt,
                 last_target=target.name,
                 last_error=None,
@@ -1498,7 +2077,7 @@ class ColabNotebookProvisioner:
                         f"Rejected {gpu_name}: {vram_val} GiB < {self.cfg.min_vram_gib} GiB"
                     ),
                 )
-                self._stop_session()
+                self._stop_session(self.session)
                 self._sleep(self.cfg.poll_interval_sec)
                 continue
 
@@ -1539,7 +2118,7 @@ class ColabNotebookProvisioner:
                 last_error="verify_setup failed before GPU verification: "
                 + " | ".join(tail[-3:]),
             )
-            self._stop_session()
+            self._stop_session(self.session)
             self._sleep(self.cfg.poll_interval_sec)
 
     def _download_weights(self, notebooks: Mapping[str, Path]) -> bool:
@@ -1776,6 +2355,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip checking for an existing session before polling.",
     )
+    p_prov.add_argument(
+        "--sequential",
+        action="store_true",
+        help="Use legacy single-threaded alternating G4 -> A100 (--high-mem) polling instead of 3-way concurrent polling.",
+    )
     return parser
 
 
@@ -1831,6 +2415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_keepalive=not args.no_keepalive,
         clear_stale_handover_flag=not args.keep_existing_handover_flag,
         reuse_existing_session=not args.no_reuse_existing_session,
+        concurrent_polling=not args.sequential,
     )
     return ColabNotebookProvisioner(cfg).run()
 
