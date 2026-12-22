@@ -406,6 +406,7 @@ print(
     cell2 = f"""
 import hashlib
 import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -423,6 +424,20 @@ subprocess.run(
     [sys.executable, "-m", "pip", "install", "-q", "-U", *PIP_PACKAGES],
     check=True,
 )
+if importlib.util.find_spec("flashinfer") is None:
+    print("[ENV_SETUP] Best-effort installing flashinfer-python (without upgrading torch)...", flush=True)
+    fi_res = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "flashinfer-python"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if fi_res.returncode != 0:
+        print(
+            "[ENV_SETUP] flashinfer-python optional install skipped "
+            f"(rc={{fi_res.returncode}}); will guard optional flashinfer imports.",
+            flush=True,
+        )
 importlib.invalidate_caches()
 
 import transformers
@@ -436,6 +451,7 @@ print(
 
 if (REMOTE_REPO_DIR / ".git").is_dir():
     print(f"[ENV_SETUP] Updating existing repo at {{REMOTE_REPO_DIR}}...", flush=True)
+    subprocess.run(["git", "-C", str(REMOTE_REPO_DIR), "checkout", "--", "."], check=True)
     subprocess.run(["git", "-C", str(REMOTE_REPO_DIR), "fetch", "origin"], check=True)
     subprocess.run(["git", "-C", str(REMOTE_REPO_DIR), "checkout", GIT_BRANCH], check=True)
     subprocess.run(
@@ -451,6 +467,15 @@ else:
         ["git", "clone", "--branch", GIT_BRANCH, REPO_URL, str(REMOTE_REPO_DIR)],
         check=True,
     )
+
+alias_link = Path("/content/muse-sparse")
+if REMOTE_REPO_DIR != alias_link and (not alias_link.exists() or alias_link.is_symlink()):
+    try:
+        if alias_link.is_symlink():
+            alias_link.unlink()
+        alias_link.symlink_to(REMOTE_REPO_DIR)
+    except OSError:
+        pass
 
 repo_commit = subprocess.check_output(
     ["git", "-C", str(REMOTE_REPO_DIR), "rev-parse", "--short", "HEAD"],
@@ -470,16 +495,99 @@ if actual_sha != manifest.get("sha256"):
         f"Router safetensors SHA-256 mismatch: expected {{manifest.get('sha256')}}, got {{actual_sha}}"
     )
 
+vllm_available = importlib.util.find_spec("vllm") is not None
+flashinfer_available = importlib.util.find_spec("flashinfer") is not None
+patched_files: list[str] = []
+
+if not vllm_available:
+    nvfp4_linear_path = REMOTE_REPO_DIR / "src" / "muse_sparse" / "runtime" / "nvfp4_linear.py"
+    if nvfp4_linear_path.is_file():
+        src_txt = nvfp4_linear_path.read_text(encoding="utf-8")
+        vllm_block = (
+            "from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig\\n"
+            "from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel\\n"
+            "from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel\\n"
+            "from vllm.model_executor.layers.quantization.utils.marlin_utils import (\\n"
+            "    marlin_make_workspace_new,\\n"
+            ")"
+        )
+        guarded_vllm_block = (
+            "try:\\n"
+            "    from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig\\n"
+            "    from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel\\n"
+            "    from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel\\n"
+            "    from vllm.model_executor.layers.quantization.utils.marlin_utils import (\\n"
+            "        marlin_make_workspace_new,\\n"
+            "    )\\n"
+            "except ImportError:\\n"
+            "    NvFp4LinearLayerConfig = None  # type: ignore[assignment,misc]\\n"
+            "    CutlassNvFp4LinearKernel = None  # type: ignore[assignment,misc]\\n"
+            "    MarlinNvFp4LinearKernel = None  # type: ignore[assignment,misc]\\n"
+            "    marlin_make_workspace_new = None  # type: ignore[assignment]"
+        )
+        if vllm_block in src_txt and "except ImportError:" not in src_txt:
+            nvfp4_linear_path.write_text(
+                src_txt.replace(vllm_block, guarded_vllm_block, 1),
+                encoding="utf-8",
+            )
+            patched_files.append("src/muse_sparse/runtime/nvfp4_linear.py")
+
+if not flashinfer_available:
+    for rel_fi in (
+        "src/muse_sparse/kv_cache/hierarchical_paged_kv.py",
+        "src/muse_sparse/attention/hnsar_attention.py",
+        "src/muse_sparse/attention/baseline_quest_xattention.py",
+    ):
+        fi_path = REMOTE_REPO_DIR / rel_fi
+        if fi_path.is_file():
+            fi_txt = fi_path.read_text(encoding="utf-8")
+            if "\\nimport flashinfer\\n" in fi_txt:
+                fi_path.write_text(
+                    fi_txt.replace(
+                        "\\nimport flashinfer\\n",
+                        "\\ntry:\\n    import flashinfer\\nexcept ImportError:\\n    flashinfer = None  # type: ignore[assignment]\\n",
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
+                patched_files.append(rel_fi)
+
+if patched_files:
+    print(f"[ENV_SETUP] Applied Colab optional-dependency import guards: {{patched_files}}", flush=True)
+
 src_dir = str(REMOTE_REPO_DIR / "src")
 probe_env = dict(os.environ)
 probe_env["PYTHONPATH"] = src_dir + (
     os.pathsep + probe_env["PYTHONPATH"] if probe_env.get("PYTHONPATH") else ""
 )
-muse_sparse_file = subprocess.check_output(
-    [sys.executable, "-c", "import muse_sparse; print(muse_sparse.__file__)"],
+probe_code = (
+    "import importlib, importlib.util, json; "
+    "import muse_sparse; "
+    "out = {{'muse_sparse': muse_sparse.__file__, 'bf16_lora': None, 'joint_train': None}}; "
+    "bf16_spec = importlib.util.find_spec('muse_sparse.runtime.bf16_lora_model'); "
+    "out['bf16_lora'] = importlib.import_module('muse_sparse.runtime.bf16_lora_model').__file__ if bf16_spec else None; "
+    "jt_spec = importlib.util.find_spec('muse_sparse.replay.train_bf16_lora_hnsar_joint'); "
+    "out['joint_train'] = importlib.import_module('muse_sparse.replay.train_bf16_lora_hnsar_joint').__file__ if jt_spec else None; "
+    "print(json.dumps(out))"
+)
+probe_res = subprocess.run(
+    [sys.executable, "-c", probe_code],
     env=probe_env,
+    capture_output=True,
     text=True,
-).strip()
+    check=False,
+)
+if probe_res.returncode != 0:
+    print("[ENV_SETUP_PROBE_STDOUT]", probe_res.stdout, flush=True)
+    print("[ENV_SETUP_PROBE_STDERR]", probe_res.stderr, flush=True)
+    raise RuntimeError(
+        f"muse_sparse import probe failed (rc={{probe_res.returncode}}): "
+        + probe_res.stderr.strip().splitlines()[-1]
+        if probe_res.stderr.strip()
+        else f"muse_sparse import probe failed (rc={{probe_res.returncode}})"
+    )
+probe_info = json.loads(probe_res.stdout.strip().splitlines()[-1])
+muse_sparse_file = probe_info["muse_sparse"]
 
 disk = shutil.disk_usage("/content")
 payload = {{
@@ -489,6 +597,11 @@ payload = {{
     "repo_dir": str(REMOTE_REPO_DIR),
     "repo_commit": repo_commit,
     "muse_sparse_file": muse_sparse_file,
+    "bf16_lora_imported": bool(probe_info.get("bf16_lora")),
+    "joint_train_imported": bool(probe_info.get("joint_train")),
+    "vllm_available": vllm_available,
+    "flashinfer_available": flashinfer_available,
+    "colab_compat_patched_files": patched_files,
     "router_weights_ok": True,
     "router_size_bytes": router_path.stat().st_size,
     "free_disk_gib": round(disk.free / (1024.0 ** 3), 3),
@@ -1265,11 +1378,21 @@ class ColabNotebookProvisioner:
                 )
                 self._stop_session()
             elif events.get("gpu_check", {}).get("ok"):
-                # GPU passed >=75 GiB, retry env setup once before giving up on existing session
-                rc2, _, _ = self._exec_notebook(notebooks["verify_setup"])
+                # GPU passed >=75 GiB, retry env setup once — NEVER stop a verified >=75 GiB GPU on Cell 2 errors.
+                rc2, _, tail2 = self._exec_notebook(notebooks["verify_setup"])
                 if rc2 == 0:
                     return True
-                self._stop_session()
+                err_msg = (
+                    "Cell 2 env setup failed on verified >=75 GiB existing session "
+                    "(session intentionally kept alive, NOT stopped): "
+                    + " | ".join(tail2[-5:])
+                )
+                print(f"[provisioner] ERROR: {err_msg}", flush=True)
+                self._update_status(
+                    phase="ENV_SETUP_FAILED_GPU_KEPT_ALIVE",
+                    last_error=err_msg,
+                )
+                return False
             else:
                 self._update_status(
                     phase="POLLING",
@@ -1380,7 +1503,8 @@ class ColabNotebookProvisioner:
                 continue
 
             if gpu_info.get("ok"):
-                # GPU passed >=75 GiB check, but Cell 2 (pip/git) failed transiently; retry up to 2x!
+                # GPU passed >=75 GiB check, but Cell 2 (pip/git/import) failed; retry up to 2x
+                # and NEVER release a verified >=75 GiB GPU on software setup errors!
                 recovered = False
                 for retry in range(1, 3):
                     print(
@@ -1397,10 +1521,23 @@ class ColabNotebookProvisioner:
                     self._sleep(2.0)
                 if recovered:
                     return True
+                err_msg = (
+                    f"Cell 2 env setup failed on verified >=75 GiB GPU "
+                    f"({gpu_info.get('gpu_name')}, {gpu_info.get('vram_gib')} GiB); "
+                    "session intentionally KEPT ALIVE (no colab stop): "
+                    + " | ".join(tail[-5:])
+                )
+                print(f"[provisioner] ERROR: {err_msg}", flush=True)
+                self._update_status(
+                    phase="ENV_SETUP_FAILED_GPU_KEPT_ALIVE",
+                    last_error=err_msg,
+                )
+                return False
 
             self._update_status(
                 phase="POLLING",
-                last_error="verify_setup failed: " + " | ".join(tail[-3:]),
+                last_error="verify_setup failed before GPU verification: "
+                + " | ".join(tail[-3:]),
             )
             self._stop_session()
             self._sleep(self.cfg.poll_interval_sec)

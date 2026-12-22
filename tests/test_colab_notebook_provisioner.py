@@ -396,6 +396,105 @@ class TestColabNotebookProvisioner(unittest.TestCase):
             for key in ("verify_setup", "download_weights", "keepalive"):
                 self.assertTrue(Path(payload[key]).is_file())
 
+    def test_07_verified_gpu_never_stopped_when_cell2_env_setup_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            status_file = root / "colab_provision_status.json"
+            nb_dir = root / "colab_notebooks"
+            handover_flag = root / "colab_handover_to_train.flag"
+
+            recorded_cmds: list[list[str]] = []
+            verify_calls = 0
+
+            def fake_run_cmd(
+                cmd: Sequence[str],
+                *,
+                timeout: float | None = None,
+                env: dict[str, str] | None = None,
+            ) -> subprocess.CompletedProcess[str]:
+                recorded_cmds.append(list(cmd))
+                subcmd = cmd[2]
+                if subcmd == "sessions":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if subcmd == "new":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="[colab] Session 'muse-train' ready.\n", stderr=""
+                    )
+                if subcmd == "stop":
+                    raise AssertionError(
+                        "Provisioner MUST NOT call `colab stop` after Cell 1 verified >=75 GiB GPU!"
+                    )
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            def fake_stream_cmd(
+                cmd: Sequence[str], on_line: Callable[[str], None]
+            ) -> int:
+                nonlocal verify_calls
+                verify_calls += 1
+                on_line(
+                    '[GPU_CHECK_JSON] {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", '
+                    '"vram_gib": 94.971, "free_disk_gib": 235.5, "ok": true}\n'
+                )
+                on_line("[ENV_SETUP_PROBE_STDERR] ModuleNotFoundError: No module named 'vllm'\n")
+                return 1
+
+            cfg = prov.ProvisionerConfig(
+                colab_bin="colab",
+                auth="adc",
+                session="muse-train",
+                status_file=status_file,
+                notebook_dir=nb_dir,
+                handover_flag=handover_flag,
+                poll_interval_sec=1.5,
+                min_vram_gib=75.0,
+                run_keepalive=False,
+                reuse_existing_session=True,
+            )
+            runner = prov.ColabNotebookProvisioner(
+                cfg,
+                run_cmd=fake_run_cmd,
+                stream_cmd=fake_stream_cmd,
+                sleep_fn=lambda _s: None,
+            )
+            rc = runner.run()
+            self.assertEqual(rc, 1)
+            # Initial attempt + 2 retries = 3 execs, ZERO `colab stop` calls!
+            self.assertEqual(verify_calls, 3)
+            stop_cmds = [c for c in recorded_cmds if len(c) > 2 and c[2] == "stop"]
+            self.assertEqual(stop_cmds, [])
+            status = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(status["phase"], "ENV_SETUP_FAILED_GPU_KEPT_ALIVE")
+            self.assertEqual(
+                status["allocated_gpu"], "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+            )
+            self.assertAlmostEqual(status["vram_gib"], 94.971)
+
+    def test_08_verify_setup_notebook_guards_optional_vllm_and_flashinfer(self) -> None:
+        nb = prov.build_verify_and_setup_notebook()
+        cell2_src = "".join(nb["cells"][1]["source"])
+        # Confirm valid Python AST and presence of Colab optional-dependency guards
+        ast.parse(cell2_src)
+        self.assertIn("flashinfer-python", cell2_src)
+        self.assertIn("nvfp4_linear.py", cell2_src)
+        self.assertIn("except ImportError:", cell2_src)
+        self.assertIn("muse_sparse.runtime.bf16_lora_model", cell2_src)
+        self.assertIn("ENV_SETUP_PROBE_STDERR", cell2_src)
+        self.assertIn("/content/muse-sparse", cell2_src)
+
+        # Verify the exact vllm_block pattern matches the repository's nvfp4_linear.py
+        nvfp4_src = (
+            REPO_ROOT / "src" / "muse_sparse" / "runtime" / "nvfp4_linear.py"
+        ).read_text(encoding="utf-8")
+        expected_vllm_block = (
+            "from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig\n"
+            "from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel\n"
+            "from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel\n"
+            "from vllm.model_executor.layers.quantization.utils.marlin_utils import (\n"
+            "    marlin_make_workspace_new,\n"
+            ")"
+        )
+        self.assertIn(expected_vllm_block, nvfp4_src)
+
 
 if __name__ == "__main__":
     unittest.main()
