@@ -1,0 +1,1316 @@
+{
+  "schema_version": "1.0",
+  "experiment": "phase2_bf16_global_nope_qkv_lora_hnsar_joint_alignment",
+  "hardware": {
+    "training_gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (94.97 GiB VRAM, sm_120)",
+    "runtime": "Google Colab G4 Jupyter .ipynb (PyTorch 2.14.1+cu130, Triton 3.8.0, FlashInfer 0.7.8, transformers 5.27.1)",
+    "base_model": "/models/Muse-Glimmer-1.5-30B (native BF16, strictly read-only, 100% frozen)",
+    "trainable_layers": [
+      3,
+      7,
+      11,
+      15,
+      19,
+      23,
+      27,
+      31,
+      35,
+      39,
+      43,
+      47,
+      51
+    ],
+    "frozen_swa_layers_count": 39
+  },
+  "self_replay_corpus": {
+    "policy": "100% BF16 Dense Teacher self-generated trajectories (zero external corpora)",
+    "families": [
+      "uuid_multikey_retrieval",
+      "multihop_variable_chain",
+      "long_cot_math_code_reasoning",
+      "diffuse_long_doc_aggregation"
+    ],
+    "uuid_collision_sub_modes": [
+      "pure_uuid_haystack",
+      "pure_num_kv_haystack",
+      "uuid_in_teacher_prose",
+      "multivalue_in_teacher_prose"
+    ],
+    "total_samples": 48,
+    "total_tokens": 1044176,
+    "shards": [
+      {
+        "file": "bf16_self_replay_16384.pt",
+        "seq_len": 16384,
+        "num_sequences": 32,
+        "sha256": "149a953764d614db06128ff9aaf33b663d63f1ab23db629bdc2316c9e3d6e296",
+        "size_bytes": 4727029
+      },
+      {
+        "file": "bf16_self_replay_32768.pt",
+        "seq_len": 32768,
+        "num_sequences": 16,
+        "sha256": "aec7b9d0f01df1e30ad663f7216ccc0dae422676fc60ee94e2d932d71af5481b",
+        "size_bytes": 4724405
+      }
+    ],
+    "generation_elapsed_seconds": 1776.01
+  },
+  "checkpoint_artifacts": {
+    "cache_dir": "<SPARSE_CACHE_DIR>/checkpoints/phase2_joint_lora_hnsar",
+    "lora": {
+      "file": "global_nope_lora_bf16.safetensors",
+      "sha256": "22efc6fc161b84c087343f501210bea7b0f986093c80013c6b88b91d8401e7e4",
+      "size_bytes": 14707624,
+      "size_mib": 14.026,
+      "num_tensors": 104,
+      "num_parameters": 7348224,
+      "rank": 16,
+      "alpha": 32.0,
+      "scaling": 2.0,
+      "target_projections": [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj"
+      ],
+      "storage_dtype": "bfloat16"
+    },
+    "hnsar_routers": {
+      "file": "hnsar_joint_routers_bf16.safetensors",
+      "sha256": "05bbf3bbac85a1633faa9502349ae89e6e59d6cf204546ef88089d05d0a7326b",
+      "size_bytes": 12591384,
+      "size_mib": 12.008,
+      "num_tensors": 169,
+      "num_parameters": 6287840,
+      "fusion_mode": "online_lse",
+      "fine16_budget_threshold": 4096,
+      "storage_dtype": "bfloat16"
+    },
+    "total_trainable_parameters": 13636064,
+    "total_trainable_pct_of_30_5b": 0.04471
+  },
+  "training_config": {
+    "num_steps": 60,
+    "grad_accum_steps": 2,
+    "total_micro_batches": 120,
+    "budgets_trained": [
+      8192,
+      4096,
+      2048,
+      16384
+    ],
+    "max_seq_len": 32768,
+    "lora_rank": 16,
+    "lora_alpha": 32.0,
+    "lora_targets": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj"
+    ],
+    "lora_lr": 0.0001,
+    "attngate_lr": 0.0003,
+    "hnsar_lr": 0.0003,
+    "loss_weights": {
+      "full_kl": 1.0,
+      "layer_out_pre_post_o_proj": 0.5,
+      "non_anchor_router_kl": 0.15,
+      "non_anchor_key_concentration_b64_and_p16": 0.1
+    },
+    "attn_impl": "sdpa",
+    "prefill_backend": "flex",
+    "gradient_checkpointing": "per_layer_use_reentrant_false"
+  },
+  "training_summary": {
+    "num_steps": 60,
+    "budgets": [
+      8192,
+      4096,
+      2048,
+      16384
+    ],
+    "initial_loss": 0.659175,
+    "final_loss": 0.420968,
+    "initial_kl_loss": 0.019912,
+    "final_kl_loss": 0.003064,
+    "max_peak_vram_gib": 88.522,
+    "elapsed_seconds": 5168.02,
+    "history": [
+      {
+        "step": 0,
+        "lr_mult": 0.125,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.711382,
+        "peak_vram_gib": 88.37,
+        "elapsed_seconds": 104.733,
+        "total_loss": 0.659175,
+        "full_kl_loss": 0.019912,
+        "layer_out_loss": 0.178859,
+        "router_kl_loss": 1.275724,
+        "key_conc_loss": 3.584744
+      },
+      {
+        "step": 1,
+        "lr_mult": 0.25,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.833608,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 102.073,
+        "total_loss": 0.943499,
+        "full_kl_loss": 0.118473,
+        "layer_out_loss": 0.439974,
+        "router_kl_loss": 1.645407,
+        "key_conc_loss": 3.582281
+      },
+      {
+        "step": 2,
+        "lr_mult": 0.375,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 1.839259,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 102.134,
+        "total_loss": 0.765253,
+        "full_kl_loss": 0.069703,
+        "layer_out_loss": 0.287525,
+        "router_kl_loss": 1.33954,
+        "key_conc_loss": 3.508559
+      },
+      {
+        "step": 3,
+        "lr_mult": 0.5,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 3.450394,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 103.228,
+        "total_loss": 0.668544,
+        "full_kl_loss": 0.012,
+        "layer_out_loss": 0.206343,
+        "router_kl_loss": 1.25415,
+        "key_conc_loss": 3.652503
+      },
+      {
+        "step": 4,
+        "lr_mult": 0.625,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.901642,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 102.757,
+        "total_loss": 0.684247,
+        "full_kl_loss": 0.025084,
+        "layer_out_loss": 0.207538,
+        "router_kl_loss": 1.261055,
+        "key_conc_loss": 3.662354
+      },
+      {
+        "step": 5,
+        "lr_mult": 0.75,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.529053,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 102.324,
+        "total_loss": 0.673192,
+        "full_kl_loss": 0.019161,
+        "layer_out_loss": 0.302958,
+        "router_kl_loss": 1.160581,
+        "key_conc_loss": 3.284649
+      },
+      {
+        "step": 6,
+        "lr_mult": 0.875,
+        "budgets": [
+          2048,
+          16384
+        ],
+        "grad_norm": 1.742676,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 103.658,
+        "total_loss": 1.260234,
+        "full_kl_loss": 0.537916,
+        "layer_out_loss": 0.238002,
+        "router_kl_loss": 1.631016,
+        "key_conc_loss": 3.586644
+      },
+      {
+        "step": 7,
+        "lr_mult": 1.0,
+        "budgets": [
+          16384,
+          8192
+        ],
+        "grad_norm": 3.026453,
+        "peak_vram_gib": 88.147,
+        "elapsed_seconds": 104.02,
+        "total_loss": 0.718559,
+        "full_kl_loss": 0.015134,
+        "layer_out_loss": 0.103955,
+        "router_kl_loss": 1.848158,
+        "key_conc_loss": 3.742232
+      },
+      {
+        "step": 8,
+        "lr_mult": 1.0,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 1.145279,
+        "peak_vram_gib": 88.16,
+        "elapsed_seconds": 102.566,
+        "total_loss": 1.136247,
+        "full_kl_loss": 0.397699,
+        "layer_out_loss": 0.270498,
+        "router_kl_loss": 1.65912,
+        "key_conc_loss": 3.544308
+      },
+      {
+        "step": 9,
+        "lr_mult": 0.999179,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 1.695049,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.042,
+        "total_loss": 0.599379,
+        "full_kl_loss": 0.042733,
+        "layer_out_loss": 0.156597,
+        "router_kl_loss": 1.236251,
+        "key_conc_loss": 2.929103
+      },
+      {
+        "step": 10,
+        "lr_mult": 0.996719,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 0.866709,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.263,
+        "total_loss": 0.624612,
+        "full_kl_loss": 0.047429,
+        "layer_out_loss": 0.249537,
+        "router_kl_loss": 1.065996,
+        "key_conc_loss": 2.925142
+      },
+      {
+        "step": 11,
+        "lr_mult": 0.992629,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 0.849447,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 103.247,
+        "total_loss": 0.586004,
+        "full_kl_loss": 0.006937,
+        "layer_out_loss": 0.137736,
+        "router_kl_loss": 1.225025,
+        "key_conc_loss": 3.264458
+      },
+      {
+        "step": 12,
+        "lr_mult": 0.986924,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 5.802695,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.383,
+        "total_loss": 0.548108,
+        "full_kl_loss": 0.003542,
+        "layer_out_loss": 0.183619,
+        "router_kl_loss": 1.097268,
+        "key_conc_loss": 2.881665
+      },
+      {
+        "step": 13,
+        "lr_mult": 0.979624,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 1.144905,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 102.04,
+        "total_loss": 0.637206,
+        "full_kl_loss": 0.037042,
+        "layer_out_loss": 0.240094,
+        "router_kl_loss": 1.268605,
+        "key_conc_loss": 2.898261
+      },
+      {
+        "step": 14,
+        "lr_mult": 0.970757,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 0.716574,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.326,
+        "total_loss": 0.591027,
+        "full_kl_loss": 0.040591,
+        "layer_out_loss": 0.220707,
+        "router_kl_loss": 1.078574,
+        "key_conc_loss": 2.782966
+      },
+      {
+        "step": 15,
+        "lr_mult": 0.960355,
+        "budgets": [
+          16384,
+          8192
+        ],
+        "grad_norm": 0.680646,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 154.809,
+        "total_loss": 0.623389,
+        "full_kl_loss": 0.003444,
+        "layer_out_loss": 0.171651,
+        "router_kl_loss": 1.33367,
+        "key_conc_loss": 3.340692
+      },
+      {
+        "step": 16,
+        "lr_mult": 0.948455,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.569061,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 102.76,
+        "total_loss": 0.556225,
+        "full_kl_loss": 0.005916,
+        "layer_out_loss": 0.170238,
+        "router_kl_loss": 1.149363,
+        "key_conc_loss": 2.927861
+      },
+      {
+        "step": 17,
+        "lr_mult": 0.935102,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.628376,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.394,
+        "total_loss": 0.576786,
+        "full_kl_loss": 0.01263,
+        "layer_out_loss": 0.256661,
+        "router_kl_loss": 1.133188,
+        "key_conc_loss": 2.658482
+      },
+      {
+        "step": 18,
+        "lr_mult": 0.920343,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 0.603627,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.313,
+        "total_loss": 0.540196,
+        "full_kl_loss": 0.024893,
+        "layer_out_loss": 0.22814,
+        "router_kl_loss": 0.944121,
+        "key_conc_loss": 2.59615
+      },
+      {
+        "step": 19,
+        "lr_mult": 0.904233,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 0.562076,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.989,
+        "total_loss": 0.497433,
+        "full_kl_loss": 0.008985,
+        "layer_out_loss": 0.103603,
+        "router_kl_loss": 1.098541,
+        "key_conc_loss": 2.71865
+      },
+      {
+        "step": 20,
+        "lr_mult": 0.88683,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.9286,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 102.718,
+        "total_loss": 0.537665,
+        "full_kl_loss": 0.00822,
+        "layer_out_loss": 0.183333,
+        "router_kl_loss": 1.05969,
+        "key_conc_loss": 2.788252
+      },
+      {
+        "step": 21,
+        "lr_mult": 0.868198,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 5.027009,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 51.989,
+        "total_loss": 0.906728,
+        "full_kl_loss": 0.32919,
+        "layer_out_loss": 0.285181,
+        "router_kl_loss": 1.201343,
+        "key_conc_loss": 2.547459
+      },
+      {
+        "step": 22,
+        "lr_mult": 0.848405,
+        "budgets": [
+          2048,
+          16384
+        ],
+        "grad_norm": 0.540396,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 104.174,
+        "total_loss": 0.543873,
+        "full_kl_loss": 0.006661,
+        "layer_out_loss": 0.229313,
+        "router_kl_loss": 1.003025,
+        "key_conc_loss": 2.721022
+      },
+      {
+        "step": 23,
+        "lr_mult": 0.827523,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 0.514402,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.631,
+        "total_loss": 0.494233,
+        "full_kl_loss": 0.003663,
+        "layer_out_loss": 0.115427,
+        "router_kl_loss": 1.130939,
+        "key_conc_loss": 2.632157
+      },
+      {
+        "step": 24,
+        "lr_mult": 0.805629,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 1.193838,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.712,
+        "total_loss": 0.487827,
+        "full_kl_loss": 0.009743,
+        "layer_out_loss": 0.131419,
+        "router_kl_loss": 1.020393,
+        "key_conc_loss": 2.593157
+      },
+      {
+        "step": 25,
+        "lr_mult": 0.782802,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.840202,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 102.187,
+        "total_loss": 0.629069,
+        "full_kl_loss": 0.017202,
+        "layer_out_loss": 0.326971,
+        "router_kl_loss": 1.155783,
+        "key_conc_loss": 2.750137
+      },
+      {
+        "step": 26,
+        "lr_mult": 0.759125,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 0.618885,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.254,
+        "total_loss": 0.513629,
+        "full_kl_loss": 0.00724,
+        "layer_out_loss": 0.203852,
+        "router_kl_loss": 1.058592,
+        "key_conc_loss": 2.456749
+      },
+      {
+        "step": 27,
+        "lr_mult": 0.734686,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 0.604163,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.943,
+        "total_loss": 0.442066,
+        "full_kl_loss": 0.003843,
+        "layer_out_loss": 0.119157,
+        "router_kl_loss": 0.912147,
+        "key_conc_loss": 2.418232
+      },
+      {
+        "step": 28,
+        "lr_mult": 0.709572,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.709822,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 102.426,
+        "total_loss": 0.524057,
+        "full_kl_loss": 0.00619,
+        "layer_out_loss": 0.216884,
+        "router_kl_loss": 0.990933,
+        "key_conc_loss": 2.607848
+      },
+      {
+        "step": 29,
+        "lr_mult": 0.683876,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 3.305318,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 102.1,
+        "total_loss": 0.759633,
+        "full_kl_loss": 0.180442,
+        "layer_out_loss": 0.331725,
+        "router_kl_loss": 1.039657,
+        "key_conc_loss": 2.573793
+      },
+      {
+        "step": 30,
+        "lr_mult": 0.657692,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 0.756355,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.576,
+        "total_loss": 0.519471,
+        "full_kl_loss": 0.019554,
+        "layer_out_loss": 0.210679,
+        "router_kl_loss": 1.044507,
+        "key_conc_loss": 2.379017
+      },
+      {
+        "step": 31,
+        "lr_mult": 0.631115,
+        "budgets": [
+          16384,
+          8192
+        ],
+        "grad_norm": 0.769255,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 154.788,
+        "total_loss": 0.512874,
+        "full_kl_loss": 0.008787,
+        "layer_out_loss": 0.117653,
+        "router_kl_loss": 1.083382,
+        "key_conc_loss": 2.827536
+      },
+      {
+        "step": 32,
+        "lr_mult": 0.604242,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.647261,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.384,
+        "total_loss": 0.490253,
+        "full_kl_loss": 0.004574,
+        "layer_out_loss": 0.149363,
+        "router_kl_loss": 1.052245,
+        "key_conc_loss": 2.531604
+      },
+      {
+        "step": 33,
+        "lr_mult": 0.57717,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.456581,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.066,
+        "total_loss": 0.49859,
+        "full_kl_loss": 0.018145,
+        "layer_out_loss": 0.222897,
+        "router_kl_loss": 0.936876,
+        "key_conc_loss": 2.28465
+      },
+      {
+        "step": 34,
+        "lr_mult": 0.55,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 0.571622,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 102.1,
+        "total_loss": 0.57717,
+        "full_kl_loss": 0.026196,
+        "layer_out_loss": 0.244388,
+        "router_kl_loss": 1.10886,
+        "key_conc_loss": 2.624508
+      },
+      {
+        "step": 35,
+        "lr_mult": 0.52283,
+        "budgets": [
+          16384,
+          8192
+        ],
+        "grad_norm": 3.643579,
+        "peak_vram_gib": 88.147,
+        "elapsed_seconds": 104.356,
+        "total_loss": 0.558453,
+        "full_kl_loss": 0.011691,
+        "layer_out_loss": 0.08754,
+        "router_kl_loss": 1.518937,
+        "key_conc_loss": 2.751514
+      },
+      {
+        "step": 36,
+        "lr_mult": 0.495758,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.76077,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 102.875,
+        "total_loss": 0.507062,
+        "full_kl_loss": 0.007258,
+        "layer_out_loss": 0.146934,
+        "router_kl_loss": 1.094483,
+        "key_conc_loss": 2.621639
+      },
+      {
+        "step": 37,
+        "lr_mult": 0.468885,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 1.902657,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 101.763,
+        "total_loss": 0.951629,
+        "full_kl_loss": 0.332934,
+        "layer_out_loss": 0.334081,
+        "router_kl_loss": 1.357238,
+        "key_conc_loss": 2.480684
+      },
+      {
+        "step": 38,
+        "lr_mult": 0.442308,
+        "budgets": [
+          2048,
+          16384
+        ],
+        "grad_norm": 0.483195,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 153.959,
+        "total_loss": 0.546837,
+        "full_kl_loss": 0.007995,
+        "layer_out_loss": 0.247771,
+        "router_kl_loss": 1.013074,
+        "key_conc_loss": 2.629953
+      },
+      {
+        "step": 39,
+        "lr_mult": 0.416124,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 0.440152,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.695,
+        "total_loss": 0.448199,
+        "full_kl_loss": 0.003634,
+        "layer_out_loss": 0.119518,
+        "router_kl_loss": 0.976318,
+        "key_conc_loss": 2.383579
+      },
+      {
+        "step": 40,
+        "lr_mult": 0.390428,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.778069,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 102.563,
+        "total_loss": 0.488379,
+        "full_kl_loss": 0.0093,
+        "layer_out_loss": 0.123884,
+        "router_kl_loss": 1.152703,
+        "key_conc_loss": 2.442315
+      },
+      {
+        "step": 41,
+        "lr_mult": 0.365314,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.559697,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.021,
+        "total_loss": 0.487382,
+        "full_kl_loss": 0.020542,
+        "layer_out_loss": 0.214264,
+        "router_kl_loss": 0.882708,
+        "key_conc_loss": 2.273018
+      },
+      {
+        "step": 42,
+        "lr_mult": 0.340875,
+        "budgets": [
+          2048,
+          16384
+        ],
+        "grad_norm": 0.719246,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 153.61,
+        "total_loss": 0.537789,
+        "full_kl_loss": 0.016138,
+        "layer_out_loss": 0.230655,
+        "router_kl_loss": 0.994909,
+        "key_conc_loss": 2.570868
+      },
+      {
+        "step": 43,
+        "lr_mult": 0.317198,
+        "budgets": [
+          16384,
+          8192
+        ],
+        "grad_norm": 0.885623,
+        "peak_vram_gib": 88.16,
+        "elapsed_seconds": 104.374,
+        "total_loss": 0.557436,
+        "full_kl_loss": 0.012124,
+        "layer_out_loss": 0.174819,
+        "router_kl_loss": 1.291548,
+        "key_conc_loss": 2.641705
+      },
+      {
+        "step": 44,
+        "lr_mult": 0.294371,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.40031,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.396,
+        "total_loss": 0.465256,
+        "full_kl_loss": 0.010251,
+        "layer_out_loss": 0.121355,
+        "router_kl_loss": 1.01716,
+        "key_conc_loss": 2.417538
+      },
+      {
+        "step": 45,
+        "lr_mult": 0.272477,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.652757,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 102.28,
+        "total_loss": 0.543904,
+        "full_kl_loss": 0.030255,
+        "layer_out_loss": 0.252957,
+        "router_kl_loss": 0.946311,
+        "key_conc_loss": 2.452246
+      },
+      {
+        "step": 46,
+        "lr_mult": 0.251595,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 1.54068,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.464,
+        "total_loss": 0.47176,
+        "full_kl_loss": 0.01118,
+        "layer_out_loss": 0.117325,
+        "router_kl_loss": 1.06715,
+        "key_conc_loss": 2.418455
+      },
+      {
+        "step": 47,
+        "lr_mult": 0.231802,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 0.54506,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.628,
+        "total_loss": 0.425068,
+        "full_kl_loss": 0.004323,
+        "layer_out_loss": 0.118481,
+        "router_kl_loss": 0.8721,
+        "key_conc_loss": 2.306898
+      },
+      {
+        "step": 48,
+        "lr_mult": 0.21317,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.544247,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.474,
+        "total_loss": 0.427944,
+        "full_kl_loss": 0.004359,
+        "layer_out_loss": 0.141035,
+        "router_kl_loss": 0.897108,
+        "key_conc_loss": 2.185009
+      },
+      {
+        "step": 49,
+        "lr_mult": 0.195767,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.545799,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 101.969,
+        "total_loss": 0.496718,
+        "full_kl_loss": 0.017201,
+        "layer_out_loss": 0.218659,
+        "router_kl_loss": 0.92506,
+        "key_conc_loss": 2.314294
+      },
+      {
+        "step": 50,
+        "lr_mult": 0.179657,
+        "budgets": [
+          2048,
+          16384
+        ],
+        "grad_norm": 0.456798,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 153.907,
+        "total_loss": 0.523219,
+        "full_kl_loss": 0.003925,
+        "layer_out_loss": 0.239736,
+        "router_kl_loss": 1.006136,
+        "key_conc_loss": 2.485048
+      },
+      {
+        "step": 51,
+        "lr_mult": 0.164898,
+        "budgets": [
+          16384,
+          8192
+        ],
+        "grad_norm": 0.53329,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 154.798,
+        "total_loss": 0.482444,
+        "full_kl_loss": 0.003316,
+        "layer_out_loss": 0.120359,
+        "router_kl_loss": 1.003413,
+        "key_conc_loss": 2.684366
+      },
+      {
+        "step": 52,
+        "lr_mult": 0.151545,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.486826,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.743,
+        "total_loss": 0.438506,
+        "full_kl_loss": 0.004261,
+        "layer_out_loss": 0.110299,
+        "router_kl_loss": 0.964043,
+        "key_conc_loss": 2.344888
+      },
+      {
+        "step": 53,
+        "lr_mult": 0.139645,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 0.729624,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 51.941,
+        "total_loss": 0.477961,
+        "full_kl_loss": 0.018802,
+        "layer_out_loss": 0.15069,
+        "router_kl_loss": 1.063021,
+        "key_conc_loss": 2.243618
+      },
+      {
+        "step": 54,
+        "lr_mult": 0.129243,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 0.564902,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.633,
+        "total_loss": 0.59546,
+        "full_kl_loss": 0.067068,
+        "layer_out_loss": 0.251777,
+        "router_kl_loss": 1.057181,
+        "key_conc_loss": 2.439269
+      },
+      {
+        "step": 55,
+        "lr_mult": 0.120376,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 0.560095,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.639,
+        "total_loss": 0.439043,
+        "full_kl_loss": 0.007823,
+        "layer_out_loss": 0.116491,
+        "router_kl_loss": 0.897901,
+        "key_conc_loss": 2.382891
+      },
+      {
+        "step": 56,
+        "lr_mult": 0.113076,
+        "budgets": [
+          8192,
+          4096
+        ],
+        "grad_norm": 0.409757,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 102.654,
+        "total_loss": 0.495184,
+        "full_kl_loss": 0.002442,
+        "layer_out_loss": 0.203676,
+        "router_kl_loss": 0.974638,
+        "key_conc_loss": 2.44708
+      },
+      {
+        "step": 57,
+        "lr_mult": 0.107371,
+        "budgets": [
+          4096,
+          2048
+        ],
+        "grad_norm": 1.156098,
+        "peak_vram_gib": 88.522,
+        "elapsed_seconds": 101.904,
+        "total_loss": 0.523361,
+        "full_kl_loss": 0.027943,
+        "layer_out_loss": 0.222908,
+        "router_kl_loss": 0.977966,
+        "key_conc_loss": 2.372689
+      },
+      {
+        "step": 58,
+        "lr_mult": 0.103281,
+        "budgets": [
+          2048,
+          8192
+        ],
+        "grad_norm": 0.5777,
+        "peak_vram_gib": 88.471,
+        "elapsed_seconds": 102.444,
+        "total_loss": 0.532119,
+        "full_kl_loss": 0.020034,
+        "layer_out_loss": 0.231286,
+        "router_kl_loss": 1.007627,
+        "key_conc_loss": 2.452976
+      },
+      {
+        "step": 59,
+        "lr_mult": 0.100821,
+        "budgets": [
+          8192,
+          8192
+        ],
+        "grad_norm": 1.784764,
+        "peak_vram_gib": 69.962,
+        "elapsed_seconds": 52.606,
+        "total_loss": 0.420968,
+        "full_kl_loss": 0.003064,
+        "layer_out_loss": 0.115297,
+        "router_kl_loss": 0.860916,
+        "key_conc_loss": 2.311182
+      }
+    ]
+  },
+  "bf16_eval_16k_smoke": {
+    "budgets": {
+      "16384": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.056321,
+        "max_softcapped_full_kl": 0.373691,
+        "mean_top1_agreement_pct": 95.801,
+        "mean_hidden_cosine": 0.971588,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.019513,
+          "long_cot_math_code_reasoning": 0.011743,
+          "multihop_variable_chain": 0.004778,
+          "uuid_multikey_retrieval": 0.189249
+        }
+      },
+      "8192": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.052341,
+        "max_softcapped_full_kl": 0.342721,
+        "mean_top1_agreement_pct": 95.931,
+        "mean_hidden_cosine": 0.971265,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.019513,
+          "long_cot_math_code_reasoning": 0.011743,
+          "multihop_variable_chain": 0.004778,
+          "uuid_multikey_retrieval": 0.17333
+        }
+      },
+      "4096": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.010882,
+        "max_softcapped_full_kl": 0.023114,
+        "mean_top1_agreement_pct": 97.35,
+        "mean_hidden_cosine": 0.977004,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.021436,
+          "long_cot_math_code_reasoning": 0.013229,
+          "multihop_variable_chain": 0.005264,
+          "uuid_multikey_retrieval": 0.003598
+        }
+      }
+    },
+    "phase1_hnsar_only_budgets": {
+      "16384": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.057939,
+        "max_softcapped_full_kl": 0.391646,
+        "mean_top1_agreement_pct": 96.159,
+        "mean_hidden_cosine": 0.970807,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.012049,
+          "long_cot_math_code_reasoning": 0.018257,
+          "multihop_variable_chain": 0.004382,
+          "uuid_multikey_retrieval": 0.197069
+        }
+      },
+      "8192": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.010571,
+        "max_softcapped_full_kl": 0.027626,
+        "mean_top1_agreement_pct": 97.266,
+        "mean_hidden_cosine": 0.976571,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.012049,
+          "long_cot_math_code_reasoning": 0.018257,
+          "multihop_variable_chain": 0.004382,
+          "uuid_multikey_retrieval": 0.007594
+        }
+      },
+      "4096": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.012329,
+        "max_softcapped_full_kl": 0.02838,
+        "mean_top1_agreement_pct": 96.81,
+        "mean_hidden_cosine": 0.979341,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.02352,
+          "long_cot_math_code_reasoning": 0.013851,
+          "multihop_variable_chain": 0.003333,
+          "uuid_multikey_retrieval": 0.008612
+        }
+      }
+    },
+    "phase2_vs_phase1_delta": {
+      "16384": {
+        "kl_delta": -0.001618,
+        "kl_reduction_pct": 2.79,
+        "top1_agreement_delta_pct": -0.358,
+        "hidden_cosine_delta": 0.000781
+      },
+      "8192": {
+        "kl_delta": 0.04177,
+        "kl_reduction_pct": -395.14,
+        "top1_agreement_delta_pct": -1.335,
+        "hidden_cosine_delta": -0.005306
+      },
+      "4096": {
+        "kl_delta": -0.001447,
+        "kl_reduction_pct": 11.74,
+        "top1_agreement_delta_pct": 0.54,
+        "hidden_cosine_delta": -0.002337
+      }
+    }
+  },
+  "bf16_eval_32k_head_to_head": {
+    "budgets": {
+      "16384": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.00976,
+        "max_softcapped_full_kl": 0.019962,
+        "mean_top1_agreement_pct": 97.5,
+        "mean_hidden_cosine": 0.972938,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.016146,
+          "long_cot_math_code_reasoning": 0.008218,
+          "multihop_variable_chain": 0.00988,
+          "uuid_multikey_retrieval": 0.004795
+        }
+      },
+      "8192": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.010211,
+        "max_softcapped_full_kl": 0.018728,
+        "mean_top1_agreement_pct": 97.611,
+        "mean_hidden_cosine": 0.972198,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.015283,
+          "long_cot_math_code_reasoning": 0.008623,
+          "multihop_variable_chain": 0.011588,
+          "uuid_multikey_retrieval": 0.005348
+        }
+      },
+      "4096": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.021072,
+        "max_softcapped_full_kl": 0.053021,
+        "mean_top1_agreement_pct": 96.81,
+        "mean_hidden_cosine": 0.961284,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.024909,
+          "long_cot_math_code_reasoning": 0.012193,
+          "multihop_variable_chain": 0.017259,
+          "uuid_multikey_retrieval": 0.029925
+        }
+      }
+    },
+    "phase1_hnsar_only_budgets": {
+      "16384": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.018868,
+        "max_softcapped_full_kl": 0.076319,
+        "mean_top1_agreement_pct": 97.259,
+        "mean_hidden_cosine": 0.972378,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.015426,
+          "long_cot_math_code_reasoning": 0.00647,
+          "multihop_variable_chain": 0.005138,
+          "uuid_multikey_retrieval": 0.048438
+        }
+      },
+      "8192": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.008032,
+        "max_softcapped_full_kl": 0.017288,
+        "mean_top1_agreement_pct": 97.747,
+        "mean_hidden_cosine": 0.977512,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.013591,
+          "long_cot_math_code_reasoning": 0.006669,
+          "multihop_variable_chain": 0.007639,
+          "uuid_multikey_retrieval": 0.00423
+        }
+      },
+      "4096": {
+        "num_samples": 8,
+        "mean_softcapped_full_kl": 0.026215,
+        "max_softcapped_full_kl": 0.073225,
+        "mean_top1_agreement_pct": 96.309,
+        "mean_hidden_cosine": 0.96338,
+        "by_family_kl": {
+          "diffuse_long_doc_aggregation": 0.032562,
+          "long_cot_math_code_reasoning": 0.014844,
+          "multihop_variable_chain": 0.017554,
+          "uuid_multikey_retrieval": 0.039899
+        }
+      }
+    },
+    "phase2_vs_phase1_delta": {
+      "16384": {
+        "kl_delta": -0.009108,
+        "kl_reduction_pct": 48.27,
+        "top1_agreement_delta_pct": 0.241,
+        "hidden_cosine_delta": 0.00056
+      },
+      "8192": {
+        "kl_delta": 0.002179,
+        "kl_reduction_pct": -27.13,
+        "top1_agreement_delta_pct": -0.136,
+        "hidden_cosine_delta": -0.005314
+      },
+      "4096": {
+        "kl_delta": -0.005143,
+        "kl_reduction_pct": 19.62,
+        "top1_agreement_delta_pct": 0.501,
+        "hidden_cosine_delta": -0.002096
+      }
+    }
+  },
+  "vllm_cudagraph_bridge_verified": true,
+  "colab_session_released": {
+    "active_sessions": 0,
+    "active_assignments": 0,
+    "usage_rate_per_hour": 0.0
+  }
+}

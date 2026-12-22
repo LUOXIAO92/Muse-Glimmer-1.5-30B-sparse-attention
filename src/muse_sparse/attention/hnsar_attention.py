@@ -49,7 +49,10 @@ from ..runtime.env import (
 
 ensure_runtime_path()
 
-import flashinfer
+try:
+    import flashinfer
+except ImportError:
+    flashinfer = None  # type: ignore[assignment]
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -3521,6 +3524,8 @@ class HNSARGlobalAttention(nn.Module):
                 f"Global NoPE layer {self.layer_idx} must receive position_embeddings=None."
             )
         del attention_mask  # Causal masking handled inside H-NSAR block/page kernels.
+        if past_key_values is None:
+            past_key_values = kwargs.get("cache", None)
 
         bsz, seq_len, _ = hidden_states.shape
         q_tilde, k_tilde, v, gate_bhsd, gate_flat = self.project_qkv_and_gate(

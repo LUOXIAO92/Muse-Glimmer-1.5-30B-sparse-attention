@@ -38,6 +38,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -481,7 +482,9 @@ class GlobalNoPELoRAManager:
 
         tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
         save_safetensors_file(tensors, str(tmp_path), metadata=header_meta)
-        tmp_path.replace(out_path)
+        with open(tmp_path, "rb") as f_sync:
+            os.fsync(f_sync.fileno())
+        os.replace(tmp_path, out_path)
 
         sha = _compute_sha256(out_path)
         size_bytes = int(out_path.stat().st_size)
@@ -1630,7 +1633,6 @@ class MuseGlimmerBF16LoRACausalLM(nn.Module):
             past_key_values=out_past,
             hidden_states=(hidden_states,) if kwargs.get("output_hidden_states") else None,
             attentions=None,
-            image_hidden_states=None,
         )
 
     def memory_report(self) -> BF16ModelMemoryReport:

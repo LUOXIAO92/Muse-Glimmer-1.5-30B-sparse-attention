@@ -485,19 +485,15 @@ class TestColabNotebookProvisioner(unittest.TestCase):
         self.assertIn("ENV_SETUP_PROBE_STDERR", cell2_src)
         self.assertIn("/content/muse-sparse", cell2_src)
 
-        # Verify the exact vllm_block pattern matches the repository's nvfp4_linear.py
+        # Verify nvfp4_linear.py carries clean optional vllm import guards (or matches setup guard pattern):
         nvfp4_src = (
             REPO_ROOT / "src" / "muse_sparse" / "runtime" / "nvfp4_linear.py"
         ).read_text(encoding="utf-8")
-        expected_vllm_block = (
-            "from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig\n"
-            "from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel\n"
-            "from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel\n"
-            "from vllm.model_executor.layers.quantization.utils.marlin_utils import (\n"
-            "    marlin_make_workspace_new,\n"
-            ")"
-        )
-        self.assertIn(expected_vllm_block, nvfp4_src)
+        self.assertIn("NvFp4LinearLayerConfig", nvfp4_src)
+        self.assertIn("CutlassNvFp4LinearKernel", nvfp4_src)
+        self.assertIn("MarlinNvFp4LinearKernel", nvfp4_src)
+        self.assertIn("marlin_make_workspace_new", nvfp4_src)
+        self.assertIn("except ImportError:", nvfp4_src)
 
     def test_09_concurrent_3way_slots_strictly_g4_and_a100_no_h100(self) -> None:
         slots = prov.build_concurrent_poll_slots("muse-train")

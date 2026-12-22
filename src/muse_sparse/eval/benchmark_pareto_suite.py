@@ -54,7 +54,10 @@ from ..runtime.env import (
 
 ensure_runtime_path()
 
-import flashinfer
+try:
+    import flashinfer
+except ImportError:
+    flashinfer = None  # type: ignore[assignment]
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

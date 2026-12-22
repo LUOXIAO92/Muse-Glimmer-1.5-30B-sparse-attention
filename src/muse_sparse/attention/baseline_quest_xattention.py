@@ -45,7 +45,10 @@ from ..runtime.env import GLOBAL_NOPE_LAYER_INDICES, ensure_runtime_path
 
 ensure_runtime_path()
 
-import flashinfer
+try:
+    import flashinfer
+except ImportError:
+    flashinfer = None  # type: ignore[assignment]
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

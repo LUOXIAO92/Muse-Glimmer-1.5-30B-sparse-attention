@@ -132,13 +132,38 @@ def _compute_file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _fsync_replace(tmp_path: Path, target_path: Path) -> None:
+    """Flush file descriptor to stable storage before atomic ``os.replace``."""
+    with open(tmp_path, "rb") as f_sync:
+        os.fsync(f_sync.fileno())
+    os.replace(tmp_path, target_path)
+
+
+def _atomic_write_text(text: str, target_path: Path) -> None:
+    out = assert_not_inside_readonly_models(target_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, out)
+
+
 def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> tuple[str, int]:
     out = assert_not_inside_readonly_models(target_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".tmp")
     torch.save(payload, str(tmp))
-    os.replace(tmp, out)
+    _fsync_replace(tmp, out)
     return _compute_file_sha256(out), int(out.stat().st_size)
+
+
+def _read_vm_uptime_seconds() -> float | None:
+    try:
+        return float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _make_deterministic_uuid(rng: random.Random) -> str:
@@ -323,92 +348,221 @@ class BF16SelfReplayGenerator:
         answer_max_tokens: int = 192,
         seed: int = 202601,
     ) -> SelfReplaySample:
-        """Build a homogeneous UUID multi-key collision stress sample with BF16-teacher answer."""
+        """Build a stratified multi-key/UUID/multi-value collision stress sample with BF16-teacher answer.
+
+        Cycles across 4 complementary long-context retrieval regimes (100% zero external corpora):
+        * ``mode 0 (pure_uuid_haystack)``: 100% homogeneous UUID-to-UUID bindings (zero prose filler);
+        * ``mode 1 (pure_num_kv_haystack)``: 100% homogeneous word-key-to-7-digit bindings;
+        * ``mode 2 (uuid_in_teacher_prose)``: UUID needles embedded in BF16 teacher-generated prose;
+        * ``mode 3 (multivalue_in_teacher_prose)``: 4 values bound to 1 key scattered across teacher prose.
+        """
         rng = random.Random(int(seed) + sample_idx * 7919)
-        target_pairs = [
-            (_make_deterministic_uuid(rng), _make_deterministic_uuid(rng))
-            for _ in range(int(num_target_keys))
-        ]
-        distractor_pairs = [
-            (_make_deterministic_uuid(rng), _make_deterministic_uuid(rng))
-            for _ in range(int(num_distractor_keys))
-        ]
-
-        header_text = (
-            "Below is an archival registry containing special magic UUID key-value bindings "
-            "interleaved with system engineering chronicles. Read carefully and remember "
-            "every exact UUID mapping.\n\n"
+        sub_modes = (
+            "pure_uuid_haystack",
+            "pure_num_kv_haystack",
+            "uuid_in_teacher_prose",
+            "multivalue_in_teacher_prose",
         )
-        all_lines: list[tuple[str, bool]] = [
-            (f"One of the special magic UUIDs for {k} is: {v}.\n", False)
-            for k, v in distractor_pairs
-        ]
-        target_lines = [
-            (f"One of the special magic UUIDs for {k} is: {v}.\n", True)
-            for k, v in target_pairs
-        ]
+        sub_mode = sub_modes[int(sample_idx) % len(sub_modes)]
 
-        # Interleave target UUIDs at stratified depths across the distractor haystack:
-        combined: list[tuple[str, bool]] = list(all_lines)
-        rng.shuffle(combined)
-        for ti, t_entry in enumerate(target_lines):
-            depth = 0.08 + 0.84 * (ti + 0.5) / float(max(1, len(target_lines)))
-            ins_idx = min(len(combined), max(1, int(round(depth * len(combined)))))
-            combined.insert(ins_idx, t_entry)
-
-        keys_list_str = ", ".join(k for k, _ in target_pairs)
-        query_text = (
-            f"\nQuestion: What are the exact special magic UUIDs recorded above for each of "
-            f"the following keys in order: {keys_list_str}? Provide every exact UUID verbatim.\n"
-            f"Answer: "
+        _adj = (
+            "amber", "brisk", "cobalt", "crimson", "delta", "emerald", "ferric",
+            "granite", "helium", "indigo", "jasper", "kinetic", "lunar", "nickel",
+            "obsidian", "prism", "quartz", "radiant", "silver", "titanium",
+            "umbra", "vector", "xenon", "zenith",
         )
-        query_ids = _encode_text(self.tokenizer, query_text)
-        prefix_budget = max(256, int(target_seq_len) - len(query_ids) - int(answer_max_tokens))
+        _noun = (
+            "anchor", "beacon", "cipher", "conduit", "engine", "falcon", "glacier",
+            "harbor", "kernel", "lantern", "matrix", "nexus", "oracle", "pulsar",
+            "quorum", "router", "sentinel", "tensor", "vortex", "warden",
+        )
 
-        prefix_ids: list[int] = _encode_text(self.tokenizer, header_text)
-        prefix_mask: list[int] = [0] * len(prefix_ids)
-        needle_positions: list[int] = []
+        def _rand_word_key(idx_tag: int) -> str:
+            return f"{rng.choice(_adj)}-{rng.choice(_noun)}-{idx_tag:04d}"
 
-        n_entries = len(combined)
-        filler_stride = max(1, n_entries // max(1, len(filler_pool) * 2))
-        filler_cursor = sample_idx % max(1, len(filler_pool))
-        # Calculate filler chunk budget per insertion so total length hits prefix_budget closely:
-        est_entries_toks = sum(len(_encode_text(self.tokenizer, s)) for s, _ in combined)
-        rem_for_filler = max(0, prefix_budget - len(prefix_ids) - est_entries_toks)
-        num_filler_slots = max(1, (n_entries + filler_stride - 1) // filler_stride)
-        filler_slice_len = rem_for_filler // num_filler_slots
+        if sub_mode in ("pure_uuid_haystack", "pure_num_kv_haystack"):
+            is_uuid = sub_mode == "pure_uuid_haystack"
+            n_targets = 2 if int(target_seq_len) >= 4096 else 1
+            sample_line = (
+                f"One of the special magic UUIDs for {_make_deterministic_uuid(rng)} is: "
+                f"{_make_deterministic_uuid(rng)}.\n"
+                if is_uuid
+                else f"One of the special magic numbers for {_rand_word_key(0)} is: 7654321.\n"
+            )
+            est_line_toks = max(6, len(_encode_text(self.tokenizer, sample_line)))
+            header_text = (
+                f"Some special magic {'UUIDs' if is_uuid else 'numbers'} are hidden within the "
+                "following registry. Memorize every binding carefully.\n\n"
+            )
+            target_pairs = [
+                (
+                    _make_deterministic_uuid(rng) if is_uuid else _rand_word_key(9000 + t_i),
+                    _make_deterministic_uuid(rng)
+                    if is_uuid
+                    else str(rng.randint(1000000, 9999999)),
+                )
+                for t_i in range(n_targets)
+            ]
+            keys_str = ", ".join(k for k, _ in target_pairs)
+            label_s = "UUIDs" if is_uuid else "numbers"
+            query_text = (
+                f"\nQuestion: What are the exact special magic {label_s} recorded above for "
+                f"{keys_str}? Reply with the exact {label_s} verbatim.\nAnswer: "
+            )
+            query_ids = _encode_text(self.tokenizer, query_text)
+            header_ids = _encode_text(self.tokenizer, header_text)
+            prefix_budget = max(128, int(target_seq_len) - len(query_ids) - int(answer_max_tokens))
+            n_total_lines = max(
+                n_targets + 2,
+                (prefix_budget - len(header_ids)) // est_line_toks,
+            )
+            n_dist = max(2, n_total_lines - n_targets)
 
-        for idx_e, (line_txt, is_target) in enumerate(combined):
-            if is_target:
-                needle_positions.append(len(prefix_ids))
-            l_ids = _encode_text(self.tokenizer, line_txt)
-            prefix_ids.extend(l_ids)
-            prefix_mask.extend([0] * len(l_ids))
-            if filler_pool and filler_slice_len > 8 and (idx_e % filler_stride == 0):
+            all_lines: list[tuple[str, bool]] = []
+            for d_i in range(n_dist):
+                dk = _make_deterministic_uuid(rng) if is_uuid else _rand_word_key(d_i)
+                dv = (
+                    _make_deterministic_uuid(rng)
+                    if is_uuid
+                    else str(rng.randint(1000000, 9999999))
+                )
+                all_lines.append(
+                    (f"One of the special magic {label_s} for {dk} is: {dv}.\n", False)
+                )
+            target_lines = [
+                (f"One of the special magic {label_s} for {k} is: {v}.\n", True)
+                for k, v in target_pairs
+            ]
+            combined = list(all_lines)
+            for ti, t_entry in enumerate(target_lines):
+                depth = 0.10 + 0.78 * ((ti + 0.5 + (sample_idx % 3) * 0.08) / float(max(1, len(target_lines))))
+                depth = min(0.90, max(0.06, depth))
+                ins_idx = min(len(combined), max(1, int(round(depth * len(combined)))))
+                combined.insert(ins_idx, t_entry)
+
+            prefix_ids = list(header_ids)
+            prefix_mask = [0] * len(prefix_ids)
+            needle_positions: list[int] = []
+            for line_txt, is_target in combined:
+                l_ids = _encode_text(self.tokenizer, line_txt)
+                if len(prefix_ids) + len(l_ids) > prefix_budget and not is_target:
+                    continue
+                if is_target:
+                    needle_positions.append(len(prefix_ids))
+                prefix_ids.extend(l_ids)
+                prefix_mask.extend([0] * len(l_ids))
+                if len(prefix_ids) >= prefix_budget:
+                    break
+            prefix_ids = prefix_ids[:prefix_budget]
+            prefix_mask = prefix_mask[:prefix_budget]
+        else:
+            if sub_mode == "multivalue_in_teacher_prose":
+                shared_key = _rand_word_key(sample_idx)
+                target_pairs = [
+                    (shared_key, str(rng.randint(1000000, 9999999)))
+                    for _ in range(int(num_target_keys))
+                ]
+                target_lines = [
+                    (f"One of the special magic numbers for {k} is: {v}.\n", True)
+                    for k, v in target_pairs
+                ]
+                distractor_pairs = [
+                    (_rand_word_key(100 + d_i), str(rng.randint(1000000, 9999999)))
+                    for d_i in range(max(4, int(num_distractor_keys) // 2))
+                ]
+                all_lines = [
+                    (f"One of the special magic numbers for {k} is: {v}.\n", False)
+                    for k, v in distractor_pairs
+                ]
+                header_text = (
+                    "Below is an archival registry containing special magic numbers interleaved "
+                    "with technical chronicles. Memorize all values for every key.\n\n"
+                )
+                query_text = (
+                    f"\nQuestion: What are ALL {len(target_pairs)} special magic numbers recorded "
+                    f"above for {shared_key}? Provide every exact 7-digit number verbatim.\nAnswer: "
+                )
+            else:
+                target_pairs = [
+                    (_make_deterministic_uuid(rng), _make_deterministic_uuid(rng))
+                    for _ in range(min(3, int(num_target_keys)))
+                ]
+                distractor_pairs = [
+                    (_make_deterministic_uuid(rng), _make_deterministic_uuid(rng))
+                    for _ in range(max(4, int(num_distractor_keys) // 2))
+                ]
+                header_text = (
+                    "Below is an archival registry containing special magic UUID key-value bindings "
+                    "interleaved with system engineering chronicles. Read carefully and remember "
+                    "every exact UUID mapping.\n\n"
+                )
+                all_lines = [
+                    (f"One of the special magic UUIDs for {k} is: {v}.\n", False)
+                    for k, v in distractor_pairs
+                ]
+                target_lines = [
+                    (f"One of the special magic UUIDs for {k} is: {v}.\n", True)
+                    for k, v in target_pairs
+                ]
+                keys_list_str = ", ".join(k for k, _ in target_pairs)
+                query_text = (
+                    f"\nQuestion: What are the exact special magic UUIDs recorded above for each of "
+                    f"the following keys in order: {keys_list_str}? Provide every exact UUID verbatim.\n"
+                    f"Answer: "
+                )
+
+            combined = list(all_lines)
+            rng.shuffle(combined)
+            for ti, t_entry in enumerate(target_lines):
+                depth = 0.08 + 0.82 * (ti + 0.5) / float(max(1, len(target_lines)))
+                ins_idx = min(len(combined), max(1, int(round(depth * len(combined)))))
+                combined.insert(ins_idx, t_entry)
+
+            query_ids = _encode_text(self.tokenizer, query_text)
+            prefix_budget = max(128, int(target_seq_len) - len(query_ids) - int(answer_max_tokens))
+
+            prefix_ids = _encode_text(self.tokenizer, header_text)
+            prefix_mask = [0] * len(prefix_ids)
+            needle_positions = []
+
+            n_entries = len(combined)
+            filler_stride = max(1, n_entries // max(1, len(filler_pool) * 2))
+            filler_cursor = sample_idx % max(1, len(filler_pool))
+            est_entries_toks = sum(len(_encode_text(self.tokenizer, s)) for s, _ in combined)
+            rem_for_filler = max(0, prefix_budget - len(prefix_ids) - est_entries_toks)
+            num_filler_slots = max(1, (n_entries + filler_stride - 1) // filler_stride)
+            filler_slice_len = rem_for_filler // num_filler_slots
+
+            for idx_e, (line_txt, is_target) in enumerate(combined):
+                if is_target:
+                    needle_positions.append(len(prefix_ids))
+                l_ids = _encode_text(self.tokenizer, line_txt)
+                prefix_ids.extend(l_ids)
+                prefix_mask.extend([0] * len(l_ids))
+                if filler_pool and filler_slice_len > 8 and (idx_e % filler_stride == 0):
+                    fp = list(filler_pool[filler_cursor % len(filler_pool)])
+                    filler_cursor += 1
+                    chunk = fp[:filler_slice_len]
+                    prefix_ids.extend(chunk)
+                    prefix_mask.extend([1] * len(chunk))
+
+            while filler_pool and len(prefix_ids) < prefix_budget:
                 fp = list(filler_pool[filler_cursor % len(filler_pool)])
                 filler_cursor += 1
-                chunk = fp[:filler_slice_len]
+                need = prefix_budget - len(prefix_ids)
+                chunk = fp[:need]
+                if not chunk:
+                    break
                 prefix_ids.extend(chunk)
                 prefix_mask.extend([1] * len(chunk))
 
-        # Top up with teacher-generated filler if shorter than prefix_budget:
-        while filler_pool and len(prefix_ids) < prefix_budget:
-            fp = list(filler_pool[filler_cursor % len(filler_pool)])
-            filler_cursor += 1
-            need = prefix_budget - len(prefix_ids)
-            chunk = fp[:need]
-            if not chunk:
-                break
-            prefix_ids.extend(chunk)
-            prefix_mask.extend([1] * len(chunk))
-
-        if len(prefix_ids) > prefix_budget:
-            # Keep sink + all target needles intact if trimming is needed:
-            prefix_ids = prefix_ids[:prefix_budget]
-            prefix_mask = prefix_mask[:prefix_budget]
+            if len(prefix_ids) > prefix_budget:
+                prefix_ids = prefix_ids[:prefix_budget]
+                prefix_mask = prefix_mask[:prefix_budget]
 
         prompt_ids = prefix_ids + query_ids
-        prompt_mask = prefix_mask + [0] * len(query_ids)
+        q_mask = [1] * len(query_ids)
+        prompt_mask = prefix_mask + q_mask
         answer_start = len(prompt_ids)
 
         # Generate the exact target continuation strictly from the BF16 Dense Teacher!
@@ -416,7 +570,7 @@ class BF16SelfReplayGenerator:
             self.model,
             prompt_ids,
             max_new_tokens=int(answer_max_tokens),
-            min_new_tokens=min(32, int(answer_max_tokens)),
+            min_new_tokens=min(24, int(answer_max_tokens)),
             temperature=0.0,  # Greedy exact teacher retrieval continuation
             prefill_chunk_size=self.prefill_chunk_size,
             seed=seed + sample_idx * 97,
@@ -426,15 +580,15 @@ class BF16SelfReplayGenerator:
         answer_end = len(full_ids)
 
         return SelfReplaySample(
-            sample_id=f"uuid_multikey_{target_seq_len}_{sample_idx:04d}",
+            sample_id=f"uuid_multikey_{sub_mode}_{target_seq_len}_{sample_idx:04d}",
             family="uuid_multikey_retrieval",
             input_ids=torch.tensor(full_ids, dtype=torch.long),
             loss_mask=torch.tensor(full_mask, dtype=torch.uint8),
             answer_start=int(min(answer_start, answer_end)),
             answer_end=int(answer_end),
             metadata={
-                "num_target_keys": int(num_target_keys),
-                "num_distractor_keys": int(num_distractor_keys),
+                "sub_mode": sub_mode,
+                "num_target_keys": len(target_pairs),
                 "target_pairs": [[k, v] for k, v in target_pairs],
                 "needle_token_positions": needle_positions,
                 "needle_block64_indices": sorted({p // 64 for p in needle_positions}),
@@ -670,7 +824,7 @@ class BF16SelfReplayGenerator:
         output_dir: str | Path,
         *,
         seq_lens: Sequence[int] = (8192, 16384),
-        samples_per_family_per_bucket: int = 4,
+        samples_per_family_per_bucket: int | Sequence[int] = 4,
         filler_passages: int = 8,
         filler_passage_tokens: int = 512,
         seed: int = 202625,
@@ -679,6 +833,18 @@ class BF16SelfReplayGenerator:
         out_root = assert_not_inside_readonly_models(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
+
+        if isinstance(samples_per_family_per_bucket, int):
+            per_bucket_counts = [int(samples_per_family_per_bucket)] * len(seq_lens)
+        else:
+            per_bucket_counts = [int(x) for x in samples_per_family_per_bucket]
+            if len(per_bucket_counts) == 1:
+                per_bucket_counts = per_bucket_counts * len(seq_lens)
+            elif len(per_bucket_counts) != len(seq_lens):
+                raise ValueError(
+                    f"samples_per_family_per_bucket length {len(per_bucket_counts)} "
+                    f"does not match seq_lens length {len(seq_lens)}"
+                )
 
         print(
             f"[BF16 Self-Replay] Generating {filler_passages} teacher filler passages "
@@ -697,9 +863,10 @@ class BF16SelfReplayGenerator:
 
         for b_i, s_len in enumerate(seq_lens):
             s_len_i = int(s_len)
+            n_per_fam = per_bucket_counts[b_i]
             samples: list[SelfReplaySample] = []
             for fam in JOINT_SELF_REPLAY_FAMILIES:
-                for k_i in range(int(samples_per_family_per_bucket)):
+                for k_i in range(n_per_fam):
                     g_idx = b_i * 100 + k_i
                     if fam == "uuid_multikey_retrieval":
                         n_dist = max(8, min(192, s_len_i // 128))
@@ -793,8 +960,7 @@ class BF16SelfReplayGenerator:
             "elapsed_seconds": round(time.time() - t0, 2),
         }
         manifest_path = out_root / "bf16_self_replay_manifest.json"
-        assert_not_inside_readonly_models(manifest_path)
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(json.dumps(manifest, indent=2) + "\n", manifest_path)
         print(
             f"[BF16 Self-Replay] Complete: {total_samples} samples, {total_tokens:,} tokens -> "
             f"{manifest_path}",
@@ -878,6 +1044,7 @@ class DenseTeacherStepTargets:
     final_hidden: torch.Tensor  # [B, S_sup, H] bf16
     align_positions: torch.Tensor  # [M_align] long
     qb_sel: torch.Tensor  # [M_qb] long
+    qb_weights: torch.Tensor | None  # [M_qb] float32 or None
     pre_o_proj: dict[int, torch.Tensor]  # layer_idx -> [B, M_align, Q_dim] bf16
     post_o_proj: dict[int, torch.Tensor]  # layer_idx -> [B, M_align, H] bf16
     p_oracle_blk64: dict[int, torch.Tensor]  # layer_idx -> [B, H_kv, M_qb, NB] float32
@@ -1086,6 +1253,7 @@ def capture_bf16_teacher_targets(
 
     # Optional answer-zone upweighting so UUID/multi-hop retrieval answers receive strong Full-KL signal:
     sup_weights: torch.Tensor | None = None
+    qb_weights: torch.Tensor | None = None
     if answer_start is not None and answer_weight_boost > 1.0:
         w = torch.ones((sup_pos.numel(),), dtype=torch.float32, device=dev)
         w = torch.where(
@@ -1094,6 +1262,14 @@ def capture_bf16_teacher_targets(
             w,
         )
         sup_weights = w
+        ans_qb_start = max(0, (int(answer_start) - int(block_size)) // int(block_size))
+        qw = torch.ones((qb_sel.numel(),), dtype=torch.float32, device=dev)
+        qw = torch.where(
+            qb_sel >= ans_qb_start,
+            torch.full_like(qw, float(max(answer_weight_boost, 3.0))),
+            qw,
+        )
+        qb_weights = qw
 
     global_layers = model.global_nope_layers
     pre_o_chunks: dict[int, list[torch.Tensor]] = {l: [] for l in global_layers}
@@ -1243,6 +1419,7 @@ def capture_bf16_teacher_targets(
         final_hidden=final_hidden,
         align_positions=align_pos,
         qb_sel=qb_sel,
+        qb_weights=qb_weights,
         pre_o_proj=pre_o_by_layer,
         post_o_proj=post_o_by_layer,
         p_oracle_blk64=p_oracle_by_layer,
@@ -1280,13 +1457,15 @@ def _compute_joint_router_and_concentration_loss(
     qb_sel: torch.Tensor,
     *,
     active_budget: int | None = None,
+    qb_weights: torch.Tensor | None = None,
     eps: float = 1e-8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute differentiable Router Block-64 KL + Adaptive Key-Concentration loss.
+    """Compute non-anchor differentiable Router Block-64 KL + Adaptive Key-Concentration loss.
 
-    Differentiates simultaneously through:
-    * ``q_proj`` & ``k_proj`` LoRA adapters (via ``q_tilde`` and ``k_tilde``), AND
-    * ``H-NSAR`` ``SeerAttentionRAttnGate`` (``w_q``, ``w_k``, ``log_q_head_weights``).
+    Evaluates all routing & key-concentration terms strictly over **non-anchor competing
+    candidate blocks** (excluding always-pinned sink & local-tail blocks whenever non-empty)
+    so 100% of gradient capacity separates distant needle blocks from distractor blocks across
+    both ``AttnGate`` (Block-64) and ``Quest P=16`` (16-token sub-page) scoring spaces!
     """
     bsz, h_q, seq_len, dim = q_tilde.shape
     h_kv = core.config.num_kv_heads
@@ -1320,25 +1499,46 @@ def _compute_joint_router_and_concentration_loss(
     k_idx = torch.arange(nb, device=device).view(1, 1, 1, nb)
     causal_blk = k_idx <= q_idx
 
-    masked_scores = group_scores.masked_fill(~causal_blk, float("-inf"))
+    eff_b_for_anc = int(active_budget) if active_budget is not None else seq_len
+    sink_blks = 1 if eff_b_for_anc >= 256 else 0
+    tail_blks = 7 if eff_b_for_anc >= 4096 else (3 if eff_b_for_anc >= 512 else 1)
+    non_anchor_blk = causal_blk & (k_idx >= sink_blks) & (k_idx <= (q_idx - tail_blks))
+    has_non_anchor = non_anchor_blk.any(dim=-1, keepdim=True)
+    eval_blk = torch.where(has_non_anchor, non_anchor_blk, causal_blk)
+
+    p_ora_masked = torch.where(eval_blk, p_oracle_blk64, torch.zeros_like(p_oracle_blk64))
+    p_ora_sum = p_ora_masked.sum(dim=-1, keepdim=True)
+    eval_cnt = eval_blk.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+    p_ora = torch.where(
+        p_ora_sum > eps,
+        p_ora_masked / p_ora_sum.clamp_min(eps),
+        torch.where(eval_blk, 1.0 / eval_cnt, torch.zeros_like(p_oracle_blk64)),
+    )
+
+    if qb_weights is not None and int(qb_weights.numel()) == m_qb:
+        qb_w = (qb_weights.float() / qb_weights.float().mean().clamp_min(1e-6)).view(
+            1, 1, m_qb
+        )
+    else:
+        qb_w = torch.ones((1, 1, m_qb), dtype=torch.float32, device=device)
+
+    masked_scores = group_scores.masked_fill(~eval_blk, float("-inf"))
     log_p_router = F.log_softmax(masked_scores, dim=-1)
     safe_log_p_router = torch.where(
-        causal_blk, log_p_router, torch.zeros_like(log_p_router)
+        eval_blk, log_p_router, torch.zeros_like(log_p_router)
     )
     safe_log_p_oracle = torch.where(
-        causal_blk & (p_oracle_blk64 > 0.0),
-        torch.log(p_oracle_blk64.clamp_min(eps)),
-        torch.zeros_like(p_oracle_blk64),
+        eval_blk & (p_ora > 0.0),
+        torch.log(p_ora.clamp_min(eps)),
+        torch.zeros_like(p_ora),
     )
     router_kl = (
-        (p_oracle_blk64 * (safe_log_p_oracle - safe_log_p_router))
-        .sum(dim=-1)
+        ((p_ora * (safe_log_p_oracle - safe_log_p_router)).sum(dim=-1) * qb_w)
         .sum(dim=1)
         .mean()
     )
 
-    # 2. Adaptive Key-Concentration Loss:
-    #    (a) Maximize router probability mass concentrated onto the oracle top-k blocks.
+    # 2. Adaptive Key-Concentration Loss on competing non-anchor blocks:
     k_focus = max(
         1,
         min(
@@ -1347,20 +1547,19 @@ def _compute_joint_router_and_concentration_loss(
             (int(active_budget) // blk) if active_budget is not None else 4,
         ),
     )
-    oracle_for_topk = p_oracle_blk64.masked_fill(~causal_blk, -1.0)
+    oracle_for_topk = p_ora.masked_fill(~eval_blk, -1.0)
     topk_idx = torch.topk(oracle_for_topk, k=k_focus, dim=-1).indices  # [B, H_kv, M_qb, k_focus]
-    p_router = torch.where(causal_blk, log_p_router.exp(), torch.zeros_like(log_p_router))
+    p_router = torch.where(eval_blk, log_p_router.exp(), torch.zeros_like(log_p_router))
     gathered_mass = torch.gather(p_router, dim=-1, index=topk_idx).sum(dim=-1)
-    mass_conc_loss = -torch.log(gathered_mass.clamp_min(1e-6)).mean()
+    mass_conc_loss = (-torch.log(gathered_mass.clamp_min(1e-6)) * qb_w).mean()
 
-    #    (b) Direct post-qk_norm block-64 pooled Q/K contrast (trains Q/K LoRA directly in
-    #        block-pooled NoPE space so UUID/multi-key blocks stand out for both AttnGate & Fine16!):
+    #    (b) Direct post-qk_norm Block-64 AND Page-16 (Quest P=16) contrast so Q/K LoRA sharpens
+    #        BOTH vLLM @ 16,384 (Block64) AND vLLM @ 8,192 / 4,096 (Fine16 Quest P=16) routing!
     k_stats = _pool_block64_max_min_avg(k_tilde, block_size=blk)  # [B, H_kv, NB, 3*D]
     k_max_blk = k_stats[..., :dim]
     k_min_blk = k_stats[..., dim : 2 * dim]
     k_avg_blk = k_stats[..., 2 * dim :]
     q_grp = q_blk_sel.view(bsz, h_kv, grp, m_qb, dim)
-    # Differentiable Quest-style upper-bound / mean block score in post-qk_norm space:
     q_pos_part = F.relu(q_grp)
     q_neg_part = -F.relu(-q_grp)
     quest_blk = (
@@ -1368,19 +1567,58 @@ def _compute_joint_router_and_concentration_loss(
         + torch.einsum("bghmd,bgnd->bghmn", q_neg_part, k_min_blk)
     )
     avg_blk = torch.einsum("bghmd,bgnd->bghmn", q_grp, k_avg_blk)
-    direct_qk_scores = (
-        (0.5 * quest_blk + 0.5 * avg_blk) * (dim**-0.5)
+    direct_b64_scores = (
+        (0.5 * quest_blk + 0.5 * avg_blk) * (dim**-0.5) + head_bias
     ).amax(dim=2)  # [B, H_kv, M_qb, NB]
-    log_p_qk = F.log_softmax(
-        direct_qk_scores.masked_fill(~causal_blk, float("-inf")), dim=-1
+    log_p_b64 = F.log_softmax(
+        direct_b64_scores.masked_fill(~eval_blk, float("-inf")), dim=-1
     )
-    safe_log_p_qk = torch.where(causal_blk, log_p_qk, torch.zeros_like(log_p_qk))
-    qk_block_kl = (
-        (p_oracle_blk64 * (safe_log_p_oracle - safe_log_p_qk))
-        .sum(dim=-1)
+    safe_log_p_b64 = torch.where(eval_blk, log_p_b64, torch.zeros_like(log_p_b64))
+    qk_b64_kl = (
+        ((p_ora * (safe_log_p_oracle - safe_log_p_b64)).sum(dim=-1) * qb_w)
         .sum(dim=1)
         .mean()
     )
+
+    p16 = 16
+    n_p16_full = seq_len // p16
+    if n_p16_full >= 4 and (blk % p16 == 0):
+        k_p16 = k_tilde[:, :, : n_p16_full * p16, :].float().view(
+            bsz, h_kv, n_p16_full, p16, dim
+        )
+        k_max16 = k_p16.amax(dim=3)
+        k_min16 = k_p16.amin(dim=3)
+        if seq_len % p16 != 0:
+            k_tail16 = k_tilde[:, :, n_p16_full * p16 :, :].float()
+            k_max16 = torch.cat([k_max16, k_tail16.amax(dim=2, keepdim=True)], dim=2)
+            k_min16 = torch.cat([k_min16, k_tail16.amin(dim=2, keepdim=True)], dim=2)
+        n_p16 = int(k_max16.shape[2])
+        q_p16_scores = (
+            (
+                torch.einsum("bghmd,bgpd->bghmp", q_pos_part, k_max16)
+                + torch.einsum("bghmd,bgpd->bghmp", q_neg_part, k_min16)
+            )
+            * (dim**-0.5)
+            + head_bias
+        ).amax(dim=2)  # [B, H_kv, M_qb, n_p16]
+        pad_p16 = nb * (blk // p16) - n_p16
+        if pad_p16 > 0:
+            q_p16_scores = F.pad(q_p16_scores, (0, pad_p16), value=float("-inf"))
+        direct_p16_blk_scores = q_p16_scores.view(
+            bsz, h_kv, m_qb, nb, blk // p16
+        ).amax(dim=-1)
+        log_p_p16 = F.log_softmax(
+            direct_p16_blk_scores.masked_fill(~eval_blk, float("-inf")), dim=-1
+        )
+        safe_log_p_p16 = torch.where(eval_blk, log_p_p16, torch.zeros_like(log_p_p16))
+        qk_p16_kl = (
+            ((p_ora * (safe_log_p_oracle - safe_log_p_p16)).sum(dim=-1) * qb_w)
+            .sum(dim=1)
+            .mean()
+        )
+        qk_block_kl = 0.5 * qk_b64_kl + 0.5 * qk_p16_kl
+    else:
+        qk_block_kl = qk_b64_kl
 
     conc_loss = 0.5 * mass_conc_loss + 0.5 * qk_block_kl
     return router_kl, conc_loss
@@ -1525,6 +1763,7 @@ def forward_bf16_student_joint_losses(
                 p_oracle_blk64=oracle_p,
                 qb_sel=qb_sel,
                 active_budget=active_budget,
+                qb_weights=teacher_targets.qb_weights,
             )
             h_mid = h_in + mod.post_attention_layernorm(post_o)
             h_out = _run_decoder_layer_mlp_residual(mod, h_mid, mlp_token_chunk=c_mlp)
@@ -1617,7 +1856,7 @@ def save_hnsar_cores_safetensors(
 
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     save_safetensors_file(tensors, str(tmp_path), metadata=header_meta)
-    tmp_path.replace(out_path)
+    _fsync_replace(tmp_path, out_path)
 
     sha = _compute_file_sha256(out_path)
     size_bytes = int(out_path.stat().st_size)
@@ -1696,7 +1935,7 @@ def export_joint_bf16_checkpoints(
         ),
         "training_summary": dict(training_summary) if training_summary else {},
     }
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(json.dumps(manifest, indent=2) + "\n", manifest_path)
     return {
         "output_dir": str(out_root.resolve()),
         "lora_path": str(lora_path.resolve()),
@@ -1740,6 +1979,7 @@ class JointTrainConfig:
     gradient_checkpointing: bool = True
     prefill_backend: PrefillBackend | None = None
     vram_limit_gib: float = MAX_BF16_JOINT_VRAM_GIB
+    max_vm_uptime_hours: float = 0.0
     save_every: int = 20
     log_every: int = 1
     seed: int = 202625
@@ -1864,6 +2104,19 @@ class BF16JointLoRAHNSARTrainer:
             raw_ids = sample.input_ids[: int(cfg.max_seq_len)]
             raw_mask = sample.loss_mask[: int(cfg.max_seq_len)]
             seq_len = int(raw_ids.shape[0])
+            if cfg.prefill_backend == "flex" and seq_len >= 2048 and (seq_len % 2048 != 0):
+                pad_target = min(int(cfg.max_seq_len), ((seq_len + 2047) // 2048) * 2048)
+                pad_n = pad_target - seq_len
+                if pad_n > 0:
+                    pad_id = int(getattr(self.model.config, "pad_token_id", 0) or 0)
+                    raw_ids = torch.cat(
+                        [raw_ids, torch.full((pad_n,), pad_id, dtype=raw_ids.dtype)], dim=0
+                    )
+                    raw_mask = torch.cat(
+                        [raw_mask, torch.zeros((pad_n,), dtype=raw_mask.dtype)], dim=0
+                    )
+                    seq_len = int(raw_ids.shape[0])
+
             nom_b = (
                 int(active_budget)
                 if active_budget is not None
@@ -1906,6 +2159,8 @@ class BF16JointLoRAHNSARTrainer:
             for k in agg_metrics:
                 agg_metrics[k] += m_micro[k] / float(n_accum)
             del teacher_targets, loss_micro, ids_2d
+            if dev.type == "cuda" and seq_len > 16384:
+                torch.cuda.empty_cache()
 
         trainable = self.model.trainable_parameters()
         grad_norm = float(
@@ -1947,14 +2202,48 @@ class BF16JointLoRAHNSARTrainer:
         max_peak_vram = 0.0
         n_ds = len(dataset)
         rng = random.Random(int(cfg.seed))
-        order = list(range(n_ds))
+        retrieval_fams = {"uuid_multikey_retrieval", "multihop_variable_chain"}
+        ret_idx = [i for i in range(n_ds) if dataset[i].family in retrieval_fams]
+        gen_idx = [i for i in range(n_ds) if dataset[i].family not in retrieval_fams]
+
+        def _make_balanced_order() -> list[int]:
+            if not ret_idx or not gen_idx:
+                arr = list(range(n_ds))
+                rng.shuffle(arr)
+                return arr
+            r_shuf = list(ret_idx)
+            g_shuf = list(gen_idx)
+            rng.shuffle(r_shuf)
+            rng.shuffle(g_shuf)
+            merged: list[int] = []
+            max_len = max(len(r_shuf), len(g_shuf))
+            for k in range(max_len):
+                merged.append(r_shuf[k % len(r_shuf)])
+                merged.append(g_shuf[k % len(g_shuf)])
+            return merged
+
+        order = _make_balanced_order()
         cursor = 0
 
         for step_idx in range(int(cfg.num_steps)):
+            vm_up_s = _read_vm_uptime_seconds()
+            if (
+                vm_up_s is not None
+                and float(cfg.max_vm_uptime_hours) > 0.0
+                and (vm_up_s / 3600.0) >= float(cfg.max_vm_uptime_hours)
+            ):
+                print(
+                    f"[BF16 Joint Deadline Guard] VM uptime {vm_up_s / 3600.0:.2f}h reached "
+                    f"safety ceiling {cfg.max_vm_uptime_hours:.2f}h at step {step_idx}; "
+                    f"saving clean checkpoint and stopping early.",
+                    flush=True,
+                )
+                break
+
             micro_samples: list[SelfReplaySample] = []
             for _ in range(max(1, int(cfg.grad_accum_steps))):
                 if cursor >= len(order):
-                    rng.shuffle(order)
+                    order = _make_balanced_order()
                     cursor = 0
                 micro_samples.append(dataset[order[cursor]])
                 cursor += 1
@@ -2022,6 +2311,46 @@ class BF16JointLoRAHNSARTrainer:
 
 
 @torch.no_grad()
+def _compute_chunked_kl_and_top1_agreement(
+    student_hidden: torch.Tensor,
+    teacher_hidden: torch.Tensor,
+    model: MuseGlimmerBF16LoRACausalLM,
+    *,
+    chunk_size: int = 512,
+) -> tuple[float, float, float]:
+    """Compute exact chunked softcapped Full-KL, greedy top-1 token agreement %, and output cosine."""
+    s_flat = student_hidden.reshape(-1, student_hidden.shape[-1])
+    t_flat = teacher_hidden.reshape(-1, teacher_hidden.shape[-1])
+    n_tok = int(s_flat.shape[0])
+    if n_tok == 0:
+        return 0.0, 100.0, 1.0
+
+    cos_val = float(
+        F.cosine_similarity(s_flat.float(), t_flat.float(), dim=-1).mean().item()
+    )
+    total_kl = 0.0
+    total_agree = 0
+    for start in range(0, n_tok, int(chunk_size)):
+        end = min(start + int(chunk_size), n_tok)
+        z_t = model.forward_logits_from_hidden(
+            t_flat[start:end].unsqueeze(0), chunk_size=chunk_size
+        ).squeeze(0).float()
+        z_s = model.forward_logits_from_hidden(
+            s_flat[start:end].unsqueeze(0), chunk_size=chunk_size
+        ).squeeze(0).float()
+        log_pt = F.log_softmax(z_t, dim=-1)
+        log_ps = F.log_softmax(z_s, dim=-1)
+        total_kl += float((log_pt.exp() * (log_pt - log_ps)).sum(dim=-1).sum().item())
+        total_agree += int((z_t.argmax(dim=-1) == z_s.argmax(dim=-1)).sum().item())
+        del z_t, z_s, log_pt, log_ps
+    return (
+        total_kl / float(n_tok),
+        100.0 * float(total_agree) / float(n_tok),
+        cos_val,
+    )
+
+
+@torch.no_grad()
 def evaluate_bf16_joint_smoke(
     model: MuseGlimmerBF16LoRACausalLM,
     dataset: JointSelfReplayDataset,
@@ -2031,56 +2360,136 @@ def evaluate_bf16_joint_smoke(
     max_seq_len: int = 16384,
     kl_chunk_size: int = 512,
     prefill_backend: PrefillBackend | None = None,
+    baseline_hnsar_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Evaluate BF16 Dense Teacher vs Phase-2 Joint Sparse Student softcapped Full-KL across budgets."""
+    """Evaluate BF16 Dense Teacher vs Phase-2 Joint Sparse Student (and optional Phase-1 baseline) across budgets."""
     dev = model.device
-    eval_samples = [dataset[i] for i in range(min(int(max_samples), len(dataset)))]
-    results_by_budget: dict[str, dict[str, float]] = {}
+    # Pick stratified samples across all families when available:
+    by_fam: dict[str, list[SelfReplaySample]] = {}
+    for i in range(len(dataset)):
+        s = dataset[i]
+        by_fam.setdefault(s.family, []).append(s)
+    eval_samples: list[SelfReplaySample] = []
+    fams_sorted = sorted(by_fam.keys())
+    cursor_f = 0
+    while len(eval_samples) < min(int(max_samples), len(dataset)):
+        added = False
+        for fam in fams_sorted:
+            if cursor_f < len(by_fam[fam]) and len(eval_samples) < int(max_samples):
+                eval_samples.append(by_fam[fam][cursor_f])
+                added = True
+        if not added:
+            break
+        cursor_f += 1
 
-    for b_cap in budgets:
-        kl_vals: list[float] = []
-        for samp in eval_samples:
-            raw_ids = samp.input_ids[: int(max_seq_len)]
-            seq_len = int(raw_ids.shape[0])
-            eff_b = _resolve_active_budget_for_sample(seq_len, int(b_cap))
-            ids_2d = raw_ids.to(device=dev, dtype=torch.long).unsqueeze(0)
-
-            with model.teacher_mode():
-                t_out, _ = model.forward_hidden_states(
-                    input_ids=ids_2d, use_cache=False, use_gradient_checkpointing=False
-                )
-            with model.student_mode(
-                gradient_checkpointing=False,
-                lora_enabled=True,
-                sparse_enabled=True,
-                budget_cap=eff_b,
-                prefill_backend=prefill_backend,
-            ):
-                s_out, _ = model.forward_hidden_states(
-                    input_ids=ids_2d, use_cache=False, use_gradient_checkpointing=False
-                )
-
-            sup_start = max(0, min(samp.answer_start, seq_len - 16))
-            kl = float(
-                chunked_softcapped_full_kl_loss(
-                    student_hidden=s_out[:, sup_start:, :],
-                    teacher_hidden=t_out[:, sup_start:, :],
-                    lm_head=model.lm_head,
-                    chunk_size=kl_chunk_size,
-                    output_multiplier=model.output_multiplier,
-                    final_logit_softcapping=model.final_logit_softcapping,
-                ).item()
+    # Cache BF16 Dense Teacher final hidden states once per sample:
+    teacher_hidden_cache: list[tuple[SelfReplaySample, torch.Tensor, int]] = []
+    for samp in eval_samples:
+        raw_ids = samp.input_ids[: int(max_seq_len)]
+        seq_len = int(raw_ids.shape[0])
+        ids_2d = raw_ids.to(device=dev, dtype=torch.long).unsqueeze(0)
+        with model.teacher_mode():
+            t_out, _ = model.forward_hidden_states(
+                input_ids=ids_2d, use_cache=False, use_gradient_checkpointing=False
             )
-            kl_vals.append(kl)
-            del t_out, s_out, ids_2d
+        sup_start = max(0, min(samp.answer_start, seq_len - 16))
+        teacher_hidden_cache.append((samp, t_out[:, sup_start:, :].detach().cpu(), sup_start))
+        del t_out, ids_2d
 
-        results_by_budget[str(int(b_cap))] = {
-            "num_samples": len(kl_vals),
-            "mean_softcapped_full_kl": round(sum(kl_vals) / max(1, len(kl_vals)), 6),
-            "max_softcapped_full_kl": round(max(kl_vals) if kl_vals else 0.0, 6),
-        }
+    def _eval_active_mode(lora_on: bool) -> dict[str, Any]:
+        out_by_budget: dict[str, Any] = {}
+        for b_cap in budgets:
+            kl_vals: list[float] = []
+            top1_vals: list[float] = []
+            cos_vals: list[float] = []
+            fam_kls: dict[str, list[float]] = {}
+            for samp, t_sup_cpu, sup_start in teacher_hidden_cache:
+                raw_ids = samp.input_ids[: int(max_seq_len)]
+                seq_len = int(raw_ids.shape[0])
+                eff_b = _resolve_active_budget_for_sample(seq_len, int(b_cap))
+                ids_2d = raw_ids.to(device=dev, dtype=torch.long).unsqueeze(0)
+                with model.student_mode(
+                    gradient_checkpointing=False,
+                    lora_enabled=lora_on,
+                    sparse_enabled=True,
+                    budget_cap=eff_b,
+                    prefill_backend=prefill_backend,
+                ):
+                    s_out, _ = model.forward_hidden_states(
+                        input_ids=ids_2d, use_cache=False, use_gradient_checkpointing=False
+                    )
+                kl, top1, cos_v = _compute_chunked_kl_and_top1_agreement(
+                    student_hidden=s_out[:, sup_start:, :],
+                    teacher_hidden=t_sup_cpu.to(device=dev),
+                    model=model,
+                    chunk_size=kl_chunk_size,
+                )
+                kl_vals.append(kl)
+                top1_vals.append(top1)
+                cos_vals.append(cos_v)
+                fam_kls.setdefault(samp.family, []).append(kl)
+                del s_out, ids_2d
 
-    return {"budgets": results_by_budget}
+            out_by_budget[str(int(b_cap))] = {
+                "num_samples": len(kl_vals),
+                "mean_softcapped_full_kl": round(sum(kl_vals) / max(1, len(kl_vals)), 6),
+                "max_softcapped_full_kl": round(max(kl_vals) if kl_vals else 0.0, 6),
+                "mean_top1_agreement_pct": round(sum(top1_vals) / max(1, len(top1_vals)), 3),
+                "mean_hidden_cosine": round(sum(cos_vals) / max(1, len(cos_vals)), 6),
+                "by_family_kl": {
+                    f: round(sum(vs) / max(1, len(vs)), 6)
+                    for f, vs in sorted(fam_kls.items())
+                },
+            }
+        return out_by_budget
+
+    joint_res = _eval_active_mode(lora_on=True)
+    result: dict[str, Any] = {"budgets": joint_res}
+
+    if baseline_hnsar_path is not None and Path(baseline_hnsar_path).is_file():
+        # Temporarily swap in Phase-1 H-NSAR routers with LoRA disabled for exact apples-to-apples delta:
+        saved_joint_state = (
+            {k: v.detach().cpu().clone() for k, v in model.hnsar_cores.state_dict().items()}
+            if model.hnsar_cores is not None
+            else None
+        )
+        try:
+            model.install_hnsar(
+                hnsar_config=model.hnsar_config,
+                checkpoint_path=baseline_hnsar_path,
+                activate=False,
+            )
+            base_res = _eval_active_mode(lora_on=False)
+            result["phase1_hnsar_only_budgets"] = base_res
+            deltas: dict[str, dict[str, float]] = {}
+            for b_key, j_m in joint_res.items():
+                if b_key in base_res:
+                    b_m = base_res[b_key]
+                    b_kl = float(b_m["mean_softcapped_full_kl"])
+                    j_kl = float(j_m["mean_softcapped_full_kl"])
+                    rel_red = (100.0 * (b_kl - j_kl) / max(1e-8, b_kl)) if b_kl > 0 else 0.0
+                    deltas[b_key] = {
+                        "kl_delta": round(j_kl - b_kl, 6),
+                        "kl_reduction_pct": round(rel_red, 2),
+                        "top1_agreement_delta_pct": round(
+                            float(j_m["mean_top1_agreement_pct"])
+                            - float(b_m["mean_top1_agreement_pct"]),
+                            3,
+                        ),
+                        "hidden_cosine_delta": round(
+                            float(j_m["mean_hidden_cosine"])
+                            - float(b_m["mean_hidden_cosine"]),
+                            6,
+                        ),
+                    }
+            result["phase2_vs_phase1_delta"] = deltas
+        finally:
+            if saved_joint_state is not None and model.hnsar_cores is not None:
+                model.hnsar_cores.load_state_dict(
+                    {k: v.to(device=dev) for k, v in saved_joint_state.items()}
+                )
+
+    return result
 
 
 def _parse_int_csv(raw: str) -> tuple[int, ...]:
@@ -2104,7 +2513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_gen.add_argument("--model-path", type=str, default=DEFAULT_BF16_MODEL_PATH)
     p_gen.add_argument("--output-dir", type=str, default=str(DEFAULT_JOINT_REPLAY_DIR))
     p_gen.add_argument("--seq-lens", type=str, default="8192,16384")
-    p_gen.add_argument("--samples-per-family", type=int, default=4)
+    p_gen.add_argument("--samples-per-family", type=str, default="4")
     p_gen.add_argument("--filler-passages", type=int, default=8)
     p_gen.add_argument("--filler-tokens", type=int, default=512)
     p_gen.add_argument("--attn-impl", type=str, default="flash_attention_2")
@@ -2135,9 +2544,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_tr.add_argument("--lora-lr", type=float, default=1.0e-4)
     p_tr.add_argument("--attngate-lr", type=float, default=2.0e-4)
     p_tr.add_argument("--hnsar-lr", type=float, default=3.0e-4)
+    p_tr.add_argument("--kl-weight", type=float, default=1.0)
+    p_tr.add_argument("--layer-out-weight", type=float, default=0.25)
+    p_tr.add_argument("--router-kl-weight", type=float, default=0.35)
+    p_tr.add_argument("--key-conc-weight", type=float, default=0.25)
+    p_tr.add_argument("--prefill-backend", type=str, default="auto")
     p_tr.add_argument("--save-every", type=int, default=20)
-    p_tr.add_argument("--attn-impl", type=str, default="flash_attention_2")
+    p_tr.add_argument("--attn-impl", type=str, default="sdpa")
     p_tr.add_argument("--vram-limit-gib", type=float, default=MAX_BF16_JOINT_VRAM_GIB)
+    p_tr.add_argument("--max-vm-uptime-hours", type=float, default=0.0)
     p_tr.add_argument("--seed", type=int, default=202625)
 
     p_ev = sub.add_parser(
@@ -2148,10 +2563,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ev.add_argument("--replay-manifest", type=str, required=True)
     p_ev.add_argument("--lora-path", type=str, required=True)
     p_ev.add_argument("--hnsar-path", type=str, required=True)
+    p_ev.add_argument("--baseline-hnsar-path", type=str, default="")
     p_ev.add_argument("--budgets", type=str, default="16384,8192,4096")
     p_ev.add_argument("--max-samples", type=int, default=4)
     p_ev.add_argument("--max-seq-len", type=int, default=16384)
-    p_ev.add_argument("--attn-impl", type=str, default="flash_attention_2")
+    p_ev.add_argument("--attn-impl", type=str, default="sdpa")
+    p_ev.add_argument("--prefill-backend", type=str, default="auto")
     p_ev.add_argument("--metrics-out", type=str, default="")
 
     args = parser.parse_args(argv)
@@ -2168,7 +2585,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gen.generate_and_save_corpus(
             output_dir=args.output_dir,
             seq_lens=_parse_int_csv(args.seq_lens),
-            samples_per_family_per_bucket=int(args.samples_per_family),
+            samples_per_family_per_bucket=_parse_int_csv(str(args.samples_per_family)),
             filler_passages=int(args.filler_passages),
             filler_passage_tokens=int(args.filler_tokens),
             seed=int(args.seed),
@@ -2183,6 +2600,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_projections=_parse_str_csv(args.lora_targets),
         )
         init_hnsar = Path(args.init_hnsar_path) if args.init_hnsar_path else None
+        resolved_backend: PrefillBackend = (
+            ("flex" if dev.type == "cuda" else "reference")
+            if args.prefill_backend == "auto"
+            else args.prefill_backend  # type: ignore[assignment]
+        )
         model = MuseGlimmerBF16LoRACausalLM.from_pretrained(
             checkpoint_dir=args.model_path,
             device=dev,
@@ -2192,7 +2614,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             hnsar_config=HNSARConfig(
                 budget_cap=8192,
                 fusion_mode="online_lse",
-                prefill_backend="flex" if dev.type == "cuda" else "reference",
+                prefill_backend=resolved_backend,
                 enable_router_ste=True,
             ),
         )
@@ -2206,10 +2628,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             lora_lr=float(args.lora_lr),
             attngate_lr=float(args.attngate_lr),
             hnsar_lr=float(args.hnsar_lr),
+            kl_weight=float(args.kl_weight),
+            layer_out_weight=float(args.layer_out_weight),
+            router_kl_weight=float(args.router_kl_weight),
+            key_conc_weight=float(args.key_conc_weight),
             max_seq_len=int(args.max_seq_len),
             save_every=int(args.save_every),
             vram_limit_gib=float(args.vram_limit_gib),
-            prefill_backend="flex" if dev.type == "cuda" else "reference",
+            max_vm_uptime_hours=float(args.max_vm_uptime_hours),
+            prefill_backend=resolved_backend,
             seed=int(args.seed),
         )
         trainer = BF16JointLoRAHNSARTrainer(model=model, config=t_cfg)
@@ -2243,19 +2670,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         assert model.lora_manager is not None
         model.lora_manager.load_safetensors(args.lora_path)
+        eval_backend: PrefillBackend = (
+            ("flashinfer_bsr" if dev.type == "cuda" else "reference")
+            if args.prefill_backend == "auto"
+            else args.prefill_backend  # type: ignore[assignment]
+        )
         res = evaluate_bf16_joint_smoke(
             model=model,
             dataset=dataset,
             budgets=_parse_int_csv(args.budgets),
             max_samples=int(args.max_samples),
             max_seq_len=int(args.max_seq_len),
-            prefill_backend="flashinfer_bsr" if dev.type == "cuda" else "reference",
+            prefill_backend=eval_backend,
+            baseline_hnsar_path=args.baseline_hnsar_path or None,
         )
         print(json.dumps(res, indent=2), flush=True)
         if args.metrics_out:
-            out_p = assert_not_inside_readonly_models(args.metrics_out)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+            _atomic_write_text(
+                json.dumps(res, indent=2) + "\n", Path(args.metrics_out)
+            )
         return 0
 
     return 1

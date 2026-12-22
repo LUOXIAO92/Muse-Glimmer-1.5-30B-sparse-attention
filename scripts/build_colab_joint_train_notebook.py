@@ -49,12 +49,41 @@ import torch
 
 
 def _format_gpu_vram() -> str:
-    if not torch.cuda.is_available():
-        return "cpu"
-    alloc = torch.cuda.memory_allocated() / float(1024**3)
-    resv = torch.cuda.memory_reserved() / float(1024**3)
-    total = torch.cuda.get_device_properties(0).total_memory / float(1024**3)
-    return f"alloc={alloc:.2f}GiB resv={resv:.2f}GiB total={total:.1f}GiB"
+    parts: list[str] = []
+    try:
+        up_h = float(open("/proc/uptime", encoding="utf-8").read().split()[0]) / 3600.0
+        parts.append(f"uptime={up_h:.2f}h")
+    except Exception:
+        pass
+    try:
+        smi = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,memory.used,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip().splitlines()[0]
+        parts.append(f"smi=[{smi}]")
+    except Exception:
+        if torch.cuda.is_available():
+            alloc = torch.cuda.memory_allocated() / float(1024**3)
+            resv = torch.cuda.memory_reserved() / float(1024**3)
+            total = torch.cuda.get_device_properties(0).total_memory / float(1024**3)
+            parts.append(f"alloc={alloc:.2f}GiB resv={resv:.2f}GiB total={total:.1f}GiB")
+    return " | ".join(parts) if parts else "cpu"
+
+
+def _resolve_attn_impl() -> str:
+    override = os.environ.get("MUSE_ATTN_IMPL", "").strip()
+    if override:
+        return override
+    try:
+        import flash_attn  # noqa: F401
+        return "flash_attention_2"
+    except ImportError:
+        return "sdpa"
 
 
 def run_with_heartbeat(
@@ -185,8 +214,8 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("MUSE_REPO_DIR", "/content/muse-sparse")
 os.environ.setdefault("MUSE_BF16_MODEL_PATH", "/content/models/Muse-Glimmer-1.5-30B")
 os.environ.setdefault("MUSE_SPARSE_CACHE_DIR", "/content/muse_sparse_cache")
-os.environ.setdefault("MUSE_REPLAY_SEQ_LENS", "8192,16384")
-os.environ.setdefault("MUSE_SAMPLES_PER_FAMILY", "4")
+os.environ.setdefault("MUSE_REPLAY_SEQ_LENS", "16384,32768")
+os.environ.setdefault("MUSE_SAMPLES_PER_FAMILY", "8,4")
 os.environ.setdefault("MUSE_HEARTBEAT_SEC", "30")
 
 REPO_DIR = Path(os.environ["MUSE_REPO_DIR"]).resolve()
@@ -262,8 +291,12 @@ cmd = [
     os.environ["MUSE_REPLAY_SEQ_LENS"],
     "--samples-per-family",
     os.environ["MUSE_SAMPLES_PER_FAMILY"],
+    "--filler-passages",
+    os.environ.get("MUSE_FILLER_PASSAGES", "8"),
+    "--filler-tokens",
+    os.environ.get("MUSE_FILLER_TOKENS", "512"),
     "--attn-impl",
-    os.environ.get("MUSE_ATTN_IMPL", "flash_attention_2"),
+    _resolve_attn_impl(),
 ]
 run_with_heartbeat(
     cmd,
@@ -346,13 +379,22 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("MUSE_REPO_DIR", "/content/muse-sparse")
 os.environ.setdefault("MUSE_BF16_MODEL_PATH", "/content/models/Muse-Glimmer-1.5-30B")
 os.environ.setdefault("MUSE_SPARSE_CACHE_DIR", "/content/muse_sparse_cache")
-os.environ.setdefault("MUSE_JOINT_NUM_STEPS", "80")
-os.environ.setdefault("MUSE_JOINT_BUDGETS", "16384,8192,4096")
-os.environ.setdefault("MUSE_JOINT_MAX_SEQ_LEN", "16384")
+os.environ.setdefault("MUSE_JOINT_NUM_STEPS", "60")
+os.environ.setdefault("MUSE_JOINT_GRAD_ACCUM", "2")
+os.environ.setdefault("MUSE_JOINT_BUDGETS", "8192,4096,2048,16384")
+os.environ.setdefault("MUSE_JOINT_MAX_SEQ_LEN", "32768")
 os.environ.setdefault("MUSE_JOINT_LORA_RANK", "16")
 os.environ.setdefault("MUSE_JOINT_LORA_ALPHA", "32.0")
-os.environ.setdefault("MUSE_JOINT_SAVE_EVERY", "20")
-os.environ.setdefault("MUSE_VRAM_LIMIT_GIB", "72.0")
+os.environ.setdefault("MUSE_JOINT_LORA_LR", "1e-4")
+os.environ.setdefault("MUSE_JOINT_ATTNGATE_LR", "3e-4")
+os.environ.setdefault("MUSE_JOINT_HNSAR_LR", "3e-4")
+os.environ.setdefault("MUSE_JOINT_KL_WEIGHT", "1.0")
+os.environ.setdefault("MUSE_JOINT_LAYER_OUT_WEIGHT", "0.50")
+os.environ.setdefault("MUSE_JOINT_ROUTER_KL_WEIGHT", "0.15")
+os.environ.setdefault("MUSE_JOINT_KEY_CONC_WEIGHT", "0.10")
+os.environ.setdefault("MUSE_JOINT_SAVE_EVERY", "15")
+os.environ.setdefault("MUSE_VRAM_LIMIT_GIB", "92.5")
+os.environ.setdefault("MUSE_MAX_VM_UPTIME_HOURS", "23.0")
 os.environ.setdefault("MUSE_HEARTBEAT_SEC", "30")
 
 REPO_DIR = Path(os.environ["MUSE_REPO_DIR"]).resolve()
@@ -490,14 +532,34 @@ cmd = [
     os.environ["MUSE_JOINT_BUDGETS"],
     "--num-steps",
     os.environ["MUSE_JOINT_NUM_STEPS"],
+    "--grad-accum-steps",
+    os.environ["MUSE_JOINT_GRAD_ACCUM"],
     "--max-seq-len",
     os.environ["MUSE_JOINT_MAX_SEQ_LEN"],
+    "--lora-lr",
+    os.environ["MUSE_JOINT_LORA_LR"],
+    "--attngate-lr",
+    os.environ["MUSE_JOINT_ATTNGATE_LR"],
+    "--hnsar-lr",
+    os.environ["MUSE_JOINT_HNSAR_LR"],
+    "--kl-weight",
+    os.environ["MUSE_JOINT_KL_WEIGHT"],
+    "--layer-out-weight",
+    os.environ["MUSE_JOINT_LAYER_OUT_WEIGHT"],
+    "--router-kl-weight",
+    os.environ["MUSE_JOINT_ROUTER_KL_WEIGHT"],
+    "--key-conc-weight",
+    os.environ["MUSE_JOINT_KEY_CONC_WEIGHT"],
     "--save-every",
     os.environ["MUSE_JOINT_SAVE_EVERY"],
     "--vram-limit-gib",
     os.environ["MUSE_VRAM_LIMIT_GIB"],
+    "--max-vm-uptime-hours",
+    os.environ["MUSE_MAX_VM_UPTIME_HOURS"],
     "--attn-impl",
-    os.environ.get("MUSE_ATTN_IMPL", "flash_attention_2"),
+    _resolve_attn_impl(),
+    "--prefill-backend",
+    os.environ.get("MUSE_PREFILL_BACKEND", "auto"),
 ]
 run_with_heartbeat(
     cmd,
@@ -576,6 +638,8 @@ os.environ.setdefault("MUSE_REPO_DIR", "/content/muse-sparse")
 os.environ.setdefault("MUSE_BF16_MODEL_PATH", "/content/models/Muse-Glimmer-1.5-30B")
 os.environ.setdefault("MUSE_SPARSE_CACHE_DIR", "/content/muse_sparse_cache")
 os.environ.setdefault("MUSE_SMOKE_BUDGETS", "16384,8192,4096")
+os.environ.setdefault("MUSE_SMOKE_MAX_SAMPLES", "8")
+os.environ.setdefault("MUSE_SMOKE_MAX_SEQ_LEN", "32768")
 os.environ.setdefault("MUSE_HEARTBEAT_SEC", "30")
 
 REPO_DIR = Path(os.environ["MUSE_REPO_DIR"]).resolve()
@@ -646,14 +710,18 @@ cmd = [
     str(LORA_PATH),
     "--hnsar-path",
     str(HNSAR_PATH),
+    "--baseline-hnsar-path",
+    str(REPO_DIR / "weights" / "hnsar_stage3_routers_bf16.safetensors"),
     "--budgets",
     os.environ["MUSE_SMOKE_BUDGETS"],
     "--max-samples",
-    os.environ.get("MUSE_SMOKE_MAX_SAMPLES", "4"),
+    os.environ.get("MUSE_SMOKE_MAX_SAMPLES", "8"),
     "--max-seq-len",
     os.environ.get("MUSE_SMOKE_MAX_SEQ_LEN", "16384"),
     "--attn-impl",
-    os.environ.get("MUSE_ATTN_IMPL", "flash_attention_2"),
+    _resolve_attn_impl(),
+    "--prefill-backend",
+    os.environ.get("MUSE_EVAL_PREFILL_BACKEND", "auto"),
     "--metrics-out",
     str(METRICS_OUT),
 ]

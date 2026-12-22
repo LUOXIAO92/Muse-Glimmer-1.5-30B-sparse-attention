@@ -11,12 +11,19 @@ ensure_runtime_path()
 import torch
 import torch.nn as nn
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerRMSNorm
-from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
-from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel
-from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel
-from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-    marlin_make_workspace_new,
-)
+
+try:
+    from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
+    from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel
+    from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        marlin_make_workspace_new,
+    )
+except ImportError:
+    NvFp4LinearLayerConfig = None  # type: ignore[assignment,misc]
+    CutlassNvFp4LinearKernel = None  # type: ignore[assignment,misc]
+    MarlinNvFp4LinearKernel = None  # type: ignore[assignment,misc]
+    marlin_make_workspace_new = None  # type: ignore[assignment]
 
 NVFP4Mode = Literal["w4a16", "w4a4"]
 
