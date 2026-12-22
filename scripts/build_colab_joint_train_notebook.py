@@ -214,8 +214,6 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("MUSE_REPO_DIR", "/content/muse-sparse")
 os.environ.setdefault("MUSE_BF16_MODEL_PATH", "/content/models/Muse-Glimmer-1.5-30B")
 os.environ.setdefault("MUSE_SPARSE_CACHE_DIR", "/content/muse_sparse_cache")
-os.environ.setdefault("MUSE_REPLAY_SEQ_LENS", "16384,32768")
-os.environ.setdefault("MUSE_SAMPLES_PER_FAMILY", "8,4")
 os.environ.setdefault("MUSE_HEARTBEAT_SEC", "30")
 
 REPO_DIR = Path(os.environ["MUSE_REPO_DIR"]).resolve()
@@ -232,14 +230,28 @@ print(f"[Preflight] REPO_DIR={REPO_DIR}", flush=True)
 print(f"[Preflight] MODEL_DIR={MODEL_DIR} (strictly read-only)", flush=True)
 print(f"[Preflight] REPLAY_DIR={REPLAY_DIR}", flush=True)
 print(f"[Preflight] PyTorch={torch.__version__} CUDA={torch.cuda.is_available()}", flush=True)
+_vram_gib = 0.0
 if torch.cuda.is_available():
     props = torch.cuda.get_device_properties(0)
-    vram_gib = props.total_memory / float(1024**3)
-    print(f"[Preflight] GPU={props.name} VRAM={vram_gib:.2f} GiB", flush=True)
-    if vram_gib < 75.0:
+    _vram_gib = props.total_memory / float(1024**3)
+    print(f"[Preflight] GPU={props.name} VRAM={_vram_gib:.2f} GiB", flush=True)
+    if _vram_gib < 75.0:
         raise RuntimeError(
-            f"BF16 30B self-replay requires >= 75 GiB GPU VRAM (A100 80GB / G4 96GB), got {vram_gib:.2f} GiB"
+            f"BF16 30B self-replay requires >= 75 GiB GPU VRAM (A100 80GB / G4 96GB), got {_vram_gib:.2f} GiB"
         )
+
+# Auto-select VRAM-safe shared self-replay horizons (G4 95 GiB -> 16k+32k; A100 80 GiB -> 16k):
+if _vram_gib >= 90.0:
+    os.environ.setdefault("MUSE_REPLAY_SEQ_LENS", "16384,32768")
+    os.environ.setdefault("MUSE_SAMPLES_PER_FAMILY", "6,2")
+else:
+    os.environ.setdefault("MUSE_REPLAY_SEQ_LENS", "16384")
+    os.environ.setdefault("MUSE_SAMPLES_PER_FAMILY", "8")
+print(
+    f"[Preflight] Shared Self-Replay Plan: seq_lens={os.environ['MUSE_REPLAY_SEQ_LENS']} "
+    f"samples_per_family={os.environ['MUSE_SAMPLES_PER_FAMILY']}",
+    flush=True,
+)
 """,
         ),
         _make_code_cell(
@@ -379,10 +391,9 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("MUSE_REPO_DIR", "/content/muse-sparse")
 os.environ.setdefault("MUSE_BF16_MODEL_PATH", "/content/models/Muse-Glimmer-1.5-30B")
 os.environ.setdefault("MUSE_SPARSE_CACHE_DIR", "/content/muse_sparse_cache")
-os.environ.setdefault("MUSE_JOINT_NUM_STEPS", "60")
+os.environ.setdefault("MUSE_JOINT_VARIANTS", "variant_qkvo,variant_qk_only")
+os.environ.setdefault("MUSE_JOINT_NUM_STEPS", "48")
 os.environ.setdefault("MUSE_JOINT_GRAD_ACCUM", "2")
-os.environ.setdefault("MUSE_JOINT_BUDGETS", "8192,4096,2048,16384")
-os.environ.setdefault("MUSE_JOINT_MAX_SEQ_LEN", "32768")
 os.environ.setdefault("MUSE_JOINT_LORA_RANK", "16")
 os.environ.setdefault("MUSE_JOINT_LORA_ALPHA", "32.0")
 os.environ.setdefault("MUSE_JOINT_LORA_LR", "1e-4")
@@ -392,8 +403,8 @@ os.environ.setdefault("MUSE_JOINT_KL_WEIGHT", "1.0")
 os.environ.setdefault("MUSE_JOINT_LAYER_OUT_WEIGHT", "0.50")
 os.environ.setdefault("MUSE_JOINT_ROUTER_KL_WEIGHT", "0.15")
 os.environ.setdefault("MUSE_JOINT_KEY_CONC_WEIGHT", "0.10")
-os.environ.setdefault("MUSE_JOINT_SAVE_EVERY", "15")
-os.environ.setdefault("MUSE_VRAM_LIMIT_GIB", "92.5")
+os.environ.setdefault("MUSE_JOINT_SAVE_EVERY", "16")
+os.environ.setdefault("MUSE_JOINT_SEED", "202625")
 os.environ.setdefault("MUSE_MAX_VM_UPTIME_HOURS", "23.0")
 os.environ.setdefault("MUSE_HEARTBEAT_SEC", "30")
 
@@ -427,6 +438,7 @@ src_dir = REPO_DIR / "src"
 if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
 
+total_gib = 0.0
 if torch.cuda.is_available():
     props = torch.cuda.get_device_properties(0)
     total_gib = props.total_memory / float(1024**3)
@@ -434,6 +446,22 @@ if torch.cuda.is_available():
     if total_gib < 75.0:
         raise RuntimeError(f"Expected >= 75 GiB GPU (A100 80GB / G4 96GB), got {total_gib:.2f} GiB")
 
+if total_gib >= 90.0:
+    os.environ.setdefault("MUSE_JOINT_MAX_SEQ_LEN", "32768")
+    os.environ.setdefault("MUSE_JOINT_BUDGETS", "8192,4096,2048,16384")
+    os.environ.setdefault("MUSE_VRAM_LIMIT_GIB", "92.5")
+else:
+    os.environ.setdefault("MUSE_JOINT_MAX_SEQ_LEN", "16384")
+    os.environ.setdefault("MUSE_JOINT_BUDGETS", "8192,4096,2048")
+    os.environ.setdefault("MUSE_VRAM_LIMIT_GIB", "74.0")
+
+print(
+    f"[Train Preflight] VARIANTS={os.environ['MUSE_JOINT_VARIANTS']} | "
+    f"MAX_SEQ_LEN={os.environ['MUSE_JOINT_MAX_SEQ_LEN']} | "
+    f"BUDGETS={os.environ['MUSE_JOINT_BUDGETS']} | "
+    f"STEPS={os.environ['MUSE_JOINT_NUM_STEPS']}x{os.environ['MUSE_JOINT_GRAD_ACCUM']}",
+    flush=True,
+)
 print(f"[Train Preflight] REPLAY_MANIFEST={REPLAY_MANIFEST}", flush=True)
 print(f"[Train Preflight] EXPORT_DIR={EXPORT_DIR}", flush=True)
 """,
@@ -511,63 +539,82 @@ if torch.cuda.is_available():
 env = dict(os.environ)
 env["PYTHONPATH"] = f"{REPO_DIR / 'src'}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
 
-cmd = [
-    sys.executable,
-    "-m",
-    "muse_sparse.replay.train_bf16_lora_hnsar_joint",
-    "train-joint",
-    "--model-path",
-    str(MODEL_DIR),
-    "--replay-manifest",
-    str(REPLAY_MANIFEST),
-    "--output-dir",
-    str(EXPORT_DIR),
-    "--init-hnsar-path",
-    str(INIT_HNSAR),
-    "--lora-rank",
-    os.environ["MUSE_JOINT_LORA_RANK"],
-    "--lora-alpha",
-    os.environ["MUSE_JOINT_LORA_ALPHA"],
-    "--budgets",
-    os.environ["MUSE_JOINT_BUDGETS"],
-    "--num-steps",
-    os.environ["MUSE_JOINT_NUM_STEPS"],
-    "--grad-accum-steps",
-    os.environ["MUSE_JOINT_GRAD_ACCUM"],
-    "--max-seq-len",
-    os.environ["MUSE_JOINT_MAX_SEQ_LEN"],
-    "--lora-lr",
-    os.environ["MUSE_JOINT_LORA_LR"],
-    "--attngate-lr",
-    os.environ["MUSE_JOINT_ATTNGATE_LR"],
-    "--hnsar-lr",
-    os.environ["MUSE_JOINT_HNSAR_LR"],
-    "--kl-weight",
-    os.environ["MUSE_JOINT_KL_WEIGHT"],
-    "--layer-out-weight",
-    os.environ["MUSE_JOINT_LAYER_OUT_WEIGHT"],
-    "--router-kl-weight",
-    os.environ["MUSE_JOINT_ROUTER_KL_WEIGHT"],
-    "--key-conc-weight",
-    os.environ["MUSE_JOINT_KEY_CONC_WEIGHT"],
-    "--save-every",
-    os.environ["MUSE_JOINT_SAVE_EVERY"],
-    "--vram-limit-gib",
-    os.environ["MUSE_VRAM_LIMIT_GIB"],
-    "--max-vm-uptime-hours",
-    os.environ["MUSE_MAX_VM_UPTIME_HOURS"],
-    "--attn-impl",
-    _resolve_attn_impl(),
-    "--prefill-backend",
-    os.environ.get("MUSE_PREFILL_BACKEND", "auto"),
+VARIANT_SPECS = {
+    "variant_qkvo": "q_proj,k_proj,v_proj,o_proj",
+    "variant_qk_only": "q_proj,k_proj",
+}
+selected_variants = [
+    v.strip()
+    for v in os.environ["MUSE_JOINT_VARIANTS"].split(",")
+    if v.strip()
 ]
-run_with_heartbeat(
-    cmd,
-    label="BF16-Joint-LoRA-HNSAR-Train",
-    env=env,
-    cwd=str(REPO_DIR),
-    heartbeat_sec=int(os.environ["MUSE_HEARTBEAT_SEC"]),
-)
+for v_name in selected_variants:
+    if v_name not in VARIANT_SPECS:
+        raise ValueError(f"Unknown variant {v_name!r}; expected subset of {sorted(VARIANT_SPECS)}")
+    v_targets = VARIANT_SPECS[v_name]
+    v_out_dir = EXPORT_DIR / v_name
+    v_out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "-m",
+        "muse_sparse.replay.train_bf16_lora_hnsar_joint",
+        "train-joint",
+        "--model-path",
+        str(MODEL_DIR),
+        "--replay-manifest",
+        str(REPLAY_MANIFEST),
+        "--output-dir",
+        str(v_out_dir),
+        "--init-hnsar-path",
+        str(INIT_HNSAR),
+        "--lora-rank",
+        os.environ["MUSE_JOINT_LORA_RANK"],
+        "--lora-alpha",
+        os.environ["MUSE_JOINT_LORA_ALPHA"],
+        "--lora-targets",
+        v_targets,
+        "--budgets",
+        os.environ["MUSE_JOINT_BUDGETS"],
+        "--num-steps",
+        os.environ["MUSE_JOINT_NUM_STEPS"],
+        "--grad-accum-steps",
+        os.environ["MUSE_JOINT_GRAD_ACCUM"],
+        "--max-seq-len",
+        os.environ["MUSE_JOINT_MAX_SEQ_LEN"],
+        "--lora-lr",
+        os.environ["MUSE_JOINT_LORA_LR"],
+        "--attngate-lr",
+        os.environ["MUSE_JOINT_ATTNGATE_LR"],
+        "--hnsar-lr",
+        os.environ["MUSE_JOINT_HNSAR_LR"],
+        "--kl-weight",
+        os.environ["MUSE_JOINT_KL_WEIGHT"],
+        "--layer-out-weight",
+        os.environ["MUSE_JOINT_LAYER_OUT_WEIGHT"],
+        "--router-kl-weight",
+        os.environ["MUSE_JOINT_ROUTER_KL_WEIGHT"],
+        "--key-conc-weight",
+        os.environ["MUSE_JOINT_KEY_CONC_WEIGHT"],
+        "--save-every",
+        os.environ["MUSE_JOINT_SAVE_EVERY"],
+        "--vram-limit-gib",
+        os.environ["MUSE_VRAM_LIMIT_GIB"],
+        "--max-vm-uptime-hours",
+        os.environ["MUSE_MAX_VM_UPTIME_HOURS"],
+        "--seed",
+        os.environ["MUSE_JOINT_SEED"],
+        "--attn-impl",
+        _resolve_attn_impl(),
+        "--prefill-backend",
+        os.environ.get("MUSE_PREFILL_BACKEND", "auto"),
+    ]
+    run_with_heartbeat(
+        cmd,
+        label=f"BF16-Joint-{v_name}",
+        env=env,
+        cwd=str(REPO_DIR),
+        heartbeat_sec=int(os.environ["MUSE_HEARTBEAT_SEC"]),
+    )
 """,
         ),
         _make_code_cell(
@@ -579,21 +626,23 @@ import json
 import shutil
 from pathlib import Path
 
-manifest_path = EXPORT_DIR / "joint_manifest.json"
-assert manifest_path.is_file(), f"Missing joint manifest: {manifest_path}"
-manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+for v_name in [v.strip() for v in os.environ["MUSE_JOINT_VARIANTS"].split(",") if v.strip()]:
+    v_dir = EXPORT_DIR / v_name
+    manifest_path = v_dir / "joint_manifest.json"
+    assert manifest_path.is_file(), f"Missing joint manifest: {manifest_path}"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-for key in ("lora", "hnsar_routers"):
-    entry = manifest[key]
-    fp = EXPORT_DIR / entry["file"]
-    assert fp.is_file(), f"Missing exported checkpoint: {fp}"
-    actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
-    assert actual_sha == entry["sha256"], f"SHA256 mismatch for {fp}"
-    print(
-        f"[Checkpoint OK] {entry['file']} | params={entry['num_parameters']:,} | "
-        f"size={entry['size_mib']} MiB | sha256={actual_sha[:16]}...",
-        flush=True,
-    )
+    for key in ("lora", "hnsar_routers"):
+        entry = manifest[key]
+        fp = v_dir / entry["file"]
+        assert fp.is_file(), f"Missing exported checkpoint: {fp}"
+        actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+        assert actual_sha == entry["sha256"], f"SHA256 mismatch for {fp}"
+        print(
+            f"[Checkpoint OK][{v_name}] {entry['file']} | params={entry['num_parameters']:,} | "
+            f"size={entry['size_mib']} MiB | sha256={actual_sha[:16]}...",
+            flush=True,
+        )
 
 sync_dst = os.environ.get("MUSE_PERSISTENT_SYNC_DIR", "").strip()
 if sync_dst:
@@ -662,29 +711,30 @@ src_dir = REPO_DIR / "src"
 if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
 
-LORA_PATH = EXPORT_DIR / "global_nope_lora_bf16.safetensors"
-HNSAR_PATH = EXPORT_DIR / "hnsar_joint_routers_bf16.safetensors"
-MANIFEST_PATH = EXPORT_DIR / "joint_manifest.json"
+QKVO_DIR = EXPORT_DIR / "variant_qkvo"
+QK_ONLY_DIR = EXPORT_DIR / "variant_qk_only"
 
-for req in (LORA_PATH, HNSAR_PATH, MANIFEST_PATH):
-    assert req.is_file(), f"Missing required artifact: {req}"
-
-manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-assert hashlib.sha256(LORA_PATH.read_bytes()).hexdigest() == manifest["lora"]["sha256"]
-assert hashlib.sha256(HNSAR_PATH.read_bytes()).hexdigest() == manifest["hnsar_routers"]["sha256"]
-
-with safe_open(str(LORA_PATH), framework="pt", device="cpu") as sf:
-    for k in sf.keys():
-        assert sf.get_tensor(k).dtype == torch.bfloat16, f"Non-BF16 LoRA tensor: {k}"
-with safe_open(str(HNSAR_PATH), framework="pt", device="cpu") as sf:
-    for k in sf.keys():
-        assert sf.get_tensor(k).dtype == torch.bfloat16, f"Non-BF16 H-NSAR tensor: {k}"
-
-print(
-    f"[Bundle Verified] LoRA={manifest['lora']['num_parameters']:,} params | "
-    f"H-NSAR={manifest['hnsar_routers']['num_parameters']:,} params",
-    flush=True,
-)
+for v_name, v_dir in (("variant_qkvo", QKVO_DIR), ("variant_qk_only", QK_ONLY_DIR)):
+    lp = v_dir / "global_nope_lora_bf16.safetensors"
+    hp = v_dir / "hnsar_joint_routers_bf16.safetensors"
+    mp = v_dir / "joint_manifest.json"
+    for req in (lp, hp, mp):
+        assert req.is_file(), f"Missing required artifact for {v_name}: {req}"
+    manifest = json.loads(mp.read_text(encoding="utf-8"))
+    assert hashlib.sha256(lp.read_bytes()).hexdigest() == manifest["lora"]["sha256"]
+    assert hashlib.sha256(hp.read_bytes()).hexdigest() == manifest["hnsar_routers"]["sha256"]
+    with safe_open(str(lp), framework="pt", device="cpu") as sf:
+        for k in sf.keys():
+            assert sf.get_tensor(k).dtype == torch.bfloat16, f"Non-BF16 LoRA tensor ({v_name}): {k}"
+    with safe_open(str(hp), framework="pt", device="cpu") as sf:
+        for k in sf.keys():
+            assert sf.get_tensor(k).dtype == torch.bfloat16, f"Non-BF16 H-NSAR tensor ({v_name}): {k}"
+    print(
+        f"[Bundle Verified][{v_name}] targets={manifest['lora']['target_projections']} | "
+        f"LoRA={manifest['lora']['num_parameters']:,} params | "
+        f"H-NSAR={manifest['hnsar_routers']['num_parameters']:,} params",
+        flush=True,
+    )
 """,
         ),
         _make_code_cell(
@@ -693,31 +743,46 @@ print(
             _HEARTBEAT_HELPER_SRC
             + """
 
-METRICS_OUT = EXPORT_DIR / "smoke_eval_metrics.json"
+METRICS_OUT = EXPORT_DIR / "ab_eval_metrics.json"
 env = dict(os.environ)
 env["PYTHONPATH"] = f"{REPO_DIR / 'src'}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+
+_vram_eval_gib = (
+    torch.cuda.get_device_properties(0).total_memory / float(1024**3)
+    if torch.cuda.is_available()
+    else 0.0
+)
+needle_len = os.environ.get(
+    "MUSE_NEEDLE_SEQ_LEN", "32000" if _vram_eval_gib >= 90.0 else "16384"
+)
 
 cmd = [
     sys.executable,
     "-m",
     "muse_sparse.replay.train_bf16_lora_hnsar_joint",
-    "smoke-eval",
+    "ab-eval",
     "--model-path",
     str(MODEL_DIR),
     "--replay-manifest",
     str(REPLAY_MANIFEST),
-    "--lora-path",
-    str(LORA_PATH),
-    "--hnsar-path",
-    str(HNSAR_PATH),
     "--baseline-hnsar-path",
     str(REPO_DIR / "weights" / "hnsar_stage3_routers_bf16.safetensors"),
+    "--qkvo-dir",
+    str(QKVO_DIR),
+    "--qk-only-dir",
+    str(QK_ONLY_DIR),
     "--budgets",
     os.environ["MUSE_SMOKE_BUDGETS"],
-    "--max-samples",
+    "--max-samples-per-bucket",
     os.environ.get("MUSE_SMOKE_MAX_SAMPLES", "8"),
     "--max-seq-len",
-    os.environ.get("MUSE_SMOKE_MAX_SEQ_LEN", "16384"),
+    os.environ.get("MUSE_SMOKE_MAX_SEQ_LEN", "32768"),
+    "--needle-seq-len",
+    needle_len,
+    "--needle-cases-per-type",
+    os.environ.get("MUSE_NEEDLE_CASES_PER_TYPE", "4"),
+    "--needle-budgets",
+    os.environ.get("MUSE_NEEDLE_BUDGETS", "8192,4096"),
     "--attn-impl",
     _resolve_attn_impl(),
     "--prefill-backend",
@@ -727,7 +792,7 @@ cmd = [
 ]
 run_with_heartbeat(
     cmd,
-    label="BF16-Joint-Smoke-Eval",
+    label="BF16-AB-HeadToHead-Eval",
     env=env,
     cwd=str(REPO_DIR),
     heartbeat_sec=int(os.environ["MUSE_HEARTBEAT_SEC"]),
@@ -743,47 +808,52 @@ from muse_sparse.runtime.env import GLOBAL_NOPE_LAYER_INDICES
 from muse_sparse.serving import SparseServingConfig, load_global_nope_lora_serving_pack
 
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-serving_cfg = SparseServingConfig.from_env(
-    {
-        "MUSE_SPARSE_ENABLE": "1",
-        "MUSE_SPARSE_MODE": "hnsar",
-        "MUSE_SPARSE_BUDGET": "8192",
-        "MUSE_SPARSE_WEIGHTS_PATH": str(HNSAR_PATH),
-        "MUSE_SPARSE_LORA_PATH": str(LORA_PATH),
-    }
-)
-assert serving_cfg.lora_path == LORA_PATH
-pack = load_global_nope_lora_serving_pack(LORA_PATH, device=dev, dtype=torch.bfloat16)
-for l_idx in GLOBAL_NOPE_LAYER_INDICES:
-    assert pack.get_layer(l_idx) is not None, f"Missing Global layer {l_idx} in LoRA pack"
+for v_name, v_dir in (("variant_qkvo", QKVO_DIR), ("variant_qk_only", QK_ONLY_DIR)):
+    lp = v_dir / "global_nope_lora_bf16.safetensors"
+    hp = v_dir / "hnsar_joint_routers_bf16.safetensors"
+    serving_cfg = SparseServingConfig.from_env(
+        {
+            "MUSE_SPARSE_ENABLE": "1",
+            "MUSE_SPARSE_MODE": "hnsar",
+            "MUSE_SPARSE_BUDGET": "8192",
+            "MUSE_SPARSE_WEIGHTS_PATH": str(hp),
+            "MUSE_SPARSE_LORA_PATH": str(lp),
+        }
+    )
+    assert serving_cfg.lora_path == lp
+    pack = load_global_nope_lora_serving_pack(lp, device=dev, dtype=torch.bfloat16)
+    for l_idx in GLOBAL_NOPE_LAYER_INDICES:
+        assert pack.get_layer(l_idx) is not None, f"Missing Global layer {l_idx} in {v_name}"
 
-layer3 = pack.get_layer(3)
-assert layer3 is not None
-h_dummy = torch.randn((4, 6656), dtype=torch.bfloat16, device=dev)
-q_dummy = torch.zeros((4, 4096), dtype=torch.bfloat16, device=dev)
-k_dummy = torch.zeros((4, 256), dtype=torch.bfloat16, device=dev)
-v_dummy = torch.zeros((4, 256), dtype=torch.bfloat16, device=dev)
-a_dummy = torch.randn((4, 4096), dtype=torch.bfloat16, device=dev)
-o_dummy = torch.zeros((4, 6656), dtype=torch.bfloat16, device=dev)
+    layer3 = pack.get_layer(3)
+    assert layer3 is not None
+    if v_name == "variant_qk_only":
+        assert layer3.v_a is None and layer3.o_a is None, "QK-only pack must not attach V/O LoRA!"
+    h_dummy = torch.randn((4, 6656), dtype=torch.bfloat16, device=dev)
+    q_dummy = torch.zeros((4, 4096), dtype=torch.bfloat16, device=dev)
+    k_dummy = torch.zeros((4, 256), dtype=torch.bfloat16, device=dev)
+    v_dummy = torch.zeros((4, 256), dtype=torch.bfloat16, device=dev)
+    a_dummy = torch.randn((4, 4096), dtype=torch.bfloat16, device=dev)
+    o_dummy = torch.zeros((4, 6656), dtype=torch.bfloat16, device=dev)
 
-q_out, k_out, v_out = layer3.apply_qkv(h_dummy, q_dummy, k_dummy, v_dummy)
-o_out = layer3.apply_o(a_dummy, o_dummy)
-assert torch.isfinite(q_out).all() and torch.isfinite(k_out).all()
-assert torch.isfinite(v_out).all() and torch.isfinite(o_out).all()
+    q_out, k_out, v_out = layer3.apply_qkv(h_dummy, q_dummy, k_dummy, v_dummy)
+    o_out = layer3.apply_o(a_dummy, o_dummy)
+    assert torch.isfinite(q_out).all() and torch.isfinite(k_out).all()
+    assert torch.isfinite(v_out).all() and torch.isfinite(o_out).all()
 
-if dev.type == "cuda":
-    torch.cuda.synchronize()
-    cg = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(cg):
-        q_cg, k_cg, v_cg = layer3.apply_qkv(h_dummy, q_dummy, k_dummy, v_dummy)
-        o_cg = layer3.apply_o(a_dummy, o_dummy)
-    cg.replay()
-    torch.cuda.synchronize()
-    assert torch.allclose(q_cg, q_out, atol=1e-2, rtol=1e-2)
-    assert torch.allclose(o_cg, o_out, atol=1e-2, rtol=1e-2)
-    print("[vLLM Bridge PASSED] FULL CUDAGraph capture & replay verified!", flush=True)
-else:
-    print("[vLLM Bridge PASSED] CPU LoRA residual execution verified!", flush=True)
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            q_cg, k_cg, v_cg = layer3.apply_qkv(h_dummy, q_dummy, k_dummy, v_dummy)
+            o_cg = layer3.apply_o(a_dummy, o_dummy)
+        cg.replay()
+        torch.cuda.synchronize()
+        assert torch.allclose(q_cg, q_out, atol=1e-2, rtol=1e-2)
+        assert torch.allclose(o_cg, o_out, atol=1e-2, rtol=1e-2)
+        print(f"[vLLM Bridge PASSED][{v_name}] FULL CUDAGraph capture & replay verified!", flush=True)
+    else:
+        print(f"[vLLM Bridge PASSED][{v_name}] CPU LoRA residual execution verified!", flush=True)
 """,
         ),
         _make_code_cell(
@@ -796,19 +866,19 @@ from pathlib import Path
 
 summary = {
     "export_dir": str(EXPORT_DIR),
-    "files": [
-        "global_nope_lora_bf16.safetensors",
-        "hnsar_joint_routers_bf16.safetensors",
-        "joint_manifest.json",
-        "smoke_eval_metrics.json",
-    ],
-    "vllm_env_example": {
-        "MUSE_SPARSE_ENABLE": "1",
-        "MUSE_SPARSE_MODE": "hnsar",
-        "MUSE_SPARSE_BUDGET": "8192",
-        "MUSE_SPARSE_WEIGHTS_PATH": "hnsar_joint_routers_bf16.safetensors",
-        "MUSE_SPARSE_LORA_PATH": "global_nope_lora_bf16.safetensors",
+    "variants": {
+        "variant_qkvo": [
+            "variant_qkvo/global_nope_lora_bf16.safetensors",
+            "variant_qkvo/hnsar_joint_routers_bf16.safetensors",
+            "variant_qkvo/joint_manifest.json",
+        ],
+        "variant_qk_only": [
+            "variant_qk_only/global_nope_lora_bf16.safetensors",
+            "variant_qk_only/hnsar_joint_routers_bf16.safetensors",
+            "variant_qk_only/joint_manifest.json",
+        ],
     },
+    "eval_metrics": "ab_eval_metrics.json",
 }
 summary_path = EXPORT_DIR / "export_summary.json"
 summary_path.write_text(json.dumps(summary, indent=2) + "\\n", encoding="utf-8")

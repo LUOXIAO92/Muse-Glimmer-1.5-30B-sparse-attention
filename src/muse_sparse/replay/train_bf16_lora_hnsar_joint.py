@@ -2492,6 +2492,396 @@ def evaluate_bf16_joint_smoke(
     return result
 
 
+@torch.no_grad()
+def _greedy_generate_with_cache(
+    model: MuseGlimmerBF16LoRACausalLM,
+    prompt_ids: Sequence[int],
+    *,
+    max_new_tokens: int = 44,
+    prefill_chunk_size: int = 4096,
+) -> list[int]:
+    """Greedy decode via ``DynamicCache`` supporting both Dense Teacher and ``HNSARGlobalAttention``."""
+    dev = model.device
+    ids = torch.tensor([[int(t) for t in prompt_ids]], dtype=torch.long, device=dev)
+    plen = int(ids.shape[1])
+    cache = DynamicCache(config=model.config)
+    model.release_hnsar_caches()
+    try:
+        for c0 in range(0, max(0, plen - 1), int(prefill_chunk_size)):
+            c1 = min(c0 + int(prefill_chunk_size), plen - 1)
+            _ = model.text_model(
+                input_ids=ids[:, c0:c1],
+                past_key_values=cache,
+                use_cache=True,
+            )
+        cur = ids[:, plen - 1 : plen]
+        gen: list[int] = []
+        eos = getattr(model.config, "eos_token_id", None)
+        for _ in range(int(max_new_tokens)):
+            out = model.forward(
+                input_ids=cur,
+                past_key_values=cache,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            assert out.logits is not None
+            nxt = int(out.logits[:, -1, :].float().argmax(dim=-1).item())
+            gen.append(nxt)
+            if eos is not None and nxt == int(eos):
+                break
+            cur = torch.tensor([[nxt]], dtype=torch.long, device=dev)
+        return gen
+    finally:
+        del cache
+        model.release_hnsar_caches()
+
+
+def _build_heldout_needle_cases(
+    tokenizer: Any,
+    *,
+    target_tokens: int = 16384,
+    cases_per_type: int = 4,
+    seed_base: int = 990000,
+) -> list[dict[str, Any]]:
+    """Build brand-new held-out multi-key UUID, numeric KV, and prose-UUID needle cases."""
+    cases: list[dict[str, Any]] = []
+    depths = [0.12 + 0.76 * (i / float(max(1, cases_per_type - 1))) for i in range(cases_per_type)]
+    if cases_per_type == 1:
+        depths = [0.45]
+
+    def _calibrate_lines(sample_line: str, budget_toks: int) -> int:
+        l_toks = max(6, len(_encode_text(tokenizer, sample_line)))
+        return max(12, budget_toks // l_toks)
+
+    adj = ("amber", "cobalt", "crimson", "delta", "emerald", "ferric", "indigo", "lunar", "obsidian", "prism", "quartz", "silver")
+    noun = ("anchor", "beacon", "cipher", "conduit", "falcon", "glacier", "kernel", "lantern", "matrix", "nexus", "oracle", "router")
+
+    body_budget = max(512, int(target_tokens) - 160)
+    for kind in ("uuid_haystack", "num_kv_haystack", "uuid_in_prose"):
+        for idx in range(int(cases_per_type)):
+            rng = random.Random(int(seed_base) + idx * 1337 + hash(kind) % 10000)
+            depth = depths[idx % len(depths)]
+            if kind == "uuid_haystack":
+                s_line = f"One of the special magic UUIDs for {_make_deterministic_uuid(rng)} is: {_make_deterministic_uuid(rng)}.\n"
+                n_lines = _calibrate_lines(s_line, body_budget)
+                t_idx = max(1, min(n_lines - 2, int(round(depth * n_lines))))
+                lines, tk, tv = [], "", ""
+                for i in range(n_lines):
+                    k, v = _make_deterministic_uuid(rng), _make_deterministic_uuid(rng)
+                    lines.append(f"One of the special magic UUIDs for {k} is: {v}.")
+                    if i == t_idx:
+                        tk, tv = k, v
+                prompt = (
+                    "Some special magic UUIDs are hidden below. Memorize them.\n\n"
+                    + "\n".join(lines)
+                    + f"\n\nQuestion: What is the special magic UUID for {tk}? Reply with ONLY the exact UUID.\nAnswer: "
+                )
+            elif kind == "num_kv_haystack":
+                s_line = "One of the special magic numbers for amber-anchor-0001 is: 1234567.\n"
+                n_lines = _calibrate_lines(s_line, body_budget)
+                t_idx = max(1, min(n_lines - 2, int(round(depth * n_lines))))
+                lines, tk, tv = [], "", ""
+                for i in range(n_lines):
+                    k = f"{rng.choice(adj)}-{rng.choice(noun)}-{i:04d}"
+                    v = str(rng.randint(1000000, 9999999))
+                    lines.append(f"One of the special magic numbers for {k} is: {v}.")
+                    if i == t_idx:
+                        tk, tv = k, v
+                prompt = (
+                    "Some special magic numbers are hidden below. Memorize them.\n\n"
+                    + "\n".join(lines)
+                    + f"\n\nQuestion: What is the special magic number for {tk}? Reply with ONLY the exact 7-digit number.\nAnswer: "
+                )
+            else:
+                para = (
+                    "Operational logs track distributed lease epochs, shard checkpoints, fabric telemetry, "
+                    "consensus verification hashes, and thermal margins across cluster nodes without pause. "
+                ) * 3
+                s_para = f"[Log 0000] {para}\n\n"
+                n_p = _calibrate_lines(s_para, body_budget)
+                t_idx = max(1, min(n_p - 2, int(round(depth * n_p))))
+                tk = f"{rng.choice(adj)}-{rng.choice(noun)}-{idx:04d}"
+                tv = _make_deterministic_uuid(rng)
+                paras = [f"[Log {i:04d}] {para}" for i in range(n_p)]
+                paras.insert(t_idx, f"One of the special magic UUIDs for {tk} is: {tv}.")
+                prompt = (
+                    "A special magic UUID is hidden within the following text. Memorize it.\n\n"
+                    + "\n\n".join(paras)
+                    + f"\n\nQuestion: What is the special magic UUID for {tk}? Reply with ONLY the exact UUID.\nAnswer: "
+                )
+            p_ids = _encode_text(tokenizer, prompt)
+            cases.append(
+                {
+                    "id": f"{kind}_{idx:02d}",
+                    "kind": kind,
+                    "depth": round(depth, 3),
+                    "gold": tv,
+                    "prompt_ids": p_ids,
+                    "num_tokens": len(p_ids),
+                }
+            )
+    return cases
+
+
+def _load_lora_config_from_safetensors(lora_path: str | Path) -> GlobalNoPELoRAConfig:
+    from safetensors import safe_open
+
+    with safe_open(str(lora_path), framework="pt", device="cpu") as sf:
+        meta = sf.metadata() or {}
+    return GlobalNoPELoRAConfig(
+        rank=int(meta.get("rank", 16)),
+        alpha=float(meta.get("alpha", 32.0)),
+        target_projections=tuple(
+            json.loads(
+                meta.get(
+                    "target_projections",
+                    json.dumps(list(DEFAULT_LORA_TARGET_PROJECTIONS)),
+                )
+            )
+        ),
+    )
+
+
+@torch.no_grad()
+def evaluate_bf16_ab_variants(
+    model: MuseGlimmerBF16LoRACausalLM,
+    tokenizer: Any,
+    dataset: JointSelfReplayDataset,
+    *,
+    baseline_hnsar_path: str | Path,
+    variant_dirs: Mapping[str, str | Path],
+    budgets: Sequence[int] = DEFAULT_JOINT_BUDGETS,
+    max_samples_per_bucket: int = 8,
+    max_seq_len: int = 32768,
+    needle_seq_len: int = 16384,
+    needle_cases_per_type: int = 4,
+    needle_budgets: Sequence[int] = (8192, 4096),
+    kl_chunk_size: int = 512,
+    prefill_backend: PrefillBackend | None = None,
+) -> dict[str, Any]:
+    """Run apples-to-apples 4-way BF16 evaluation: Dense Teacher vs Phase-1 vs Variant A vs Variant B."""
+    dev = model.device
+    buckets: dict[str, list[SelfReplaySample]] = {}
+    for i in range(len(dataset)):
+        s = dataset[i]
+        b_label = "32k" if s.seq_len > 20000 else "16k"
+        buckets.setdefault(b_label, []).append(s)
+
+    def _pick_stratified(pool: list[SelfReplaySample], cap: int) -> list[SelfReplaySample]:
+        by_fam: dict[str, list[SelfReplaySample]] = {}
+        for s in pool:
+            by_fam.setdefault(s.family, []).append(s)
+        chosen: list[SelfReplaySample] = []
+        fams = sorted(by_fam.keys())
+        c = 0
+        while len(chosen) < min(cap, len(pool)):
+            progressed = False
+            for f in fams:
+                if c < len(by_fam[f]) and len(chosen) < cap:
+                    chosen.append(by_fam[f][c])
+                    progressed = True
+            if not progressed:
+                break
+            c += 1
+        return chosen
+
+    # Cache BF16 Dense Teacher hidden states per bucket once:
+    teacher_by_bucket: dict[str, list[tuple[SelfReplaySample, torch.Tensor, int]]] = {}
+    for b_label, pool in sorted(buckets.items()):
+        picked = _pick_stratified(pool, int(max_samples_per_bucket))
+        cached_list: list[tuple[SelfReplaySample, torch.Tensor, int]] = []
+        for samp in picked:
+            raw_ids = samp.input_ids[: int(max_seq_len)]
+            seq_len = int(raw_ids.shape[0])
+            ids_2d = raw_ids.to(device=dev, dtype=torch.long).unsqueeze(0)
+            with model.teacher_mode():
+                t_out, _ = model.forward_hidden_states(
+                    input_ids=ids_2d, use_cache=False, use_gradient_checkpointing=False
+                )
+            sup_start = max(0, min(samp.answer_start, seq_len - 16))
+            cached_list.append((samp, t_out[:, sup_start:, :].detach().cpu(), sup_start))
+            del t_out, ids_2d
+        teacher_by_bucket[b_label] = cached_list
+
+    # Build held-out needle cases & evaluate Dense Teacher once:
+    needle_cases = (
+        _build_heldout_needle_cases(
+            tokenizer,
+            target_tokens=int(needle_seq_len),
+            cases_per_type=int(needle_cases_per_type),
+        )
+        if int(needle_cases_per_type) > 0
+        else []
+    )
+    retrieval_results: dict[str, Any] = {}
+    if needle_cases:
+        t_hits, t_by_kind = 0, {}
+        t_case_recs = []
+        with model.teacher_mode():
+            for c in needle_cases:
+                gen_ids = _greedy_generate_with_cache(model, c["prompt_ids"], max_new_tokens=44)
+                pred = tokenizer.decode(gen_ids, skip_special_tokens=True)
+                ok = c["gold"].lower() in pred.lower()
+                t_hits += int(ok)
+                t_by_kind.setdefault(c["kind"], []).append(int(ok))
+                t_case_recs.append({"id": c["id"], "kind": c["kind"], "depth": c["depth"], "ok": ok})
+        retrieval_results["dense_teacher"] = {
+            "hits": t_hits,
+            "total": len(needle_cases),
+            "acc_pct": round(100.0 * t_hits / len(needle_cases), 2),
+            "by_kind_pct": {
+                k: round(100.0 * sum(v) / len(v), 2) for k, v in sorted(t_by_kind.items())
+            },
+            "cases": t_case_recs,
+        }
+        print(
+            f"[AB Eval][dense_teacher] heldout retrieval: {t_hits}/{len(needle_cases)} "
+            f"({retrieval_results['dense_teacher']['acc_pct']}%)",
+            flush=True,
+        )
+
+    def _eval_current_model_kl(lora_on: bool) -> dict[str, Any]:
+        kl_by_bucket: dict[str, Any] = {}
+        for b_label, cached_list in sorted(teacher_by_bucket.items()):
+            b_res: dict[str, Any] = {}
+            for b_cap in budgets:
+                kl_vals, top1_vals, cos_vals = [], [], []
+                fam_kls: dict[str, list[float]] = {}
+                for samp, t_sup_cpu, sup_start in cached_list:
+                    raw_ids = samp.input_ids[: int(max_seq_len)]
+                    seq_len = int(raw_ids.shape[0])
+                    eff_b = _resolve_active_budget_for_sample(seq_len, int(b_cap))
+                    ids_2d = raw_ids.to(device=dev, dtype=torch.long).unsqueeze(0)
+                    with model.student_mode(
+                        gradient_checkpointing=False,
+                        lora_enabled=lora_on,
+                        sparse_enabled=True,
+                        budget_cap=eff_b,
+                        prefill_backend=prefill_backend,
+                    ):
+                        s_out, _ = model.forward_hidden_states(
+                            input_ids=ids_2d, use_cache=False, use_gradient_checkpointing=False
+                        )
+                    kl, top1, cos_v = _compute_chunked_kl_and_top1_agreement(
+                        student_hidden=s_out[:, sup_start:, :],
+                        teacher_hidden=t_sup_cpu.to(device=dev),
+                        model=model,
+                        chunk_size=kl_chunk_size,
+                    )
+                    kl_vals.append(kl)
+                    top1_vals.append(top1)
+                    cos_vals.append(cos_v)
+                    fam_kls.setdefault(samp.family, []).append(kl)
+                    del s_out, ids_2d
+
+                ret_kls = fam_kls.get("uuid_multikey_retrieval", []) + fam_kls.get("multihop_variable_chain", [])
+                gen_kls = fam_kls.get("long_cot_math_code_reasoning", []) + fam_kls.get("diffuse_long_doc_aggregation", [])
+                b_res[str(int(b_cap))] = {
+                    "num_samples": len(kl_vals),
+                    "mean_softcapped_full_kl": round(sum(kl_vals) / max(1, len(kl_vals)), 6),
+                    "max_softcapped_full_kl": round(max(kl_vals) if kl_vals else 0.0, 6),
+                    "mean_top1_agreement_pct": round(sum(top1_vals) / max(1, len(top1_vals)), 3),
+                    "mean_hidden_cosine": round(sum(cos_vals) / max(1, len(cos_vals)), 6),
+                    "retrieval_mean_kl": round(sum(ret_kls) / max(1, len(ret_kls)), 6) if ret_kls else None,
+                    "reasoning_diffuse_mean_kl": round(sum(gen_kls) / max(1, len(gen_kls)), 6) if gen_kls else None,
+                    "by_family_kl": {
+                        f: round(sum(vs) / max(1, len(vs)), 6) for f, vs in sorted(fam_kls.items())
+                    },
+                }
+            kl_by_bucket[b_label] = b_res
+        return kl_by_bucket
+
+    def _eval_current_model_retrieval(tag: str, lora_on: bool) -> None:
+        if not needle_cases:
+            return
+        for nb_cap in needle_budgets:
+            hits, by_kind = 0, {}
+            case_recs = []
+            with model.student_mode(
+                gradient_checkpointing=False,
+                lora_enabled=lora_on,
+                sparse_enabled=True,
+                budget_cap=int(nb_cap),
+                prefill_backend=prefill_backend,
+            ):
+                for c in needle_cases:
+                    gen_ids = _greedy_generate_with_cache(model, c["prompt_ids"], max_new_tokens=44)
+                    pred = tokenizer.decode(gen_ids, skip_special_tokens=True)
+                    ok = c["gold"].lower() in pred.lower()
+                    hits += int(ok)
+                    by_kind.setdefault(c["kind"], []).append(int(ok))
+                    case_recs.append({"id": c["id"], "kind": c["kind"], "depth": c["depth"], "ok": ok})
+            r_key = f"{tag}_b{int(nb_cap)}"
+            retrieval_results[r_key] = {
+                "budget": int(nb_cap),
+                "hits": hits,
+                "total": len(needle_cases),
+                "acc_pct": round(100.0 * hits / len(needle_cases), 2),
+                "by_kind_pct": {
+                    k: round(100.0 * sum(v) / len(v), 2) for k, v in sorted(by_kind.items())
+                },
+                "cases": case_recs,
+            }
+            print(
+                f"[AB Eval][{r_key}] heldout retrieval: {hits}/{len(needle_cases)} "
+                f"({retrieval_results[r_key]['acc_pct']}%) | by_kind={retrieval_results[r_key]['by_kind_pct']}",
+                flush=True,
+            )
+
+    kl_results: dict[str, Any] = {}
+    # 1. Phase-1 H-NSAR-only baseline:
+    model.install_hnsar(
+        hnsar_config=HNSARConfig(
+            budget_cap=8192,
+            fusion_mode="online_lse",
+            prefill_backend=prefill_backend or ("flashinfer_bsr" if dev.type == "cuda" else "reference"),
+            fine16_budget_threshold=8192,
+        ),
+        checkpoint_path=baseline_hnsar_path,
+        activate=False,
+    )
+    kl_results["phase1_hnsar_only"] = _eval_current_model_kl(lora_on=False)
+    _eval_current_model_retrieval("phase1_hnsar_only", lora_on=False)
+
+    # 2. Each trained Phase-2 variant (variant_qkvo, variant_qk_only):
+    variant_meta: dict[str, Any] = {}
+    for v_name, v_dir in variant_dirs.items():
+        v_root = Path(v_dir)
+        v_lora = v_root / "global_nope_lora_bf16.safetensors"
+        v_hnsar = v_root / "hnsar_joint_routers_bf16.safetensors"
+        l_cfg = _load_lora_config_from_safetensors(v_lora)
+        model.inject_global_nope_lora(l_cfg, enabled=False)
+        assert model.lora_manager is not None
+        model.lora_manager.load_safetensors(v_lora)
+        model.install_hnsar(
+            hnsar_config=HNSARConfig(
+                budget_cap=8192,
+                fusion_mode="online_lse",
+                prefill_backend=prefill_backend or ("flashinfer_bsr" if dev.type == "cuda" else "reference"),
+                fine16_budget_threshold=8192,
+            ),
+            checkpoint_path=v_hnsar,
+            activate=False,
+        )
+        variant_meta[v_name] = {
+            "target_projections": list(l_cfg.target_projections),
+            "lora_parameters": model.lora_manager.num_parameters(),
+            "rank": l_cfg.rank,
+            "alpha": l_cfg.alpha,
+        }
+        kl_results[v_name] = _eval_current_model_kl(lora_on=True)
+        _eval_current_model_retrieval(v_name, lora_on=True)
+
+    return {
+        "schema_version": "1.0",
+        "needle_seq_len": int(needle_seq_len),
+        "needle_case_count": len(needle_cases),
+        "variants_meta": variant_meta,
+        "kl_by_variant_and_bucket": kl_results,
+        "heldout_needle_retrieval": retrieval_results,
+    }
+
+
 def _parse_int_csv(raw: str) -> tuple[int, ...]:
     return tuple(int(x.strip()) for x in raw.split(",") if x.strip())
 
@@ -2570,6 +2960,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ev.add_argument("--attn-impl", type=str, default="sdpa")
     p_ev.add_argument("--prefill-backend", type=str, default="auto")
     p_ev.add_argument("--metrics-out", type=str, default="")
+
+    p_ab = sub.add_parser(
+        "ab-eval",
+        help="4-way BF16 A/B evaluation: Dense Teacher vs Phase-1 H-NSAR vs Variant A (QKV/O) vs Variant B (QK-only).",
+    )
+    p_ab.add_argument("--model-path", type=str, default=DEFAULT_BF16_MODEL_PATH)
+    p_ab.add_argument("--replay-manifest", type=str, required=True)
+    p_ab.add_argument(
+        "--baseline-hnsar-path", type=str, default=str(DEFAULT_BUNDLED_HNSAR_SAFETENSORS)
+    )
+    p_ab.add_argument("--qkvo-dir", type=str, required=True)
+    p_ab.add_argument("--qk-only-dir", type=str, required=True)
+    p_ab.add_argument("--budgets", type=str, default="16384,8192,4096")
+    p_ab.add_argument("--max-samples-per-bucket", type=int, default=8)
+    p_ab.add_argument("--max-seq-len", type=int, default=32768)
+    p_ab.add_argument("--needle-seq-len", type=int, default=16384)
+    p_ab.add_argument("--needle-cases-per-type", type=int, default=4)
+    p_ab.add_argument("--needle-budgets", type=str, default="8192,4096")
+    p_ab.add_argument("--attn-impl", type=str, default="sdpa")
+    p_ab.add_argument("--prefill-backend", type=str, default="auto")
+    p_ab.add_argument("--metrics-out", type=str, default="")
 
     args = parser.parse_args(argv)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -2683,6 +3094,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_seq_len=int(args.max_seq_len),
             prefill_backend=eval_backend,
             baseline_hnsar_path=args.baseline_hnsar_path or None,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+        if args.metrics_out:
+            _atomic_write_text(
+                json.dumps(res, indent=2) + "\n", Path(args.metrics_out)
+            )
+        return 0
+
+    if args.command == "ab-eval":
+        tokenizer = load_tokenizer(args.model_path)
+        dataset = JointSelfReplayDataset.from_manifest(args.replay_manifest)
+        model = MuseGlimmerBF16LoRACausalLM.from_pretrained(
+            checkpoint_dir=args.model_path,
+            device=dev,
+            attn_implementation=args.attn_impl,
+        )
+        eval_backend: PrefillBackend = (
+            ("flashinfer_bsr" if dev.type == "cuda" else "reference")
+            if args.prefill_backend == "auto"
+            else args.prefill_backend  # type: ignore[assignment]
+        )
+        res = evaluate_bf16_ab_variants(
+            model=model,
+            tokenizer=tokenizer,
+            dataset=dataset,
+            baseline_hnsar_path=args.baseline_hnsar_path,
+            variant_dirs={
+                "variant_qkvo": args.qkvo_dir,
+                "variant_qk_only": args.qk_only_dir,
+            },
+            budgets=_parse_int_csv(args.budgets),
+            max_samples_per_bucket=int(args.max_samples_per_bucket),
+            max_seq_len=int(args.max_seq_len),
+            needle_seq_len=int(args.needle_seq_len),
+            needle_cases_per_type=int(args.needle_cases_per_type),
+            needle_budgets=_parse_int_csv(args.needle_budgets),
+            prefill_backend=eval_backend,
         )
         print(json.dumps(res, indent=2), flush=True)
         if args.metrics_out:

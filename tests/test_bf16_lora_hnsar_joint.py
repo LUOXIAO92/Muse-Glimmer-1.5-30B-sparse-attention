@@ -878,6 +878,115 @@ class TestBF16LoRAHNSARJoint(unittest.TestCase):
                         f"Forbidden personal/workstation token [{label}] found in {fname}",
                     )
 
+    def test_08_qk_only_variant_freezing_export_and_vllm_serving_parity(self) -> None:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        cfg = make_tiny_muse_glimmer_text_config(
+            num_hidden_layers=8,
+            hidden_size=256,
+            intermediate_size=512,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=32,
+            vocab_size=512,
+            sliding_window=64,
+            attn_implementation="sdpa",
+        )
+        qk_cfg = GlobalNoPELoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_projections=("q_proj", "k_proj"),
+        )
+        hnsar_cfg = HNSARConfig(
+            hidden_size=cfg.hidden_size,
+            num_qo_heads=cfg.num_attention_heads,
+            num_kv_heads=cfg.num_key_value_heads,
+            head_dim=cfg.head_dim,
+            gate_dim=16,
+            base_block_size=64,
+            budget_cap=64,
+            fusion_mode="online_lse",
+            prefill_backend="reference",
+            enable_router_ste=True,
+        )
+        model = MuseGlimmerBF16LoRACausalLM.from_config(
+            cfg,
+            device=dev,
+            dtype=torch.bfloat16,
+            seed=202626,
+            lm_head_chunk_size=32,
+            mlp_token_chunk=64,
+            lora_config=qk_cfg,
+            hnsar_config=hnsar_cfg,
+        )
+        for l_glob in model.global_nope_layers:
+            base_attn = model._dense_global_attentions[l_glob]
+            self.assertIsInstance(base_attn.q_proj, GlobalNoPELoRALinear)
+            self.assertIsInstance(base_attn.k_proj, GlobalNoPELoRALinear)
+            self.assertNotIsInstance(base_attn.v_proj, GlobalNoPELoRALinear)
+            self.assertNotIsInstance(base_attn.o_proj, GlobalNoPELoRALinear)
+            self.assertFalse(base_attn.v_proj.weight.requires_grad)
+            self.assertFalse(base_attn.o_proj.weight.requires_grad)
+
+        # Analytical 30B QK-only LoRA parameter count:
+        full_30b_qk_params = 13 * 16 * ((6656 + 4096) + (6656 + 256))
+        self.assertEqual(full_30b_qk_params, 3_674_112)
+
+        torch.manual_seed(321)
+        ids = torch.randint(4, cfg.vocab_size, (1, 192), device=dev)
+        ds = JointSelfReplayDataset.from_sequences([ids[0].cpu()])
+        trainer = BF16JointLoRAHNSARTrainer(
+            model,
+            JointTrainConfig(
+                num_steps=2,
+                budgets=(64,),
+                lora_lr=5e-3,
+                attngate_lr=5e-3,
+                hnsar_lr=5e-3,
+                max_seq_len=192,
+                max_kl_tokens=192,
+                max_layer_align_tokens=128,
+                max_router_qblocks=3,
+                kl_chunk_size=32,
+                mlp_token_chunk=64,
+                gradient_checkpointing=True,
+                prefill_backend="reference",
+            ),
+        )
+        trainer.train_step([ds[0]], step_idx=0, active_budget=64)
+        model.assert_base_weights_frozen()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            exp = export_joint_bf16_checkpoints(model, Path(tmpdir) / "variant_qk_only")
+            lora_p = Path(exp["lora_path"])
+            with safe_open(str(lora_p), framework="pt", device="cpu") as sf:
+                keys = sorted(sf.keys())
+                self.assertEqual(len(keys), 2 * 2 * 2)  # 2 layers * {q,k} * {A,B}
+                self.assertTrue(all(".v_proj." not in k and ".o_proj." not in k for k in keys))
+            pack = load_global_nope_lora_serving_pack(
+                lora_p, device=dev, dtype=torch.bfloat16, tp_size=1, tp_rank=0
+            )
+            l3 = pack.get_layer(3)
+            assert l3 is not None
+            self.assertIsNotNone(l3.q_a)
+            self.assertIsNotNone(l3.k_a)
+            self.assertIsNone(l3.v_a)
+            self.assertIsNone(l3.o_a)
+            h_in = torch.randn((8, cfg.hidden_size), device=dev, dtype=torch.bfloat16)
+            v_base = torch.randn((8, cfg.num_key_value_heads * cfg.head_dim), device=dev, dtype=torch.bfloat16)
+            o_base = torch.randn((8, cfg.hidden_size), device=dev, dtype=torch.bfloat16)
+            _, _, v_out = l3.apply_qkv(
+                h_in,
+                torch.zeros((8, cfg.num_attention_heads * cfg.head_dim), device=dev, dtype=torch.bfloat16),
+                torch.zeros_like(v_base),
+                v_base,
+            )
+            o_out = l3.apply_o(
+                torch.randn((8, cfg.num_attention_heads * cfg.head_dim), device=dev, dtype=torch.bfloat16),
+                o_base,
+            )
+            self.assertTrue(torch.equal(v_out, v_base))
+            self.assertTrue(torch.equal(o_out, o_base))
+
 
 if __name__ == "__main__":
     unittest.main()
