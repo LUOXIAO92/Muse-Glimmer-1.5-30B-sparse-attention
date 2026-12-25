@@ -6,6 +6,7 @@
 
 High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline**, bundled `12.01 MiB` `BF16` `H-NSAR` routers (`6,287,840` parameters across the **13 Global NoPE `32Q:2KV` layers**), and **one-click full Vision + Text multimodal OpenAI-compatible `vLLM` Docker serving** (`LANGUAGE_MODEL_ONLY=0` default) for Meta's **`Muse-Glimmer-1.5-30B-NVFP4`**.
 
+- **Phase-2B Ultra-Low-Budget RULER (`512–32k`), 6-Variant Ablations, SVD Spectrum, & Official Model Card Report**: [`reports/phase2_ruler_tuning_and_modelcard_report.md`](reports/phase2_ruler_tuning_and_modelcard_report.md) ([`results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json`](results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json))
 - **Live Multimodal Head-to-Head & `2k–256k` `FULL CUDAGraph` Speed Report**: [`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md) ([`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json))
 - **Full Quantitative Tables & 15-Variable Serving Config Reference**: [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
 - **Full Research, Ablations, & Systems Report**: [`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
@@ -17,9 +18,10 @@ High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline*
 
 - **Targeted Hybrid Sparsity (`13` Global NoPE Layers Only)**: Leaves all **39 `sliding_attention` (`window = 2048`, RoPE)** layers 100% untouched (`78.0 MiB` fixed BF16 KV footprint at any context length) and compresses only the **13 Global NoPE (`rope_theta = 0`, `32Q:2KV` `16:1` GQA, `head_dim = 128`, `qk_norm = 3.87`, `output_gate_proj`)** layers (`3, 7, 11, ..., 51`).
 - **One-Click Multimodal `vLLM` OpenAI Server with Zero-Copy Triton Prefill & Fused `FULL CUDAGraph` Sparse Decode (`docker compose up -d`, `LANGUAGE_MODEL_ONLY=0` Default)**: Native `vllm.general_plugins` integration (`muse_sparse`) pairing a **zero-copy Triton paged block-sparse Flash-Prefill + `O(chunk)` summary pipeline** (**`29.1–30.4 s` `256k` cold TTFT, `2.23×–2.33×` faster than `Full Attention NVFP4`'s `67.7 s`**) with **all 52 layers (including all 13 Global NoPE sparse layers) captured inside `vLLM V1` `FULL` CUDA Graphs** via `<= 5` fused `Block64`-cached active-range radix top-k Triton kernels (`block_size = 16`, streaming `MXFP8` + `W4A16_NVFP4` vision-tower dequantization to `BF16` for full Vision + Text serving, zero-tax short-context decode at **`65.2–65.8 tok/s`** at `2k`, scaling to **`60.7–63.1 tok/s` at `256k` (`+8.0%–12.3%` faster than `Full Attention NVFP4`)**, and batched decode up to **`434.6 tok/s` (`c=8`)** / **`248.9 tok/s` at `96k c=4` (`+17.0%`)**) exposing `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`. Set `LANGUAGE_MODEL_ONLY=1` for optional text-only mode.
-- **Dual-Mode Serving Architecture (Bundled Out-of-the-Box)**:
+- **Multi-Mode Serving Architecture (Bundled Out-of-the-Box)**:
   1. **`H-NSAR` (`MUSE_SPARSE_MODE=hnsar`, Default)**: Learned sparse router + coarse-summary merge with `6,287,840` self-replay-aligned parameters (`0.0206%` of the frozen `30.5B` backbone, bundled in zero-pickle `BF16` format at [`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)).
-  2. **`Quest-Calibrated` (`MUSE_SPARSE_MODE=quest_calibrated`)**: Router-free head-calibrated NoPE Gate-Weighted `Quest/LServe P=16` + `XAttention B=64` mode (`832` static head weights, `0` neural router layers; [`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)), alongside zero-parameter **`Quest-Free`** (`MUSE_SPARSE_MODE=quest_free`).
+  2. **`H-NSAR + Pure QK LoRA` (`MUSE_SPARSE_MODE=hnsar_lora`, Phase-2B Champion)**: One-click self-replay-aligned **Pure `QK-Only` LoRA (`r=32`, `v_proj/o_proj` 100% frozen)** + `H-NSAR` routers (`13,636,064` params / `26.03 MiB` total, auto-bundled at [`weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors`](weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors) and [`weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors`](weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors)) pushing `128k` RULER to **`100.0% @ 32k` / `88.9% @ 16k` / `78.1% @ 8k` / `55.4% @ 2k`** while beating `Full Attention BF16` on **`ScreenSpot-Pro @ 2k` (`+2.08 pp`)** and **`MMMU Pro @ 2k` (`+1.68 pp`)**.
+  3. **`Quest-Calibrated` (`MUSE_SPARSE_MODE=quest_calibrated`)**: Router-free head-calibrated NoPE Gate-Weighted `Quest/LServe P=16` + `XAttention B=64` mode (`832` static head weights, `0` neural router layers; [`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)), alongside zero-parameter **`Quest-Free`** (`MUSE_SPARSE_MODE=quest_free`).
 
 ---
 
@@ -75,6 +77,19 @@ High-efficiency sparse-attention runtime, **100% self-replay alignment pipeline*
 - **Live `1,048,576` (`1M`) Tokens in `19.97 GiB` on a Single 32 GB GPU**: Allocating all 13 Global `NVFP4` paged KV sessions at `1,048,576` tokens alongside the loaded 52-layer `30.5B` backbone consumes **`19.97 GiB` resident VRAM (`20.53 GiB` peak decode)** — leaving **`12.0 GiB` headroom** below a `32.0 GiB` single-GPU ceiling while compressing Global KV traffic by **`910×` (`4,096`) to `1,820×` (`2,048`)** (`2.43 ms` 13-layer `CUDAGraph` decode with `Quest-Calibrated @ 2,048`, `1.32×` faster than Dense `NVFP4`!).
 - **Full Scaling & Latency Tables (`32k → 1M`)**: See Section 2 of [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md).
 
+### 2.4 Phase-2B Ultra-Low-Budget RULER (`512 → 32k`), 13-Layer SVD Spectrum, & Official Model Card Benchmarks
+
+![Phase-2B Ultra-Low-Budget RULER, 13-Layer LoRA SVD Spectrum, and Official Model Card Head-to-Head](assets/phase2_ruler_2k_32k_and_modelcard.png)
+
+- **`Pure QK-Only LoRA (r=32)` Beats All Tested Variants on `128k` Extrapolation (`512 → 32,768` Budgets)**: Trained on `1.57M` tokens of `100%` native `BF16` self-replay (`16k–64k`, zero external data) with an ultra-low-budget curriculum (`8k → 1k`), **`phase2b_pure_qk_r32_ultralow`** leads every variant in 4-horizon `@ 8,192` average (**`89.91%`: `100% / 100% / 81.5% / 78.1%`**), leads at extreme `@ 1,024` (**`42.89%`** vs. `30.48%` baseline `H-NSAR`, lowest `32k` KL `0.0755`), and strictly dominates `128k` RULER across `2k → 32k` (**`55.4% / 61.9% / 78.1% / 88.9% / 100.0%`**, `+6.5 to +16.9 pp` over baselines).
+- **Why Freezing `v_proj / o_proj` Outperforms Asymmetric `QK32+VO4` & Saturates Spectral Energy at `r=32`**: In matched-seed ablations, keeping `v_proj/o_proj` `100%` frozen forces all optimization into pure `Q/K` addressing (`+10.4 pp` over `Asym QK32+VO4` at `128k @ 8k`). 13-layer SVD analysis confirms stable rank saturates by `r=24–32` (`k_proj: 2.94 → 3.25 → 3.27`, `q_proj: 2.16 → 2.08 → 2.10`) with power-law decay (`p ≈ 0.69–0.74`) capturing `~87.2%` of full-rank `k_proj` spectral energy at `r=32`.
+- **Direct Official `Muse Glimmer 1.5` Model Card Long-Context & Multimodal Head-to-Head (`1.8B ViT-G/14` Intact)**:
+  - **`MLCR (AA)` (`94.4k` avg prompt tokens, Published `23.3%`)**: `Full Attention BF16` `78.57%` vs. Champion **`67.86%` (`86.4%` retention)** at **`@ 8,192` (`11.5×`)** with **zero additional drop down to `@ 4,096` (`23.0×`, `67.86%`)**.
+  - **`ScreenSpot-Pro (Original)` (`4.3k` visual+text tokens, Published `72.6%`)**: Exact parity at **`@ 8,192` (`62.50%` vs. `Full 62.50%`)** and **`+2.08 pp` ABOVE Full Attention at `100%` sparse-active `@ 2,048` (`64.58%`)**.
+  - **`MMMU Pro` (`30/30` subjects × `standard_10` + `vision`, Published `80.0%`)**: `Full Attention BF16` `61.66%` vs. Champion `58.34%` at `@ 8,192` (exact `60.0%` `vision` parity) and **`63.34%` (`+1.68 pp` ABOVE Full Attention, `vision 66.67%`)** at **`@ 2,048`**.
+  - **`Chartography (Original)` (public split, no Python tool, Published `29.8%`)**: Exact parity (`0/2`) across `Full`, `@ 8,192`, and `@ 2,048`.
+- **Complete 6-Variant Hyperparameter Matrix, SVD Tables, & Model Card Breakdowns**: See [`reports/phase2_ruler_tuning_and_modelcard_report.md`](reports/phase2_ruler_tuning_and_modelcard_report.md) and Section 5 of [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md).
+
 ---
 
 ## 3. Quickstart: One-Click `vLLM` Docker Serving
@@ -123,7 +138,15 @@ Pass any preset inline to `docker compose up -d` or set variables in `.env` (ful
   MAX_MODEL_LEN=65536 \
   docker compose up -d
   ```
-- **Preset B — Balanced Aggressive Long-Context Serving (`4,096`, `32×–114×` KV Compression)**:
+- **Preset B — Phase-2B Champion Joint Pure `QK-Only` LoRA (`r=32`) + `H-NSAR` (Best `128k` & Extreme-Budget Accuracy)**:
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=hnsar_lora \
+  MUSE_SPARSE_BUDGET=8192 \
+  MAX_MODEL_LEN=131072 \
+  docker compose up -d
+  ```
+- **Preset C — Balanced Aggressive Long-Context Serving (`4,096`, `32×–114×` KV Compression)**:
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_MODE=hnsar \
@@ -131,7 +154,7 @@ Pass any preset inline to `docker compose up -d` or set variables in `.env` (ful
   MAX_MODEL_LEN=131072 \
   docker compose up -d
   ```
-- **Preset C — Extreme Bandwidth Knee (`2,048` or `top_1pct`, Router-Free `Quest-Calibrated`)**:
+- **Preset D — Extreme Bandwidth Knee (`2,048` or `top_1pct`, Router-Free `Quest-Calibrated`)**:
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_MODE=quest_calibrated \
@@ -139,14 +162,14 @@ Pass any preset inline to `docker compose up -d` or set variables in `.env` (ful
   MAX_MODEL_LEN=131072 \
   docker compose up -d
   ```
-- **Preset D — Unmodified Dense `vLLM` Baseline (A/B Comparison Toggle)**:
+- **Preset E — Unmodified Dense `vLLM` Baseline (A/B Comparison Toggle)**:
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_ENABLE=0 \
   docker compose up -d
   ```
 
-Key controls: `MUSE_SPARSE_MODE` (`hnsar`, `quest_calibrated`, `quest_free`), `MUSE_SPARSE_BUDGET` (`16384`, `8192`, `4096`, `2048`, `top_2pct`, `top_1pct`), `MUSE_SPARSE_ENABLE` (`1` or `0`), `LANGUAGE_MODEL_ONLY` (`0` default for full Vision + Text multimodal serving; `1` for optional text-only), `LIMIT_MM_PER_PROMPT` (default `{"image":8,"video":0}`), `MAX_MODEL_LEN` (default `65536`), `GPU_MEMORY_UTILIZATION` (default `0.88`), and `PORT` (default `8000`). See [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) for all 15 environment variables.
+Key controls: `MUSE_SPARSE_MODE` (`hnsar`, `hnsar_lora`, `quest_calibrated`, `quest_free`), `MUSE_SPARSE_BUDGET` (`16384`, `8192`, `4096`, `2048`, `1024`, `top_2pct`, `top_1pct`), `MUSE_SPARSE_ENABLE` (`1` or `0`), `MUSE_SPARSE_LORA_PATH` (auto-bundled for `hnsar_lora`), `LANGUAGE_MODEL_ONLY` (`0` default for full Vision + Text multimodal serving; `1` for optional text-only), `LIMIT_MM_PER_PROMPT` (default `{"image":8,"video":0}`), `MAX_MODEL_LEN` (default `65536`), `GPU_MEMORY_UTILIZATION` (default `0.88`), and `PORT` (default `8000`). See [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) for the complete environment variable specification.
 
 ---
 
@@ -252,16 +275,20 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 │   ├── run_vllm_docker.sh                 # Helper CLI (up / build / down / logs / status / verify)
 │   └── verify_openai_api.py               # Zero-dependency /health, /v1/models, chat, needle, & multimodal verifier
 ├── weights/
-│   ├── hnsar_stage3_routers_bf16.safetensors  # Bundled 12.01 MiB BF16 H-NSAR routers (6.29M params)
-│   └── router_manifest.json               # SHA-256 checksum and router hyper-parameter manifest
+│   ├── hnsar_stage3_routers_bf16.safetensors                # Bundled 12.01 MiB BF16 H-NSAR routers (6.29M params)
+│   ├── hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors   # Phase-2B Champion BF16 H-NSAR routers (6.29M params)
+│   ├── global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors # Phase-2B Pure QK-Only LoRA r=32 (7.35M params)
+│   ├── phase2b_joint_manifest.json                          # Phase-2B SHA-256 & hyperparameter manifest
+│   └── router_manifest.json                                 # Phase-1 router checksum & hyperparameter manifest
 ├── configs/
 │   ├── calibrated_qhead_weights.json      # 832 self-replay-calibrated Quest-Calibrated Q-head weights & offsets
 │   └── selected_architecture_spec.json    # Complete H-NSAR & Quest-Calibrated architectural specification
 ├── src/muse_sparse/                       # vLLM V1 paged plugin, multimodal vision dequant, H-NSAR & Quest kernels
-├── results/                               # Quantitative head-to-head, streaming speed, Pareto, & scaling JSONs
+├── results/                               # Quantitative head-to-head, Phase-2B RULER/ModelCard, Pareto, & scaling JSONs
 ├── reports/
+│   ├── phase2_ruler_tuning_and_modelcard_report.md # Phase-2B 512-32k RULER, 6-variant matrix, SVD, & Model Card report
 │   ├── head_to_head_benchmarks.md         # Live multimodal 11-suite head-to-head & 2k-256k FULL CUDAGraph report
-│   ├── benchmarks_and_configuration.md    # Complete numerical Pareto/scaling tables & 15 env var specs
+│   ├── benchmarks_and_configuration.md    # Complete numerical Pareto/scaling/Phase-2B tables & env var specs
 │   └── final_sparse_attention_report.md   # Full research survey, ablations, & technical report
 └── tests/                                 # Read-only unit, parity, Docker-asset, & zero-leak hygiene tests
 ```

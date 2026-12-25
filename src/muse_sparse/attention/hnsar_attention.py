@@ -91,6 +91,15 @@ _COMPILED_FLEX_ATTENTION: Callable[..., Any] | None = None
 def _get_compiled_flex_attention() -> Callable[..., Any]:
     global _COMPILED_FLEX_ATTENTION
     if _COMPILED_FLEX_ATTENTION is None:
+        try:
+            torch._dynamo.config.cache_size_limit = max(
+                64, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+            )
+            torch._dynamo.config.recompile_limit = max(
+                64, int(getattr(torch._dynamo.config, "recompile_limit", 8))
+            )
+        except Exception:  # noqa: BLE001
+            pass
         _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention, dynamic=False)
     return _COMPILED_FLEX_ATTENTION
 
@@ -198,6 +207,7 @@ class HNSARConfig:
     decode_granularity: DecodeGranularity = "auto"
     fine16_budget_threshold: int = 4096
     fine16_candidate_multiplier: int = 2
+    page_continuity_alpha: float = 0.0
 
     # Zero-forward-bias Straight-Through Estimator coupling AttnGate to end-to-end Stage-2/3 loss:
     enable_router_ste: bool = True
@@ -471,6 +481,40 @@ def _masked_zscore_last_dim(
     return torch.where(
         valid_mask, diff / std, torch.full_like(safe_x, float("-inf"))
     )
+
+
+def apply_page_continuity_propagation(
+    hybrid_scores: torch.Tensor,
+    valid_mask: torch.Tensor,
+    alpha: float,
+) -> torch.Tensor:
+    """Causal neighborhood continuity propagation on z-scored Quest+AttnGate page scores.
+
+    Strictly preserves the active ``<= B_eff`` token budget while preventing 16-token page
+    boundaries from splitting multi-token needles (e.g., 36-char UUIDs), variable chains,
+    or answer spans. Only strictly positive retrieval peaks propagate: right +1 (``alpha``),
+    right +2 (``alpha**2``), and left -1 (``0.5 * alpha``).
+    """
+    a = float(alpha)
+    if a <= 0.0 or hybrid_scores.shape[-1] <= 1:
+        return hybrid_scores
+    pos = torch.where(
+        valid_mask & (hybrid_scores > 0.0),
+        hybrid_scores,
+        torch.zeros_like(hybrid_scores),
+    )
+    out = hybrid_scores
+    r1 = F.pad(pos[..., :-1], (1, 0), value=0.0)
+    has_r1 = F.pad(valid_mask[..., :-1], (1, 0), value=False) & (r1 > 0.0)
+    out = torch.where(has_r1, torch.maximum(out, a * r1), out)
+    if hybrid_scores.shape[-1] > 2:
+        r2 = F.pad(pos[..., :-2], (2, 0), value=0.0)
+        has_r2 = F.pad(valid_mask[..., :-2], (2, 0), value=False) & (r2 > 0.0)
+        out = torch.where(has_r2, torch.maximum(out, (a * a) * r2), out)
+    l1 = F.pad(pos[..., 1:], (0, 1), value=0.0)
+    has_l1 = F.pad(valid_mask[..., 1:], (0, 1), value=False) & (l1 > 0.0)
+    out = torch.where(has_l1, torch.maximum(out, (0.5 * a) * l1), out)
+    return torch.where(valid_mask, out, torch.full_like(out, float("-inf")))
 
 
 class SeerAttentionRAttnGate(nn.Module):
@@ -3166,6 +3210,12 @@ class HNSARCore(nn.Module):
                         z_quest + 0.35 * z_ag,
                         torch.full_like(quest_page_scores, float("-inf")),
                     )
+                    if float(self.config.page_continuity_alpha) > 0.0:
+                        hybrid_scores = apply_page_continuity_propagation(
+                            hybrid_scores,
+                            non_anc_full,
+                            float(self.config.page_continuity_alpha),
+                        )
                     top_dyn = torch.topk(hybrid_scores, k=k_dyn_take, dim=-1)
                     dyn_pages_bg = top_dyn.indices.long()
                     dyn_scores_bg = torch.where(

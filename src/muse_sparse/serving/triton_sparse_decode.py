@@ -833,6 +833,7 @@ def _triton_active_range_zscore_and_topk_kernel(
     max_blk64,
     IS_HNSAR: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    PAGE_CONT_ALPHA: tl.constexpr,
 ):
     """Single-CTA exact z-score + active-range 4-pass IEEE-754 radix top-k + rem64 count (`0` sync!).
 
@@ -962,6 +963,38 @@ def _triton_active_range_zscore_and_topk_kernel(
                     qv = tl.load(quest_buf_ptr + q_base + p, mask=m, other=mean_q)
                     av = tl.load(ag_buf_ptr + a_base + (p >> 2), mask=m, other=mean_a)
                     hyb = (qv - mean_q) * inv_std_q + 0.35 * (av - mean_a) * inv_std_a
+                    if PAGE_CONT_ALPHA > 0.0:
+                        pm1 = p - 1
+                        mm1 = m & (pm1 >= cand_start)
+                        qv_m1 = tl.load(quest_buf_ptr + q_base + pm1, mask=mm1, other=mean_q)
+                        av_m1 = tl.load(ag_buf_ptr + a_base + (pm1 >> 2), mask=mm1, other=mean_a)
+                        hyb_m1 = (qv_m1 - mean_q) * inv_std_q + 0.35 * (av_m1 - mean_a) * inv_std_a
+                        hyb = tl.maximum(
+                            hyb,
+                            tl.where(mm1 & (hyb_m1 > 0.0), PAGE_CONT_ALPHA * hyb_m1, -1.0e9),
+                        )
+                        pm2 = p - 2
+                        mm2 = m & (pm2 >= cand_start)
+                        qv_m2 = tl.load(quest_buf_ptr + q_base + pm2, mask=mm2, other=mean_q)
+                        av_m2 = tl.load(ag_buf_ptr + a_base + (pm2 >> 2), mask=mm2, other=mean_a)
+                        hyb_m2 = (qv_m2 - mean_q) * inv_std_q + 0.35 * (av_m2 - mean_a) * inv_std_a
+                        hyb = tl.maximum(
+                            hyb,
+                            tl.where(
+                                mm2 & (hyb_m2 > 0.0),
+                                (PAGE_CONT_ALPHA * PAGE_CONT_ALPHA) * hyb_m2,
+                                -1.0e9,
+                            ),
+                        )
+                        pp1 = p + 1
+                        mp1 = m & (pp1 < cand_end)
+                        qv_p1 = tl.load(quest_buf_ptr + q_base + pp1, mask=mp1, other=mean_q)
+                        av_p1 = tl.load(ag_buf_ptr + a_base + (pp1 >> 2), mask=mp1, other=mean_a)
+                        hyb_p1 = (qv_p1 - mean_q) * inv_std_q + 0.35 * (av_p1 - mean_a) * inv_std_a
+                        hyb = tl.maximum(
+                            hyb,
+                            tl.where(mp1 & (hyb_p1 > 0.0), (0.5 * PAGE_CONT_ALPHA) * hyb_p1, -1.0e9),
+                        )
                     tl.store(final_scores_ptr + q_base + p, hyb, mask=m)
                     bits = hyb.to(tl.uint32, bitcast=True)
                     ord_u = bits ^ tl.where(
@@ -1665,6 +1698,7 @@ def run_triton_cudagraph_sparse_decode(
     w_head_32: torch.Tensor,
     delta_lh_32: torch.Tensor,
     hnsar_pack: dict[str, Any] | None = None,
+    page_continuity_alpha: float = 0.0,
 ) -> None:
     """Execute 100% host-sync-free static-shape sparse (and dense-unified) decode into ``output``."""
     bsz = int(query.shape[0])
@@ -1906,6 +1940,7 @@ def run_triton_cudagraph_sparse_decode(
         scratch.max_blk64,
         IS_HNSAR=is_hnsar,
         BLOCK_R=2048,
+        PAGE_CONT_ALPHA=float(page_continuity_alpha) if is_hnsar else 0.0,
         num_warps=8,
     )
 

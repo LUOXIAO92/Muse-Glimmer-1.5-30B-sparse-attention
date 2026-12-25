@@ -39,6 +39,8 @@ from typing import Any, Literal
 from ..runtime.env import (
     DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON,
     DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
+    DEFAULT_BUNDLED_PHASE2B_HNSAR_SAFETENSORS,
+    DEFAULT_BUNDLED_PHASE2B_LORA_SAFETENSORS,
     GLOBAL_NOPE_LAYER_INDICES,
     ensure_runtime_path,
 )
@@ -61,6 +63,7 @@ from ..attention.hnsar_attention import (
     HNSARConfig,
     HNSARCore,
     _masked_zscore_last_dim,
+    apply_page_continuity_propagation,
     compute_hnsar_budget_plan,
 )
 from ..replay.train_stage12_hnsar import load_hnsar_router_checkpoint
@@ -86,8 +89,23 @@ SUPPORTED_SPARSE_MODES: tuple[SparseServingMode, ...] = (
 )
 GLOBAL_NOPE_LAYER_SET: frozenset[int] = frozenset(GLOBAL_NOPE_LAYER_INDICES)
 
+_PHASE2B_LORA_MODE_ALIASES: frozenset[str] = frozenset(
+    {
+        "hnsar_lora",
+        "hnsar_qk_lora",
+        "joint_lora_hnsar",
+        "phase2b",
+        "phase2b_pure_qk",
+    }
+)
+
 _MODE_ALIASES: dict[str, SparseServingMode] = {
     "hnsar": "hnsar",
+    "hnsar_lora": "hnsar",
+    "hnsar_qk_lora": "hnsar",
+    "joint_lora_hnsar": "hnsar",
+    "phase2b": "hnsar",
+    "phase2b_pure_qk": "hnsar",
     "stage3_hnsar": "hnsar",
     "tier2_hnsar": "hnsar",
     "quest_calibrated": "quest_calibrated",
@@ -335,6 +353,7 @@ class SparseServingConfig:
     fractional_min_budget: int = 2048
     fractional_hard_cap: int = 16384
     fine16_budget_threshold: int = 8192
+    page_continuity_alpha: float = 0.0
     weights_path: Path = DEFAULT_BUNDLED_HNSAR_SAFETENSORS
     calibrated_json_path: Path = DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON
     lora_path: Path | None = None
@@ -361,6 +380,7 @@ class SparseServingConfig:
                 f"{SUPPORTED_SPARSE_MODES}."
             )
         mode: SparseServingMode = _MODE_ALIASES[raw_mode]
+        use_bundled_phase2b = raw_mode in _PHASE2B_LORA_MODE_ALIASES
 
         min_b = int(src.get("MUSE_SPARSE_MIN_BUDGET", "2048").strip())
         hard_c = int(src.get("MUSE_SPARSE_HARD_CAP", "16384").strip())
@@ -372,18 +392,51 @@ class SparseServingConfig:
         fine16_thresh = int(
             src.get("MUSE_SPARSE_FINE16_THRESHOLD", "8192").strip()
         )
+        pca_raw = src.get("MUSE_SPARSE_PAGE_CONTINUITY_ALPHA", "").strip()
+        page_cont_alpha = float(pca_raw) if pca_raw else 0.0
         w_override = src.get("MUSE_SPARSE_WEIGHTS_PATH", "").strip()
         weights_path = (
-            Path(w_override) if w_override else DEFAULT_BUNDLED_HNSAR_SAFETENSORS
+            Path(w_override)
+            if w_override
+            else (
+                DEFAULT_BUNDLED_PHASE2B_HNSAR_SAFETENSORS
+                if use_bundled_phase2b
+                else DEFAULT_BUNDLED_HNSAR_SAFETENSORS
+            )
         )
+        if not pca_raw and weights_path.is_file() and weights_path.suffix.lower() == ".safetensors":
+            try:
+                from safetensors import safe_open as _st_open
+
+                with _st_open(str(weights_path), framework="pt", device="cpu") as _sf:
+                    _st_meta = _sf.metadata() or {}
+                if "page_continuity_alpha" in _st_meta:
+                    page_cont_alpha = float(_st_meta["page_continuity_alpha"])
+                if (
+                    "MUSE_SPARSE_FINE16_THRESHOLD" not in src
+                    and "fine16_budget_threshold" in _st_meta
+                ):
+                    fine16_thresh = int(_st_meta["fine16_budget_threshold"])
+            except Exception:  # noqa: BLE001
+                pass
         c_override = src.get("MUSE_SPARSE_CALIBRATED_PATH", "").strip()
         calib_path = (
             Path(c_override)
             if c_override
             else DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON
         )
-        l_override = src.get("MUSE_SPARSE_LORA_PATH", "").strip()
-        lora_path = Path(l_override) if l_override else None
+        l_override = (
+            src.get("MUSE_SPARSE_LORA_PATH", "").strip()
+            or src.get("MUSE_GLOBAL_NOPE_LORA_PATH", "").strip()
+        )
+        if l_override.lower() in ("none", "off", "false", "0"):
+            lora_path = None
+        elif l_override:
+            lora_path = Path(l_override)
+        elif use_bundled_phase2b:
+            lora_path = DEFAULT_BUNDLED_PHASE2B_LORA_SAFETENSORS
+        else:
+            lora_path = None
         log_every = max(1, int(src.get("MUSE_SPARSE_LOG_EVERY", "64").strip()))
 
         return cls(
@@ -395,6 +448,7 @@ class SparseServingConfig:
             fractional_min_budget=frac_min,
             fractional_hard_cap=frac_cap,
             fine16_budget_threshold=fine16_thresh,
+            page_continuity_alpha=page_cont_alpha,
             weights_path=weights_path,
             calibrated_json_path=calib_path,
             lora_path=lora_path,
@@ -1146,6 +1200,7 @@ class VLLMPagedGlobalSparseRunner:
                     "fractional_min_budget": self.config.fractional_min_budget,
                     "fractional_hard_cap": self.config.fractional_hard_cap,
                     "fine16_budget_threshold": self.config.fine16_budget_threshold,
+                    "page_continuity_alpha": self.config.page_continuity_alpha,
                 },
                 device=self.device,
             )
@@ -2170,6 +2225,12 @@ class VLLMPagedGlobalSparseRunner:
                     a_mid.var(dim=-1, correction=0, keepdim=True) + 1.0e-10
                 )
                 hyb = z_q + 0.35 * z_a
+                if float(self.config.page_continuity_alpha) > 0.0:
+                    hyb = apply_page_continuity_propagation(
+                        hyb,
+                        torch.ones_like(hyb, dtype=torch.bool),
+                        float(self.config.page_continuity_alpha),
+                    )
                 dyn_2kv = (
                     torch.topk(hyb, k=k_take_p, dim=-1).indices + sink_pages
                 )  # [2, k_take_p]
@@ -2437,8 +2498,9 @@ class VLLMPagedGlobalSparseRunner:
             anc_lse_b2 = torch.logsumexp(logits_anc, dim=-1, keepdim=True)  # [B*2, 16, 1]
             head_shift_b2 = head_bias - anc_lse_b2  # [B*2, 16, 1]
 
-            q_pos_b2 = F.relu(q_bf16_b2)
-            q_neg_b2 = -F.relu(-q_bf16_b2)
+            q_f32_b2 = q_bf16_b2.float()
+            q_pos_b2 = F.relu(q_f32_b2)
+            q_neg_b2 = -F.relu(-q_f32_b2)
             quest_scores_b = torch.empty(
                 (bsz, self.num_kv_heads, max_full_pages),
                 dtype=torch.float32,
@@ -2454,16 +2516,18 @@ class VLLMPagedGlobalSparseRunner:
                     .view(bsz, pc, self.num_kv_heads, self.head_dim)
                     .permute(0, 2, 3, 1)
                     .reshape(b2, self.head_dim, pc)
+                    .float()
                 )
                 M_bmm = (
                     summary_cache.page_k_max.index_select(0, phys_c)
                     .view(bsz, pc, self.num_kv_heads, self.head_dim)
                     .permute(0, 2, 3, 1)
                     .reshape(b2, self.head_dim, pc)
+                    .float()
                 )
                 ub = (
-                    torch.bmm(q_pos_b2, M_bmm).float()
-                    + torch.bmm(q_neg_b2, m_bmm).float()
+                    torch.bmm(q_pos_b2, M_bmm)
+                    + torch.bmm(q_neg_b2, m_bmm)
                 ) * self.sm_scale
                 quest_scores_b[:, :, p0:p1] = (
                     (ub + head_shift_b2)
@@ -3088,8 +3152,9 @@ class VLLMPagedGlobalSparseRunner:
             - anc_lse_b2
         )
 
-        q_pos_b2 = F.relu(q_bf16_b2)
-        q_neg_b2 = -F.relu(-q_bf16_b2)
+        q_f32_b2 = q_bf16_b2.float()
+        q_pos_b2 = F.relu(q_f32_b2)
+        q_neg_b2 = -F.relu(-q_f32_b2)
         quest_scores_b = torch.empty(
             (bsz, self.num_kv_heads, max_full_pages), dtype=torch.float32, device=device
         )
@@ -3103,15 +3168,17 @@ class VLLMPagedGlobalSparseRunner:
                 .view(bsz, pc, self.num_kv_heads, self.head_dim)
                 .permute(0, 2, 3, 1)
                 .reshape(b2, self.head_dim, pc)
+                .float()
             )
             M_bmm = (
                 summary_cache.page_k_max.index_select(0, phys_c)
                 .view(bsz, pc, self.num_kv_heads, self.head_dim)
                 .permute(0, 2, 3, 1)
                 .reshape(b2, self.head_dim, pc)
+                .float()
             )
             ub = (
-                torch.bmm(q_pos_b2, M_bmm).float() + torch.bmm(q_neg_b2, m_bmm).float()
+                torch.bmm(q_pos_b2, M_bmm) + torch.bmm(q_neg_b2, m_bmm)
             ) * self.sm_scale
             quest_scores_b[:, :, p0:p1] = (
                 (ub + head_shift_b2).amax(dim=1).view(bsz, self.num_kv_heads, pc)
@@ -3462,6 +3529,7 @@ class VLLMPagedGlobalSparseRunner:
                 w_head_32=w_head_32,
                 delta_lh_32=delta_lh_32,
                 hnsar_pack=fpack,
+                page_continuity_alpha=self.config.page_continuity_alpha,
             )
             if not is_capturing:
                 self.telemetry.sparse_forward_calls += 1
@@ -3878,6 +3946,12 @@ class GlobalNoPELoRAServingPack:
         rank = int(header_meta.get("rank", 16))
         alpha = float(header_meta.get("alpha", float(rank) * 2.0))
         scaling = float(header_meta.get("scaling", alpha / float(max(1, rank))))
+        scaling_by_proj: dict[str, float] = {}
+        if "scaling_by_projection" in header_meta:
+            scaling_by_proj = {
+                str(k): float(v)
+                for k, v in _json.loads(header_meta["scaling_by_projection"]).items()
+            }
         if "target_projections" in header_meta:
             target_projs = tuple(_json.loads(header_meta["target_projections"]))
         else:
@@ -3904,7 +3978,8 @@ class GlobalNoPELoRAServingPack:
                     pairs[proj_name] = None
                     continue
                 a_t = entry["lora_A"].float()
-                b_scaled_t = entry["lora_B"].float() * scaling
+                proj_scaling = float(scaling_by_proj.get(proj_name, scaling))
+                b_scaled_t = entry["lora_B"].float() * proj_scaling
 
                 if resolved_tp_size > 1:
                     if proj_name == "q_proj":

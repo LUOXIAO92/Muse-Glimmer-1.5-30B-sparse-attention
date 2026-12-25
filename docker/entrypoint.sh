@@ -76,6 +76,18 @@ if [[ $# -gt 0 ]]; then
   CMD+=("$@")
 fi
 
+LORA_DISPLAY="${MUSE_SPARSE_LORA_PATH:-${MUSE_GLOBAL_NOPE_LORA_PATH:-}}"
+if [[ -z "${LORA_DISPLAY}" ]]; then
+  case "${MUSE_SPARSE_MODE:-hnsar}" in
+    hnsar_lora|hnsar_qk_lora|joint_lora_hnsar|phase2b|phase2b_pure_qk)
+      LORA_DISPLAY="auto-bundled (weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors)"
+      ;;
+    *)
+      LORA_DISPLAY="none"
+      ;;
+  esac
+fi
+
 echo "========================================================================"
 echo " Muse-Glimmer-1.5-30B Sparse-Attention vLLM OpenAI Server"
 echo "------------------------------------------------------------------------"
@@ -84,7 +96,7 @@ echo " Served Model Name      : ${SERVED_MODEL_NAME}"
 echo " Sparse Plugin Enabled  : ${MUSE_SPARSE_ENABLE:-1}"
 echo " Sparse Mode            : ${MUSE_SPARSE_MODE:-hnsar}"
 echo " Active Global Budget   : ${MUSE_SPARSE_BUDGET:-8192}"
-echo " Global-NoPE LoRA Path  : ${MUSE_SPARSE_LORA_PATH:-none}"
+echo " Global-NoPE LoRA Path  : ${LORA_DISPLAY}"
 echo " Max Context Length     : ${MAX_MODEL_LEN}"
 echo " Multimodal Vision      : $( [[ "${LANGUAGE_MODEL_ONLY}" == "1" || "${LANGUAGE_MODEL_ONLY}" == "true" ]] && echo "disabled (LANGUAGE_MODEL_ONLY=1)" || echo "enabled (Vision + Text)" )"
 echo " GPU Memory Utilization : ${GPU_MEMORY_UTILIZATION}"

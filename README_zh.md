@@ -6,6 +6,7 @@
 
 面向 Meta **`Muse-Glimmer-1.5-30B-NVFP4`** 的高效稀疏注意力推理运行时、**100% 自回放对齐流水线（Self-Replay Alignment）**、内置 `12.01 MiB` `BF16` `H-NSAR` 路由器权重（覆盖全部 **13 个全局 NoPE `32Q:2KV` 层**，共 `6,287,840` 参数），以及**默认开启完整视觉 + 文本多模态（`LANGUAGE_MODEL_ONLY=0`）的一键式 OpenAI 兼容 `vLLM` Docker 推理服务**。
 
+- **Phase-2B 超低预算 RULER（`512–32k`）、6 组变体超参矩阵、13 层 SVD 谱分析与官方模型卡直测报告**：[`reports/phase2_ruler_tuning_and_modelcard_report.md`](reports/phase2_ruler_tuning_and_modelcard_report.md)（[`results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json`](results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json)）
 - **多模态实测端到端对比与 `2k–256k` `FULL CUDAGraph` 流式速度报告**：[`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)（[`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json)）
 - **完整定量数据表与 15 项服务环境变量参考**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
 - **完整研究调研、消融实验与系统技术报告**：[`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
@@ -17,9 +18,10 @@
 
 - **精准混合稀疏（仅压缩 `13` 个全局 NoPE 层）**：完全保留全部 **39 个 `sliding_attention`（`window = 2048`，RoPE）** 局部滑动窗口层原样不变（任意上下文长度下均固定占用 `78.0 MiB` BF16 KV 显存），仅对 **13 个全局 NoPE 层（`rope_theta = 0`、`32Q:2KV` `16:1` GQA、`head_dim = 128`、`qk_norm = 3.87`、`output_gate_proj`）**（层号 `3, 7, 11, ..., 51`）实施稀疏路由与 KV 压缩。
 - **一键多模态 `vLLM` OpenAI API 服务 + 零拷贝 Triton 预填充与融合 `FULL CUDAGraph` 稀疏解码（`docker compose up -d`，默认 `LANGUAGE_MODEL_ONLY=0`）**：通过 `vllm.general_plugins` 原生插件机制（`muse_sparse`）将**零拷贝 Triton 分页块稀疏 Flash-Prefill 与 `O(chunk)` 摘要流水线**（**`256k` 冷预填充首字延迟降至 `29.1–30.4 s`，比 `Full Attention NVFP4` 的 `67.7 s` 快 `2.23×–2.33×`**）与**全部 52 层（含全部 13 个全局 NoPE 稀疏层）整体捕获进 `vLLM V1` `FULL` CUDA 图**的 `<= 5` 融合 `Block64` 缓存活跃区间基数 Top-K Triton 算子相结合（`block_size = 16`，支持 `MXFP8` + `W4A16_NVFP4` 视觉编码器流式反量化至 `BF16` 以默认提供完整视觉 + 文本多模态推理，`2k` 短文零损耗达 **`65.2–65.8 tok/s`**，`256k` 单流稳定保持 **`60.7–63.1 tok/s`（比 `Full Attention NVFP4` 快 `+8.0%–12.3%`）**，批处理并发高达 **`434.6 tok/s`（`c=8`）** / **`248.9 tok/s`（`96k c=4`，领先 `+17.0%`）**），即刻提供 `/v1/chat/completions`、`/v1/completions`、`/v1/models` 与 `/health` 接口；如需纯文本模式可设置 `LANGUAGE_MODEL_ONLY=1`。
-- **开箱即用的双模式服务架构**：
+- **开箱即用的多模式服务架构**：
   1. **`H-NSAR`（`MUSE_SPARSE_MODE=hnsar`，默认模式）**：学习式稀疏路由 + 粗粒度摘要融合模式，包含 `6,287,840` 个经自回放对齐的参数（仅占冻结 `30.5B` 主干参数的 `0.0206%`，以无 pickle 的 `BF16` Safetensors 格式内置于 [`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)）。
-  2. **`Quest-Calibrated`（`MUSE_SPARSE_MODE=quest_calibrated`）**：免路由网络的逐头校准 NoPE 门控加权 `Quest/LServe P=16` + `XAttention B=64` 模式（仅 `832` 个静态注意力头权重、`0` 层神经路由器；见 [`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)），同时支持零参数免训练基线 **`Quest-Free`**（`MUSE_SPARSE_MODE=quest_free`）。
+  2. **`H-NSAR + Pure QK LoRA`（`MUSE_SPARSE_MODE=hnsar_lora`，Phase-2B 冠军配置）**：一键启用经 `100%` 自回放对齐的**纯 `QK-Only` LoRA（`r=32`，`v_proj/o_proj` `100%` 冻结）** + `H-NSAR` 路由器（总计 `13,636,064` 参数 / `26.03 MiB`，自动加载 [`weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors`](weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors) 与 [`weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors`](weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors)），将 `128k` RULER 推升至 **`100.0% @ 32k` / `88.9% @ 16k` / `78.1% @ 8k` / `55.4% @ 2k`**，并在 **`ScreenSpot-Pro @ 2k`（`+2.08 pp`）** 与 **`MMMU Pro @ 2k`（`+1.68 pp`）** 上超越 `Full Attention BF16`。
+  3. **`Quest-Calibrated`（`MUSE_SPARSE_MODE=quest_calibrated`）**：免路由网络的逐头校准 NoPE 门控加权 `Quest/LServe P=16` + `XAttention B=64` 模式（仅 `832` 个静态注意力头权重、`0` 层神经路由器；见 [`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)），同时支持零参数免训练基线 **`Quest-Free`**（`MUSE_SPARSE_MODE=quest_free`）。
 
 ---
 
@@ -75,6 +77,19 @@
 - **单张 32 GB GPU 仅用 `19.97 GiB` 显存实测承载 `1,048,576`（`1M`）Token**：在完整加载 52 层 `30.5B` 主干权重的同时，为全部 13 个全局 `NVFP4` 分页 KV 会话分配 `1,048,576` token 上下文，常驻显存仅 **`19.97 GiB`（解码峰值 `20.53 GiB`）**——距离 `32.0 GiB` 单卡上限仍有 **`12.0 GiB` 充裕余量**，并将全局 KV 访存流量压缩 **`910×`（`4,096`）至 `1,820×`（`2,048`）**（`Quest-Calibrated @ 2,048` 的 13 层 `CUDAGraph` 解码耗时仅 `2.43 ms`，比稠密 `NVFP4` 快 `1.32×`！）。
 - **完整扩展性与延迟数据表（`32k → 1M`）**：请参阅 [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) 第 2 节。
 
+### 2.4 Phase-2B 超低预算 RULER（`512 → 32k`）、13 层 SVD 奇异值谱与官方模型卡直测
+
+![Phase-2B 超低预算 RULER、13 层 LoRA SVD 谱与官方模型卡直测对比](assets/phase2_ruler_2k_32k_and_modelcard.png)
+
+- **`Pure QK-Only LoRA (r=32)` 全面领跑 `128k` 外推与超低预算（`512 → 32,768`）**：基于 `157 万` token `100%` 原生 `BF16` 自回放轨迹（`16k–64k`，零外部训练语料）与超低预算课程（`8k → 1k`）联合微调，冠军模型 **`phase2b_pure_qk_r32_ultralow`** 取得全变体最高 4 视界 `@ 8,192` 均值（**`89.91%`：`100% / 100% / 81.5% / 78.1%`**）及极限 `@ 1,024` 均值（**`42.89%`** vs. 基线 `H-NSAR` `30.48%`，且 `32k @ 1k` KL 最低达 `0.0755`），并在 `128k` RULER `2k → 32k` 全档位严格领先（**`55.4% / 61.9% / 78.1% / 88.9% / 100.0%`**，领先基线 `+6.5` 至 `+16.9 pp`）。
+- **冻结 `v_proj / o_proj` 胜过非对称 `QK32+VO4` 及 `r=32` 谱能量饱和规律**：同随机种子对照消融表明，彻底冻结 `v_proj/o_proj` 将全部梯度聚焦于纯 `Q/K` 寻址锐化，在 `128k @ 8k` 上领先 `Asym QK32+VO4` 达 `+10.4 pp`。13 层 SVD 谱分析证实稳定秩在 `r=24–32` 趋于饱和（`k_proj: 2.94 → 3.25 → 3.27`，`q_proj: 2.16 → 2.08 → 2.10`），幂律衰减（`p ≈ 0.69–0.74`）下 `r=32` 已捕获全秩 `k_proj` 约 `87.2%` 的谱能量。
+- **官方 `Muse Glimmer 1.5` 模型卡长上下文与完整多模态直测（完整保留 `1.8B ViT-G/14` 视觉塔）**：
+  - **`MLCR (AA)`（平均 `94.4k` 输入 token，官方卡 `23.3%`）**：`Full Attention BF16` `78.57%`，冠军模型在 **`@ 8,192`（`11.5×` 压缩）** 达 **`67.86%`（`86.4%` 保留率）**，进一步压缩至 **`@ 4,096`（`23.0×`）仍保持 `67.86%` 零额外下跌**。
+  - **`ScreenSpot-Pro (Original)`（`4.3k` 视觉+文本 token，官方卡 `72.6%`）**：**`@ 8,192`（`62.50%` vs. `Full 62.50%`）** 完全无损；在 **`100%` 激活视觉剪枝的 `@ 2,048` 达 `64.58%`（反超 Full Attention `+2.08 pp`）**。
+  - **`MMMU Pro`（全部 `30/30` 学科 `standard_10` + `vision`，官方卡 `80.0%`）**：`Full Attention BF16` `61.66%`，冠军模型 `@ 8,192` 为 `58.34%`（`vision` `60.0%` 完全持平），在 **`@ 2,048` 达 `63.34%`（反超 Full Attention `+1.68 pp`，`vision` 跃升至 `66.67%`）**。
+  - **`Chartography (Original)`（公开集，无 Python 工具，官方卡 `29.8%`）**：`Full`、`@ 8,192`、`@ 2,048` 均完全持平（`0/2`）。
+- **完整 6 变体超参矩阵、SVD 谱数据与模型卡分项表**：详见 [`reports/phase2_ruler_tuning_and_modelcard_report.md`](reports/phase2_ruler_tuning_and_modelcard_report.md) 与 [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) 第 5 节。
+
 ---
 
 ## 3. 快速开始：一键 `vLLM` Docker 推理部署
@@ -123,7 +138,15 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
   MAX_MODEL_LEN=65536 \
   docker compose up -d
   ```
-- **预设 B — 均衡激进长上下文服务（`4,096`，`32×–114×` KV 压缩）**：
+- **预设 B — Phase-2B 冠军纯 `QK-Only` LoRA（`r=32`）+ `H-NSAR` 一键部署（最强 `128k` 与极限压缩精度）**：
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=hnsar_lora \
+  MUSE_SPARSE_BUDGET=8192 \
+  MAX_MODEL_LEN=131072 \
+  docker compose up -d
+  ```
+- **预设 C — 均衡激进长上下文服务（`4,096`，`32×–114×` KV 压缩）**：
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_MODE=hnsar \
@@ -131,7 +154,7 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
   MAX_MODEL_LEN=131072 \
   docker compose up -d
   ```
-- **预设 C — 极限带宽拐点模式（`2,048` 或 `top_1pct`，免路由网络 `Quest-Calibrated`）**：
+- **预设 D — 极限带宽拐点模式（`2,048` 或 `top_1pct`，免路由网络 `Quest-Calibrated`）**：
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_MODE=quest_calibrated \
@@ -139,14 +162,14 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
   MAX_MODEL_LEN=131072 \
   docker compose up -d
   ```
-- **预设 D — 未修改原生稠密 `vLLM` 基线（A/B 对比开关）**：
+- **预设 E — 未修改原生稠密 `vLLM` 基线（A/B 对比开关）**：
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_ENABLE=0 \
   docker compose up -d
   ```
 
-核心控制项：`MUSE_SPARSE_MODE`（`hnsar`、`quest_calibrated`、`quest_free`）、`MUSE_SPARSE_BUDGET`（`16384`、`8192`、`4096`、`2048`、`top_2pct`、`top_1pct`）、`MUSE_SPARSE_ENABLE`（`1` 或 `0`）、`LANGUAGE_MODEL_ONLY`（默认 `0` 开启完整视觉 + 文本多模态服务；设为 `1` 可切换纯文本模式）、`LIMIT_MM_PER_PROMPT`（默认 `{"image":8,"video":0}`）、`MAX_MODEL_LEN`（默认 `65536`）、`GPU_MEMORY_UTILIZATION`（默认 `0.88`）及 `PORT`（默认 `8000`）。完整 15 项环境变量规范请参阅 [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)。
+核心控制项：`MUSE_SPARSE_MODE`（`hnsar`、`hnsar_lora`、`quest_calibrated`、`quest_free`）、`MUSE_SPARSE_BUDGET`（`16384`、`8192`、`4096`、`2048`、`1024`、`top_2pct`、`top_1pct`）、`MUSE_SPARSE_ENABLE`（`1` 或 `0`）、`MUSE_SPARSE_LORA_PATH`（`hnsar_lora` 模式自动加载内置权重）、`LANGUAGE_MODEL_ONLY`（默认 `0` 开启完整视觉 + 文本多模态服务；设为 `1` 可切换纯文本模式）、`LIMIT_MM_PER_PROMPT`（默认 `{"image":8,"video":0}`）、`MAX_MODEL_LEN`（默认 `65536`）、`GPU_MEMORY_UTILIZATION`（默认 `0.88`）及 `PORT`（默认 `8000`）。完整环境变量规范请参阅 [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)。
 
 ---
 
@@ -252,16 +275,20 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 │   ├── run_vllm_docker.sh                 # 便捷管理脚本（up / build / down / logs / status / verify）
 │   └── verify_openai_api.py               # 零外部依赖的 /health、/v1/models、对话、大海捞针与多模态校验脚本
 ├── weights/
-│   ├── hnsar_stage3_routers_bf16.safetensors  # 内置 12.01 MiB BF16 H-NSAR 路由器权重（6.29M 参数）
-│   └── router_manifest.json               # SHA-256 校验和与路由器超参数清单
+│   ├── hnsar_stage3_routers_bf16.safetensors                # 内置 12.01 MiB BF16 H-NSAR 路由器权重（6.29M 参数）
+│   ├── hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors   # Phase-2B 冠军 BF16 H-NSAR 路由器（6.29M 参数）
+│   ├── global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors # Phase-2B 纯 QK-Only LoRA r=32（7.35M 参数）
+│   ├── phase2b_joint_manifest.json                          # Phase-2B SHA-256 校验和与超参数清单
+│   └── router_manifest.json                                 # Phase-1 路由器校验和与超参数清单
 ├── configs/
 │   ├── calibrated_qhead_weights.json      # 832 个自回放校准的 Quest-Calibrated Q 头权重与偏置
 │   └── selected_architecture_spec.json    # 完整 H-NSAR 与 Quest-Calibrated 架构规格定义
 ├── src/muse_sparse/                       # vLLM V1 分页插件、多模态视觉反量化、H-NSAR 与 Quest 算子
-├── results/                               # 端到端基准、流式速度、帕累托与长上下文扩展性 JSON 产物
+├── results/                               # 端到端基准、Phase-2B RULER/模型卡、帕累托与扩展性 JSON 产物
 ├── reports/
+│   ├── phase2_ruler_tuning_and_modelcard_report.md # Phase-2B 512-32k RULER、6 变体矩阵、SVD 与模型卡直测报告
 │   ├── head_to_head_benchmarks.md         # 多模态 11 项端到端精度与 2k–256k FULL CUDAGraph 流式速度实测报告
-│   ├── benchmarks_and_configuration.md    # 完整数值帕累托/扩展性数据表与 15 项环境变量规范
+│   ├── benchmarks_and_configuration.md    # 完整数值帕累托/扩展性/Phase-2B 数据表与环境变量规范
 │   └── final_sparse_attention_report.md   # 完整文献调研、消融实验与系统研究报告
 └── tests/                                 # 只读单元测试、数值一致性、Docker 资产与零泄露发布检查
 ```

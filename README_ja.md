@@ -6,6 +6,7 @@
 
 Meta の **`Muse-Glimmer-1.5-30B-NVFP4`** 向けに設計された高効率スパースアテンション推論ランタイム、**100% セルフリプレイ・アライメントパイプライン**、同梱済みの `12.01 MiB` `BF16` `H-NSAR` ルーター（**全 13 層の Global NoPE `32Q:2KV` 層**にわたり計 `6,287,840` パラメータ）、および **デフォルトで完全な画像＋テキスト・マルチモーダル対応（`LANGUAGE_MODEL_ONLY=0`）のワンクリック OpenAI 互換 `vLLM` Docker サービング環境** を提供します。
 
+- **Phase-2B 超低バジェット RULER（`512–32k`）・6 バリアント超パラメータ行列・13 層 SVD スペクトル・公式モデルカード実測レポート**：[`reports/phase2_ruler_tuning_and_modelcard_report.md`](reports/phase2_ruler_tuning_and_modelcard_report.md)（[`results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json`](results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json)）
 - **マルチモーダル実測ヘッドツーヘッド精度＆ `2k–256k` `FULL CUDAGraph` ストリーミング速度レポート**：[`reports/head_to_head_benchmarks.md`](reports/head_to_head_benchmarks.md)（[`results/head_to_head_benchmarks.json`](results/head_to_head_benchmarks.json)）
 - **詳細な定量データ表＆ 15 種類のサービング環境変数リファレンス**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md)
 - **研究調査・アブレーション実験・システム技術レポート全文**：[`reports/final_sparse_attention_report.md`](reports/final_sparse_attention_report.md)
@@ -17,9 +18,10 @@ Meta の **`Muse-Glimmer-1.5-30B-NVFP4`** 向けに設計された高効率ス�
 
 - **狙い撃ちのハイブリッド・スパース化（`13` 層の Global NoPE 層のみ圧縮）**：全 **39 層の `sliding_attention`（`window = 2048`、RoPE）** 層は一切手を加えず 100% そのまま維持し（任意のコンテキスト長で BF16 KV フットプリントを `78.0 MiB` に固定）、**13 層の Global NoPE 層（`rope_theta = 0`、`32Q:2KV` `16:1` GQA、`head_dim = 128`、`qk_norm = 3.87`、`output_gate_proj`）**（層番号 `3, 7, 11, ..., 51`）のみにスパースルーティングと KV 圧縮を適用します。
 - **ワンクリック・マルチモーダル `vLLM` OpenAI サーバー＋ゼロコピー Triton プリフィル＆融合 `FULL CUDAGraph` スパースデコード（`docker compose up -d`、デフォルト `LANGUAGE_MODEL_ONLY=0`）**：`vllm.general_plugins` によるネイティブ統合（`muse_sparse`）で **ゼロコピー Triton ページド・ブロックスパース Flash-Prefill＋`O(chunk)` 要約パイプライン**（**`256k` コールド TTFT `29.1–30.4 s`、`Full Attention NVFP4` の `67.7 s` 比 `2.23×–2.33×` 高速**）と **全 52 層（13 層の Global NoPE スパース層を含む）を `vLLM V1` の `FULL` CUDA グラフへ完全キャプチャ** する `<= 5` 融合 `Block64` キャッシュ・アクティブ範囲基数 Top-K Triton カーネルを統合（`block_size = 16`、`MXFP8` + `W4A16_NVFP4` ビジョンエンコーダの `BF16` ストリーミング逆量子化による画像＋テキスト標準対応、`2k` 短文オーバーヘッドゼロの **`65.2–65.8 tok/s`**、`256k` 時 **`60.7–63.1 tok/s`（`Full Attention NVFP4` 比 `+8.0%–12.3%` 高速）**、並列バッチ最大 **`434.6 tok/s`（`c=8`）**／**`96k c=4` で `248.9 tok/s`（`+17.0%`）**）。`/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health` を即座に公開します。テキスト専用にする場合は `LANGUAGE_MODEL_ONLY=1` を指定してください。
-- **すぐ使えるデュアルモード・サービング構成（重み同梱）**：
+- **すぐ使えるマルチモード・サービング構成（重み同梱）**：
   1. **`H-NSAR`（`MUSE_SPARSE_MODE=hnsar`、デフォルト）**：学習型スパースルーター＋粗粒度要約マージ方式。セルフリプレイでアライメントされた `6,287,840` パラメータ（凍結された `30.5B` バックボーン全体のわずか `0.0206%`）をゼロ・pickle の `BF16` Safetensors 形式で同梱しています（[`weights/hnsar_stage3_routers_bf16.safetensors`](weights/hnsar_stage3_routers_bf16.safetensors)）。
-  2. **`Quest-Calibrated`（`MUSE_SPARSE_MODE=quest_calibrated`）**：ニューラルルーター不要のヘッド較正済み NoPE ゲート重み付き `Quest/LServe P=16` + `XAttention B=64` モード（静的ヘッド重み `832` 個のみ、ルーター層 `0`；[`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)）。加えてゼロパラメータの学習不要ベースライン **`Quest-Free`**（`MUSE_SPARSE_MODE=quest_free`）も利用可能です。
+  2. **`H-NSAR + Pure QK LoRA`（`MUSE_SPARSE_MODE=hnsar_lora`、Phase-2B チャンピオン構成）**：`100%` セルフリプレイで学習した **Pure `QK-Only` LoRA（`r=32`、`v_proj/o_proj` `100%` 凍結）** ＋ `H-NSAR` ルーターをワンクリック起動（計 `13,636,064` パラメータ／`26.03 MiB`、[`weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors`](weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors) および [`weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors`](weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors) を自動読込）。`128k` RULER で **`100.0% @ 32k` / `88.9% @ 16k` / `78.1% @ 8k` / `55.4% @ 2k`** を達成し、**`ScreenSpot-Pro @ 2k`（`+2.08 pp`）** と **`MMMU Pro @ 2k`（`+1.68 pp`）** の双方で `Full Attention BF16` を上回ります。
+  3. **`Quest-Calibrated`（`MUSE_SPARSE_MODE=quest_calibrated`）**：ニューラルルーター不要のヘッド較正済み NoPE ゲート重み付き `Quest/LServe P=16` + `XAttention B=64` モード（静的ヘッド重み `832` 個のみ、ルーター層 `0`；[`configs/calibrated_qhead_weights.json`](configs/calibrated_qhead_weights.json)）。加えてゼロパラメータの学習不要ベースライン **`Quest-Free`**（`MUSE_SPARSE_MODE=quest_free`）も利用可能です。
 
 ---
 
@@ -75,6 +77,19 @@ Meta の **`Muse-Glimmer-1.5-30B-NVFP4`** 向けに設計された高効率ス�
 - **単一 32 GB GPU 上で `1,048,576`（`1M`）トークンを `19.97 GiB` で実動作実証**：52 層 `30.5B` バックボーンをロードした状態で、全 13 層の Global `NVFP4` ページド KV セッションに `1,048,576` トークンを実確保しても常駐 VRAM は **`19.97 GiB`（デコード時ピーク `20.53 GiB`）** に収まり、`32.0 GiB` 単一 GPU 上限に対して **`12.0 GiB` の余裕**を残します。Global KV 転送量は **`910×`（`4,096`）〜`1,820×`（`2,048`）** 圧縮され、`Quest-Calibrated @ 2,048` の 13 層 `CUDAGraph` デコードは `2.43 ms`（密 `NVFP4` 比 `1.32×` 高速）で完了します。
 - **詳細なスケーリング・レイテンシ表（`32k → 1M`）**：[`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) セクション 2 をご参照ください。
 
+### 2.4 Phase-2B 超低バジェット RULER（`512 → 32k`）・13 層 SVD スペクトル・公式モデルカード実測比較
+
+![Phase-2B 超低バジェット RULER、13 層 LoRA SVD スペクトル、および公式モデルカード実測比較](assets/phase2_ruler_2k_32k_and_modelcard.png)
+
+- **`Pure QK-Only LoRA (r=32)` が `128k` 外挿と超低バジェット（`512 → 32,768`）で全バリアント首位**：外部データゼロの `157 万` トークンネイティブ `BF16` セルフリプレイ（`16k–64k`）と超低バジェット・カリキュラム（`8k → 1k`）により、チャンピオンモデル **`phase2b_pure_qk_r32_ultralow`** は 4 コンテキスト長 `@ 8,192` 平均首位（**`89.91%`：`100% / 100% / 81.5% / 78.1%`**）、極限 `@ 1,024` 平均首位（**`42.89%`** vs. ベースライン `H-NSAR` `30.48%`、`32k @ 1k` KL 最小 `0.0755`）、さらに `128k` RULER の `2k → 32k` 全帯域で単独首位（**`55.4% / 61.9% / 78.1% / 88.9% / 100.0%`**、ベースライン比 `+6.5〜+16.9 pp`）を達成しました。
+- **`v_proj / o_proj` 完全凍結が非対称 `QK32+VO4` を上回る理由と `r=32` でのスペクトル飽和**：同一シード比較において `v_proj/o_proj` を完全凍結することで全勾配を純粋な `Q/K` アドレッシング先鋭化へ集中でき、`128k @ 8k` で `Asym QK32+VO4` を `+10.4 pp` 上回りました。13 層 SVD 解析でも安定ランクが `r=24–32` で飽和（`k_proj: 2.94 → 3.25 → 3.27`、`q_proj: 2.16 → 2.08 → 2.10`）し、べき乗減衰（`p ≈ 0.69–0.74`）のもと `r=32` でフルランク `k_proj` スペクトルエネルギーの約 `87.2%` を捕捉することを確認しました。
+- **公式 `Muse Glimmer 1.5` モデルカード長文・マルチモーダル直接比較（`1.8B ViT-G/14` ビジョン塔完全搭載）**：
+  - **`MLCR (AA)`（平均 `94.4k` プロンプト長、公式カード `23.3%`）**：`Full Attention BF16` `78.57%` に対し、チャンピオンは **`@ 8,192`（`11.5×` 圧縮）で `67.86%`（`86.4%` 維持）**、さらに **`@ 4,096`（`23.0×` 圧縮）でも `67.86%`（追加低下ゼロ）** を保持。
+  - **`ScreenSpot-Pro (Original)`（`4.3k` 視覚＋テキスト長、公式カード `72.6%`）**：**`@ 8,192`（`62.50%` vs. `Full 62.50%`）** で完全一致し、**`100%` スパース視覚プルーニング稼働の `@ 2,048` では `64.58%`（Full Attention 比 `+2.08 pp` 向上）**。
+  - **`MMMU Pro`（全 `30/30` 科目 `standard_10`＋`vision`、公式カード `80.0%`）**：`Full Attention BF16` `61.66%` に対し `@ 8,192` は `58.34%`（`vision` `60.0%` 完全一致）、**`@ 2,048` では `63.34%`（Full Attention 比 `+1.68 pp` 向上、`vision 66.67%`）**。
+  - **`Chartography (Original)`（公開スプリット・Python ツールなし、公式カード `29.8%`）**：`Full`・`@ 8,192`・`@ 2,048` いずれも完全同率（`0/2`）。
+- **全 6 バリアント超パラメータ行列・SVD 数値表・モデルカード詳細内訳**：[`reports/phase2_ruler_tuning_and_modelcard_report.md`](reports/phase2_ruler_tuning_and_modelcard_report.md) および [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) セクション 5 をご参照ください。
+
 ---
 
 ## 3. クイックスタート：ワンクリック `vLLM` Docker サービング
@@ -123,7 +138,15 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
   MAX_MODEL_LEN=65536 \
   docker compose up -d
   ```
-- **プリセット B — バランス重視の高圧縮ロングコンテキスト（`4,096`、`32×–114×` KV 圧縮）**：
+- **プリセット B — Phase-2B チャンピオン Pure `QK-Only` LoRA（`r=32`）＋ `H-NSAR` ワンクリック構成（`128k`・極限圧縮最高精度）**：
+  ```bash
+  MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_MODE=hnsar_lora \
+  MUSE_SPARSE_BUDGET=8192 \
+  MAX_MODEL_LEN=131072 \
+  docker compose up -d
+  ```
+- **プリセット C — バランス重視の高圧縮ロングコンテキスト（`4,096`、`32×–114×` KV 圧縮）**：
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_MODE=hnsar \
@@ -131,7 +154,7 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
   MAX_MODEL_LEN=131072 \
   docker compose up -d
   ```
-- **プリセット C — 極限帯域モード（`2,048` または `top_1pct`、ルーター不要の `Quest-Calibrated`）**：
+- **プリセット D — 極限帯域モード（`2,048` または `top_1pct`、ルーター不要の `Quest-Calibrated`）**：
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_MODE=quest_calibrated \
@@ -139,14 +162,14 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 ./scripts/run_vllm_docker.sh up
   MAX_MODEL_LEN=131072 \
   docker compose up -d
   ```
-- **プリセット D — 無改変の密 `vLLM` ベースライン（A/B 比較用トグル）**：
+- **プリセット E — 無改変の密 `vLLM` ベースライン（A/B 比較用トグル）**：
   ```bash
   MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_ENABLE=0 \
   docker compose up -d
   ```
 
-主な制御項目：`MUSE_SPARSE_MODE`（`hnsar`、`quest_calibrated`、`quest_free`）、`MUSE_SPARSE_BUDGET`（`16384`、`8192`、`4096`、`2048`、`top_2pct`、`top_1pct`）、`MUSE_SPARSE_ENABLE`（`1` または `0`）、`LANGUAGE_MODEL_ONLY`（デフォルト `0` で完全な画像＋テキスト・マルチモーダル対応、`1` でテキスト専用モード）、`LIMIT_MM_PER_PROMPT`（デフォルト `{"image":8,"video":0}`）、`MAX_MODEL_LEN`（デフォルト `65536`）、`GPU_MEMORY_UTILIZATION`（デフォルト `0.88`）、`PORT`（デフォルト `8000`）。全 15 個の環境変数については [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) をご覧ください。
+主な制御項目：`MUSE_SPARSE_MODE`（`hnsar`、`hnsar_lora`、`quest_calibrated`、`quest_free`）、`MUSE_SPARSE_BUDGET`（`16384`、`8192`、`4096`、`2048`、`1024`、`top_2pct`、`top_1pct`）、`MUSE_SPARSE_ENABLE`（`1` または `0`）、`MUSE_SPARSE_LORA_PATH`（`hnsar_lora` 時は同梱重みを自動読込）、`LANGUAGE_MODEL_ONLY`（デフォルト `0` で完全な画像＋テキスト・マルチモーダル対応、`1` でテキスト専用モード）、`LIMIT_MM_PER_PROMPT`（デフォルト `{"image":8,"video":0}`）、`MAX_MODEL_LEN`（デフォルト `65536`）、`GPU_MEMORY_UTILIZATION`（デフォルト `0.88`）、`PORT`（デフォルト `8000`）。全環境変数の詳細については [`reports/benchmarks_and_configuration.md`](reports/benchmarks_and_configuration.md) をご覧ください。
 
 ---
 
@@ -252,16 +275,20 @@ PYTHONPATH=src python3 -m muse_sparse.eval.benchmark_pareto_suite
 │   ├── run_vllm_docker.sh                 # 補助 CLI（up / build / down / logs / status / verify）
 │   └── verify_openai_api.py               # 外部依存なしの /health、/v1/models、チャット、Needle、マルチモーダル検証ツール
 ├── weights/
-│   ├── hnsar_stage3_routers_bf16.safetensors  # 同梱 12.01 MiB BF16 H-NSAR ルーター重み（6.29M パラメータ）
-│   └── router_manifest.json               # SHA-256 チェックサムおよびルーターハイパーパラメータ・マニフェスト
+│   ├── hnsar_stage3_routers_bf16.safetensors                # 同梱 12.01 MiB BF16 H-NSAR ルーター重み（6.29M パラメータ）
+│   ├── hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors   # Phase-2B チャンピオン BF16 H-NSAR ルーター（6.29M パラメータ）
+│   ├── global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors # Phase-2B Pure QK-Only LoRA r=32（7.35M パラメータ）
+│   ├── phase2b_joint_manifest.json                          # Phase-2B SHA-256・ハイパーパラメータ・マニフェスト
+│   └── router_manifest.json                                 # Phase-1 ルーターチェックサム・マニフェスト
 ├── configs/
 │   ├── calibrated_qhead_weights.json      # セルフリプレイ較正済み Quest-Calibrated Q ヘッド重み 832 個とオフセット
 │   └── selected_architecture_spec.json    # H-NSAR および Quest-Calibrated の完全アーキテクチャ仕様
 ├── src/muse_sparse/                       # vLLM V1 ページドプラグイン、マルチモーダル逆量子化、H-NSAR・Quest カーネル
-├── results/                               # ヘッドツーヘッド・ストリーミング速度・パレート・スケーリング JSON アーティファクト
+├── results/                               # ヘッドツーヘッド・Phase-2B RULER／モデルカード・パレート・スケーリング JSON
 ├── reports/
+│   ├── phase2_ruler_tuning_and_modelcard_report.md # Phase-2B 512–32k RULER・6 バリアント行列・SVD・モデルカードレポート
 │   ├── head_to_head_benchmarks.md         # マルチモーダル 11 スイート精度＆ 2k–256k FULL CUDAGraph ストリーミング速度実測レポート
-│   ├── benchmarks_and_configuration.md    # パレート／スケーリング完全数値表および 15 環境変数リファレンス
+│   ├── benchmarks_and_configuration.md    # パレート／スケーリング／Phase-2B 完全数値表および環境変数リファレンス
 │   └── final_sparse_attention_report.md   # 研究サーベイ・アブレーション・技術レポート全文
 └── tests/                                 # 読み取り専用ユニット・数値一致・Docker アセット・ゼロリーク検証テスト
 ```

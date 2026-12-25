@@ -1,0 +1,104 @@
+{
+  "schema_version": "1.0",
+  "variant": "phase2b_pure_qk_r32_ultralow",
+  "description": "Winning Phase-2B 100% self-replay-aligned Global-NoPE Pure QK-Only LoRA (r=32, v_proj/o_proj 100% frozen) + H-NSAR routers across the 13 Global NoPE layers [3, 7, ..., 51].",
+  "global_layer_indices": [
+    3,
+    7,
+    11,
+    15,
+    19,
+    23,
+    27,
+    31,
+    35,
+    39,
+    43,
+    47,
+    51
+  ],
+  "total_parameters": 13636064,
+  "total_size_bytes": 27293920,
+  "fine16_budget_threshold": 32768,
+  "page_continuity_alpha": 0.0,
+  "fusion_mode": "online_lse",
+  "lora_target_projections": [
+    "q_proj",
+    "k_proj"
+  ],
+  "lora_rank_qk": 32,
+  "lora_rank_vo": 0,
+  "lora_alpha_qk": 64.0,
+  "training_curriculum": {
+    "data_source": "100% frozen native BF16 Muse-Glimmer-1.5-30B self-replay (52 trajectories, 1,565,710 tokens across 16k-64k)",
+    "budgets": [
+      8192,
+      4096,
+      2048,
+      1024,
+      4096,
+      2048
+    ],
+    "steps": 24,
+    "grad_accum": 2,
+    "max_seq_len": 49152,
+    "qk_lora_lr": 0.00015,
+    "attngate_lr": 0.00025,
+    "hnsar_lr": 0.00025,
+    "kl_weight": 2.5,
+    "layer_out_weight": 0.5,
+    "router_kl_weight": 0.25,
+    "key_conc_weight": 0.15,
+    "key_margin_weight": 0.25,
+    "p16_token_conc_weight": 0.25,
+    "seed": 202631
+  },
+  "artifacts": {
+    "hnsar_routers": {
+      "file": "hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors",
+      "size_bytes": 12591456,
+      "num_tensors": 169,
+      "num_parameters": 6287840,
+      "storage_dtype": "bfloat16",
+      "sha256": "b1c9f0b413b3511a3e68331e65b644c87fcb8368f3ea87dfce1af85a0b7d435f",
+      "metadata": {
+        "page_continuity_alpha": "0.0",
+        "schema_version": "1.0",
+        "storage_dtype": "bfloat16",
+        "stage": "phase2_bf16_joint_lora_hnsar",
+        "global_layer_indices": "[3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]",
+        "num_parameters": "6287840",
+        "fusion_mode": "online_lse",
+        "fine16_budget_threshold": "32768",
+        "variant": "phase2b_pure_qk_r32_ultralow"
+      }
+    },
+    "global_nope_lora": {
+      "file": "global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors",
+      "size_bytes": 14702464,
+      "num_tensors": 52,
+      "num_parameters": 7348224,
+      "storage_dtype": "bfloat16",
+      "sha256": "b62e9d94e0d7b1734fa67844409f962fe7b9e60df7fd8a34971e1fee6cd64bb2",
+      "metadata": {
+        "format": "muse_sparse_global_nope_lora",
+        "schema_version": "1.0",
+        "global_layer_indices": "[3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]",
+        "num_parameters": "7348224",
+        "alpha_by_projection": "{\"k_proj\": 64.0, \"q_proj\": 64.0}",
+        "storage_dtype": "bfloat16",
+        "rank": "32",
+        "scaling": "2.00000000",
+        "scaling_by_projection": "{\"k_proj\": 2.0, \"q_proj\": 2.0}",
+        "alpha": "64.000000",
+        "target_projections": "[\"q_proj\", \"k_proj\"]",
+        "rank_by_projection": "{\"k_proj\": 32, \"q_proj\": 32}",
+        "variant": "phase2b_pure_qk_r32_ultralow",
+        "qk_rank": "32",
+        "vo_rank": "0",
+        "qk_alpha": "64.0",
+        "vo_alpha": "0.0"
+      }
+    }
+  }
+}

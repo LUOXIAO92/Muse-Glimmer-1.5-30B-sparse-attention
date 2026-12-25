@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+import contextlib
 from dataclasses import asdict, dataclass
 import gc
 import hashlib
@@ -362,6 +363,7 @@ class BF16SelfReplayGenerator:
             "pure_num_kv_haystack",
             "uuid_in_teacher_prose",
             "multivalue_in_teacher_prose",
+            "multiquery_in_teacher_prose",
         )
         sub_mode = sub_modes[int(sample_idx) % len(sub_modes)]
 
@@ -481,6 +483,33 @@ class BF16SelfReplayGenerator:
                 query_text = (
                     f"\nQuestion: What are ALL {len(target_pairs)} special magic numbers recorded "
                     f"above for {shared_key}? Provide every exact 7-digit number verbatim.\nAnswer: "
+                )
+            elif sub_mode == "multiquery_in_teacher_prose":
+                target_pairs = [
+                    (_rand_word_key(5000 + sample_idx * 10 + t_i), str(rng.randint(1000000, 9999999)))
+                    for t_i in range(int(num_target_keys))
+                ]
+                target_lines = [
+                    (f"One of the special magic numbers for {k} is: {v}.\n", True)
+                    for k, v in target_pairs
+                ]
+                distractor_pairs = [
+                    (_rand_word_key(200 + d_i), str(rng.randint(1000000, 9999999)))
+                    for d_i in range(max(4, int(num_distractor_keys) // 2))
+                ]
+                all_lines = [
+                    (f"One of the special magic numbers for {k} is: {v}.\n", False)
+                    for k, v in distractor_pairs
+                ]
+                header_text = (
+                    "Below is an archival registry containing multiple special magic numbers interleaved "
+                    "with technical chronicles. Memorize every key-number mapping carefully.\n\n"
+                )
+                keys_list_str = ", ".join(k for k, _ in target_pairs)
+                query_text = (
+                    f"\nQuestion: What are the exact special magic numbers recorded above for each of "
+                    f"the following keys in order: {keys_list_str}? Provide every exact 7-digit number verbatim.\n"
+                    f"Answer: "
                 )
             else:
                 target_pairs = [
@@ -1048,6 +1077,8 @@ class DenseTeacherStepTargets:
     pre_o_proj: dict[int, torch.Tensor]  # layer_idx -> [B, M_align, Q_dim] bf16
     post_o_proj: dict[int, torch.Tensor]  # layer_idx -> [B, M_align, H] bf16
     p_oracle_blk64: dict[int, torch.Tensor]  # layer_idx -> [B, H_kv, M_qb, NB] float32
+    answer_start: int | None = None
+    offloaded_to_cpu: bool = False
 
 
 @torch.no_grad()
@@ -1210,6 +1241,7 @@ def capture_bf16_teacher_targets(
     block_size: int = 64,
     answer_weight_boost: float = 2.0,
     answer_start: int | None = None,
+    offload_to_cpu: bool = False,
 ) -> DenseTeacherStepTargets:
     """Run zero-duplicate-VRAM native BF16 Dense Teacher pass and cache compact supervision targets."""
     dev = model.device
@@ -1413,6 +1445,12 @@ def capture_bf16_teacher_targets(
         g_sub_chunks[l_idx].clear()
         k_full_chunks[l_idx].clear()
 
+    if offload_to_cpu:
+        final_hidden = final_hidden.detach().cpu()
+        pre_o_by_layer = {k: v.detach().cpu() for k, v in pre_o_by_layer.items()}
+        post_o_by_layer = {k: v.detach().cpu() for k, v in post_o_by_layer.items()}
+        p_oracle_by_layer = {k: v.detach().cpu() for k, v in p_oracle_by_layer.items()}
+
     return DenseTeacherStepTargets(
         supervised_positions=sup_pos,
         supervised_weights=sup_weights,
@@ -1423,6 +1461,8 @@ def capture_bf16_teacher_targets(
         pre_o_proj=pre_o_by_layer,
         post_o_proj=post_o_by_layer,
         p_oracle_blk64=p_oracle_by_layer,
+        answer_start=answer_start,
+        offloaded_to_cpu=bool(offload_to_cpu),
     )
 
 
@@ -1448,6 +1488,57 @@ def _compute_layer_output_alignment_loss(
     return 0.5 * (cos_pre + nmse_pre) + 0.5 * (cos_post + nmse_post)
 
 
+def _compute_non_anchor_hard_margin_loss(
+    scores_bgmn: torch.Tensor,
+    p_ora_bgmn: torch.Tensor,
+    eval_blk_bgmn: torch.Tensor,
+    qb_w_11m: torch.Tensor,
+    *,
+    margin: float = 1.5,
+    top_pos_k: int = 2,
+    hard_neg_k: int = 4,
+) -> torch.Tensor:
+    """Calibrated non-anchor hard-negative margin separating oracle evidence from top distractors."""
+    bsz, h_kv, m_qb, nb = scores_bgmn.shape
+    device = scores_bgmn.device
+    eval_mask = eval_blk_bgmn.expand(bsz, h_kv, m_qb, nb)
+    eval_cnt = eval_mask.sum(dim=-1)  # [B, H_kv, M_qb]
+    if int(eval_cnt.max().item()) <= top_pos_k:
+        return torch.zeros((), dtype=torch.float32, device=device)
+
+    k_pos = max(1, min(int(top_pos_k), nb))
+    ora_masked = p_ora_bgmn.masked_fill(~eval_mask, -1.0)
+    pos_idx = torch.topk(ora_masked, k=k_pos, dim=-1).indices  # [B, H_kv, M_qb, k_pos]
+    pos_scores = torch.gather(scores_bgmn, dim=-1, index=pos_idx)
+    pos_w = torch.gather(p_ora_bgmn, dim=-1, index=pos_idx)
+    pos_w = pos_w / pos_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+    s_pos = (pos_scores * pos_w).sum(dim=-1)  # [B, H_kv, M_qb]
+
+    # Mask out oracle top-(2*k_pos) blocks so hard negatives are strictly competing distractors:
+    k_excl = max(k_pos, min(2 * k_pos, nb - 1))
+    excl_idx = torch.topk(ora_masked, k=k_excl, dim=-1).indices
+    is_excl = torch.zeros((bsz, h_kv, m_qb, nb), dtype=torch.bool, device=device)
+    is_excl.scatter_(-1, excl_idx, True)
+    neg_mask = eval_mask & (~is_excl)
+    has_neg = neg_mask.any(dim=-1)  # [B, H_kv, M_qb]
+    if not bool(has_neg.any().item()):
+        return torch.zeros((), dtype=torch.float32, device=device)
+
+    neg_scores = scores_bgmn.masked_fill(~neg_mask, float("-inf"))
+    k_neg = max(1, min(int(hard_neg_k), nb))
+    top_neg_vals = torch.topk(neg_scores, k=k_neg, dim=-1).values
+    fin_neg = torch.isfinite(top_neg_vals)
+    safe_neg = torch.where(fin_neg, top_neg_vals, torch.zeros_like(top_neg_vals))
+    mean_top_neg = safe_neg.sum(dim=-1) / fin_neg.float().sum(dim=-1).clamp_min(1.0)
+    max_neg = safe_neg[..., 0]
+    s_neg = 0.5 * max_neg + 0.5 * mean_top_neg
+
+    raw_margin = F.softplus(float(margin) - (s_pos - s_neg))
+    valid_pair = has_neg & torch.isfinite(s_pos) & torch.isfinite(s_neg)
+    weighted = torch.where(valid_pair, raw_margin * qb_w_11m, torch.zeros_like(raw_margin))
+    return weighted.sum() / valid_pair.float().sum().clamp_min(1.0)
+
+
 def _compute_joint_router_and_concentration_loss(
     core: HNSARCore,
     q_tilde: torch.Tensor,
@@ -1458,6 +1549,10 @@ def _compute_joint_router_and_concentration_loss(
     *,
     active_budget: int | None = None,
     qb_weights: torch.Tensor | None = None,
+    key_margin_weight: float = 0.0,
+    key_margin_value: float = 1.5,
+    p16_token_conc_weight: float = 0.0,
+    answer_start: int | None = None,
     eps: float = 1e-8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute non-anchor differentiable Router Block-64 KL + Adaptive Key-Concentration loss.
@@ -1618,9 +1713,93 @@ def _compute_joint_router_and_concentration_loss(
         )
         qk_block_kl = 0.5 * qk_b64_kl + 0.5 * qk_p16_kl
     else:
+        direct_p16_blk_scores = None
+        k_max16 = None
+        k_min16 = None
         qk_block_kl = qk_b64_kl
 
     conc_loss = 0.5 * mass_conc_loss + 0.5 * qk_block_kl
+
+    # 3. Optional Phase-2B Calibrated Non-Anchor Margin Loss (AttnGate + Block-64 + Quest P=16):
+    if float(key_margin_weight) > 0.0:
+        m_ag = _compute_non_anchor_hard_margin_loss(
+            group_scores, p_ora, eval_blk, qb_w, margin=float(key_margin_value)
+        )
+        m_b64 = _compute_non_anchor_hard_margin_loss(
+            direct_b64_scores, p_ora, eval_blk, qb_w, margin=float(key_margin_value)
+        )
+        if direct_p16_blk_scores is not None:
+            m_p16 = _compute_non_anchor_hard_margin_loss(
+                direct_p16_blk_scores, p_ora, eval_blk, qb_w, margin=float(key_margin_value)
+            )
+            margin_term = (m_ag + m_b64 + 2.0 * m_p16) / 4.0
+        else:
+            margin_term = 0.5 * (m_ag + m_b64)
+        conc_loss = conc_loss + float(key_margin_weight) * margin_term
+
+    # 4. Optional Phase-2B Per-Token Decode-Query Quest P=16 Concentration on Question/Answer Zone:
+    #    Eliminates the 64-token Q-averaging blur so exact per-token decode queries (`forward_decode_paged`)
+    #    sharply separate needle P=16 pages from competing non-anchor distractors!
+    if (
+        float(p16_token_conc_weight) > 0.0
+        and k_max16 is not None
+        and k_min16 is not None
+        and nb >= 4
+    ):
+        ans_center = (
+            int(answer_start)
+            if answer_start is not None
+            else max(0, seq_len - 32)
+        )
+        t_lo = max(0, min(seq_len - 1, ans_center - 16))
+        t_hi = min(seq_len, t_lo + 32)
+        if t_hi > t_lo:
+            q_ans = q_tilde[:, :, t_lo:t_hi, :].float().view(
+                bsz, h_kv, grp, t_hi - t_lo, dim
+            )
+            g_ans = (
+                gate_bhsd[:, :, t_lo:t_hi, :].float().norm(p=2, dim=-1)
+                / math.sqrt(float(dim))
+            )
+            ans_hb = torch.log(
+                w_lh.view(1, h_q, 1) * g_ans + 1e-6
+            ).view(bsz, h_kv, grp, t_hi - t_lo, 1)
+            tok_p16 = (
+                (
+                    torch.einsum("bghmd,bgpd->bghmp", F.relu(q_ans), k_max16)
+                    + torch.einsum("bghmd,bgpd->bghmp", -F.relu(-q_ans), k_min16)
+                )
+                * (dim**-0.5)
+                + ans_hb
+            ).amax(dim=2)  # [B, H_kv, T_ans, n_p16]
+            n_p16_tok = int(tok_p16.shape[-1])
+            pad_tok_p16 = nb * (blk // p16) - n_p16_tok
+            if pad_tok_p16 > 0:
+                tok_p16 = F.pad(tok_p16, (0, pad_tok_p16), value=float("-inf"))
+            tok_p16_blk = tok_p16.view(
+                bsz, h_kv, t_hi - t_lo, nb, blk // p16
+            ).amax(dim=-1)
+            # Align with the final selected oracle query block (`m_qb - 1`, covering the answer zone):
+            eval_last = eval_blk[:, :, -1:, :].expand(-1, -1, t_hi - t_lo, -1)
+            p_ora_last = p_ora[:, :, -1:, :].expand(-1, -1, t_hi - t_lo, -1)
+            safe_log_ora_last = safe_log_p_oracle[:, :, -1:, :].expand(
+                -1, -1, t_hi - t_lo, -1
+            )
+            log_p_tok = F.log_softmax(
+                tok_p16_blk.masked_fill(~eval_last, float("-inf")), dim=-1
+            )
+            safe_log_tok = torch.where(eval_last, log_p_tok, torch.zeros_like(log_p_tok))
+            tok_p16_kl = (
+                (p_ora_last * (safe_log_ora_last - safe_log_tok)).sum(dim=-1).sum(dim=1).mean()
+            )
+            tok_w_ones = torch.ones((1, 1, t_hi - t_lo), dtype=torch.float32, device=device)
+            tok_p16_margin = _compute_non_anchor_hard_margin_loss(
+                tok_p16_blk, p_ora_last, eval_last, tok_w_ones, margin=float(key_margin_value)
+            )
+            conc_loss = conc_loss + float(p16_token_conc_weight) * (
+                0.5 * tok_p16_kl + 0.5 * tok_p16_margin
+            )
+
     return router_kl, conc_loss
 
 
@@ -1639,6 +1818,10 @@ def forward_bf16_student_joint_losses(
     layer_out_weight: float = 0.25,
     router_kl_weight: float = 0.25,
     key_conc_weight: float = 0.15,
+    key_margin_weight: float = 0.0,
+    key_margin_value: float = 1.5,
+    p16_token_conc_weight: float = 0.0,
+    freeze_vo_lora: bool = False,
     gradient_checkpointing: bool = True,
     mlp_token_chunk: int = 4096,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -1660,6 +1843,10 @@ def forward_bf16_student_joint_losses(
         budget_ratio=active_budget_ratio,
         prefill_backend=prefill_backend,
     )
+    if freeze_vo_lora and model.lora_manager is not None:
+        for (_li, _pn), _mod in model.lora_manager.adapters.items():
+            if _pn not in ("q_proj", "k_proj"):
+                _mod.set_lora_trainable(False)
 
     with torch.no_grad():
         inputs_embeds = model.text_model.embed_tokens(ids)
@@ -1680,6 +1867,12 @@ def forward_bf16_student_joint_losses(
 
     align_pos = teacher_targets.align_positions
     qb_sel = teacher_targets.qb_sel
+    use_cpu_ckpt = bool(
+        gradient_checkpointing
+        and torch.is_grad_enabled()
+        and dev.type == "cuda"
+        and seq_len > 32768
+    )
 
     for i in range(int(model.config.num_hidden_layers)):
         layer_i = model.text_model.layers[i]
@@ -1708,9 +1901,14 @@ def forward_bf16_student_joint_losses(
                 return _run_decoder_layer_mlp_residual(mod, h_mid, mlp_token_chunk=c_mlp)
 
             if gradient_checkpointing and torch.is_grad_enabled():
-                hidden_states = torch_checkpoint(
-                    _swa_layer_fn, hidden_states, use_reentrant=False
-                )
+                with (
+                    torch.autograd.graph.save_on_cpu(pin_memory=True)
+                    if use_cpu_ckpt
+                    else contextlib.nullcontext()
+                ):
+                    hidden_states = torch_checkpoint(
+                        _swa_layer_fn, hidden_states, use_reentrant=False
+                    )
             else:
                 hidden_states = _swa_layer_fn(hidden_states)
             continue
@@ -1752,27 +1950,42 @@ def forward_bf16_student_joint_losses(
             l_out = _compute_layer_output_alignment_loss(
                 pre_o_student=pre_o.index_select(1, align_pos),
                 post_o_student=post_o.index_select(1, align_pos),
-                pre_o_teacher=pre_tgt,
-                post_o_teacher=post_tgt,
+                pre_o_teacher=pre_tgt.to(device=dev, non_blocking=True)
+                if pre_tgt.device != dev
+                else pre_tgt,
+                post_o_teacher=post_tgt.to(device=dev, non_blocking=True)
+                if post_tgt.device != dev
+                else post_tgt,
             )
             l_rkl, l_conc = _compute_joint_router_and_concentration_loss(
                 core=s_attn.hnsar,
                 q_tilde=q_tilde,
                 k_tilde=k_tilde,
                 gate_bhsd=gate_bhsd,
-                p_oracle_blk64=oracle_p,
+                p_oracle_blk64=oracle_p.to(device=dev, non_blocking=True)
+                if oracle_p.device != dev
+                else oracle_p,
                 qb_sel=qb_sel,
                 active_budget=active_budget,
                 qb_weights=teacher_targets.qb_weights,
+                key_margin_weight=key_margin_weight,
+                key_margin_value=key_margin_value,
+                p16_token_conc_weight=p16_token_conc_weight,
+                answer_start=teacher_targets.answer_start,
             )
             h_mid = h_in + mod.post_attention_layernorm(post_o)
             h_out = _run_decoder_layer_mlp_residual(mod, h_mid, mlp_token_chunk=c_mlp)
             return h_out, l_out, l_rkl, l_conc
 
         if gradient_checkpointing and torch.is_grad_enabled():
-            hidden_states, l_out_i, l_rkl_i, l_conc_i = torch_checkpoint(
-                _global_layer_joint_fn, hidden_states, use_reentrant=False
-            )
+            with (
+                torch.autograd.graph.save_on_cpu(pin_memory=True)
+                if use_cpu_ckpt
+                else contextlib.nullcontext()
+            ):
+                hidden_states, l_out_i, l_rkl_i, l_conc_i = torch_checkpoint(
+                    _global_layer_joint_fn, hidden_states, use_reentrant=False
+                )
         else:
             hidden_states, l_out_i, l_rkl_i, l_conc_i = _global_layer_joint_fn(
                 hidden_states
@@ -1785,9 +1998,14 @@ def forward_bf16_student_joint_losses(
     sup_student_h = model.text_model.norm(
         hidden_states.index_select(1, teacher_targets.supervised_positions)
     )
+    teacher_final_h = (
+        teacher_targets.final_hidden.to(device=dev, non_blocking=True)
+        if teacher_targets.final_hidden.device != dev
+        else teacher_targets.final_hidden
+    )
     kl_loss = chunked_softcapped_full_kl_loss(
         student_hidden=sup_student_h,
-        teacher_hidden=teacher_targets.final_hidden,
+        teacher_hidden=teacher_final_h,
         lm_head=model.lm_head,
         chunk_size=kl_chunk_size,
         temperature=kl_temperature,
@@ -1844,6 +2062,7 @@ def save_hnsar_cores_safetensors(
         "stage": str(stage),
         "fusion_mode": str(first_core.fusion.fusion_mode),
         "fine16_budget_threshold": str(int(first_core.config.fine16_budget_threshold)),
+        "page_continuity_alpha": f"{float(first_core.config.page_continuity_alpha):.4f}",
         "global_layer_indices": json.dumps(layer_indices),
         "num_parameters": str(num_params),
         "storage_dtype": str(storage_dtype).replace("torch.", ""),
@@ -1869,6 +2088,7 @@ def save_hnsar_cores_safetensors(
         "num_parameters": num_params,
         "fusion_mode": str(first_core.fusion.fusion_mode),
         "fine16_budget_threshold": int(first_core.config.fine16_budget_threshold),
+        "page_continuity_alpha": float(first_core.config.page_continuity_alpha),
         "global_layer_indices": layer_indices,
         "storage_dtype": header_meta["storage_dtype"],
     }
@@ -1916,6 +2136,8 @@ def export_joint_bf16_checkpoints(
             "rank": lora_info["rank"],
             "alpha": lora_info["alpha"],
             "scaling": lora_info["scaling"],
+            "rank_by_projection": lora_info.get("rank_by_projection", {}),
+            "alpha_by_projection": lora_info.get("alpha_by_projection", {}),
             "target_projections": lora_info["target_projections"],
             "storage_dtype": lora_info["storage_dtype"],
         },
@@ -1928,6 +2150,7 @@ def export_joint_bf16_checkpoints(
             "num_parameters": router_info["num_parameters"],
             "fusion_mode": router_info["fusion_mode"],
             "fine16_budget_threshold": router_info["fine16_budget_threshold"],
+            "page_continuity_alpha": router_info["page_continuity_alpha"],
             "storage_dtype": router_info["storage_dtype"],
         },
         "total_trainable_parameters": int(
@@ -1953,6 +2176,8 @@ class JointTrainConfig:
     grad_accum_steps: int = 1
     budgets: tuple[int, ...] = DEFAULT_JOINT_BUDGETS
     lora_lr: float = 1.0e-4
+    qk_lora_lr: float | None = None
+    vo_lora_lr: float | None = None
     attngate_lr: float = 2.0e-4
     hnsar_lr: float = 3.0e-4
     min_lr_ratio: float = 0.1
@@ -1968,6 +2193,9 @@ class JointTrainConfig:
     layer_out_weight: float = 0.25
     router_kl_weight: float = 0.25
     key_conc_weight: float = 0.15
+    key_margin_weight: float = 0.0
+    key_margin_value: float = 1.5
+    p16_token_conc_weight: float = 0.0
 
     # Memory & supervision caps:
     max_seq_len: int = 16384
@@ -1976,6 +2204,9 @@ class JointTrainConfig:
     max_router_qblocks: int = 24
     teacher_prefill_chunk_size: int = 4096
     mlp_token_chunk: int = 4096
+    offload_teacher_targets_to_cpu: bool = False
+    fine16_budget_threshold: int = 8192
+    page_continuity_alpha: float = 0.0
     gradient_checkpointing: bool = True
     prefill_backend: PrefillBackend | None = None
     vram_limit_gib: float = MAX_BF16_JOINT_VRAM_GIB
@@ -1994,7 +2225,6 @@ def build_joint_optimizer(
         raise RuntimeError("Install both Global-NoPE LoRA and H-NSAR before building optimizer.")
     model.assert_base_weights_frozen()
 
-    lora_params = model.lora_parameters()
     gate_params: list[nn.Parameter] = []
     cmp_fusion_params: list[nn.Parameter] = []
     for core_mod in model.hnsar_cores.values():
@@ -2003,18 +2233,63 @@ def build_joint_optimizer(
         cmp_fusion_params.extend(list(core_mod.cmp_branch.parameters()))
         cmp_fusion_params.extend(list(core_mod.fusion.parameters()))
 
-    for p in [*lora_params, *gate_params, *cmp_fusion_params]:
-        p.requires_grad_(True)
-
-    return torch.optim.AdamW(
-        [
+    param_groups: list[dict[str, Any]] = []
+    use_diff_lora_lr = cfg.qk_lora_lr is not None or cfg.vo_lora_lr is not None
+    if use_diff_lora_lr:
+        qk_lr = float(cfg.lora_lr if cfg.qk_lora_lr is None else cfg.qk_lora_lr)
+        vo_lr = float(cfg.lora_lr if cfg.vo_lora_lr is None else cfg.vo_lora_lr)
+        qk_params: list[nn.Parameter] = []
+        vo_params: list[nn.Parameter] = []
+        for l_idx in model.lora_manager.layer_indices:
+            for proj_name in model.lora_manager.config.target_projections:
+                mod = model.lora_manager.adapters[(l_idx, proj_name)]
+                if proj_name in ("q_proj", "k_proj"):
+                    mod.set_lora_trainable(qk_lr > 0.0)
+                    if qk_lr > 0.0:
+                        qk_params.extend([mod.lora_A, mod.lora_B])
+                else:
+                    mod.set_lora_trainable(vo_lr > 0.0)
+                    if vo_lr > 0.0:
+                        vo_params.extend([mod.lora_A, mod.lora_B])
+        if qk_params:
+            param_groups.append(
+                {
+                    "name": "global_nope_lora_qk",
+                    "params": qk_params,
+                    "lr": qk_lr,
+                    "base_lr": qk_lr,
+                    "weight_decay": float(cfg.weight_decay),
+                }
+            )
+        if vo_params:
+            param_groups.append(
+                {
+                    "name": "global_nope_lora_vo",
+                    "params": vo_params,
+                    "lr": vo_lr,
+                    "base_lr": vo_lr,
+                    "weight_decay": float(cfg.weight_decay),
+                }
+            )
+    else:
+        lora_params = model.lora_parameters()
+        for p in lora_params:
+            p.requires_grad_(True)
+        param_groups.append(
             {
                 "name": "global_nope_lora",
                 "params": lora_params,
                 "lr": float(cfg.lora_lr),
                 "base_lr": float(cfg.lora_lr),
                 "weight_decay": float(cfg.weight_decay),
-            },
+            }
+        )
+
+    for p in [*gate_params, *cmp_fusion_params]:
+        p.requires_grad_(True)
+
+    param_groups.extend(
+        [
             {
                 "name": "hnsar_attngate",
                 "params": gate_params,
@@ -2029,9 +2304,9 @@ def build_joint_optimizer(
                 "base_lr": float(cfg.hnsar_lr),
                 "weight_decay": float(cfg.weight_decay),
             },
-        ],
-        betas=(0.9, 0.95),
+        ]
     )
+    return torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
 
 
 def _resolve_active_budget_for_sample(
@@ -2104,18 +2379,20 @@ class BF16JointLoRAHNSARTrainer:
             raw_ids = sample.input_ids[: int(cfg.max_seq_len)]
             raw_mask = sample.loss_mask[: int(cfg.max_seq_len)]
             seq_len = int(raw_ids.shape[0])
-            if cfg.prefill_backend == "flex" and seq_len >= 2048 and (seq_len % 2048 != 0):
-                pad_target = min(int(cfg.max_seq_len), ((seq_len + 2047) // 2048) * 2048)
-                pad_n = pad_target - seq_len
-                if pad_n > 0:
-                    pad_id = int(getattr(self.model.config, "pad_token_id", 0) or 0)
-                    raw_ids = torch.cat(
-                        [raw_ids, torch.full((pad_n,), pad_id, dtype=raw_ids.dtype)], dim=0
-                    )
-                    raw_mask = torch.cat(
-                        [raw_mask, torch.zeros((pad_n,), dtype=raw_mask.dtype)], dim=0
-                    )
-                    seq_len = int(raw_ids.shape[0])
+            if cfg.prefill_backend == "flex" and seq_len >= 2048:
+                bucket = 16384 if seq_len > 16384 else 2048
+                if seq_len % bucket != 0:
+                    pad_target = min(int(cfg.max_seq_len), ((seq_len + bucket - 1) // bucket) * bucket)
+                    pad_n = pad_target - seq_len
+                    if pad_n > 0:
+                        pad_id = int(getattr(self.model.config, "pad_token_id", 0) or 0)
+                        raw_ids = torch.cat(
+                            [raw_ids, torch.full((pad_n,), pad_id, dtype=raw_ids.dtype)], dim=0
+                        )
+                        raw_mask = torch.cat(
+                            [raw_mask, torch.zeros((pad_n,), dtype=raw_mask.dtype)], dim=0
+                        )
+                        seq_len = int(raw_ids.shape[0])
 
             nom_b = (
                 int(active_budget)
@@ -2126,6 +2403,13 @@ class BF16JointLoRAHNSARTrainer:
             budgets_used.append(eff_b)
 
             ids_2d = raw_ids.to(device=dev, dtype=torch.long).unsqueeze(0)
+            use_cpu_offload = bool(cfg.offload_teacher_targets_to_cpu or seq_len > 32768)
+            eff_teacher_chunk = min(
+                int(cfg.teacher_prefill_chunk_size), 2048 if seq_len > 32768 else 4096
+            )
+            eff_mlp_chunk = min(
+                int(cfg.mlp_token_chunk), 2048 if seq_len > 32768 else int(cfg.mlp_token_chunk)
+            )
             teacher_targets = capture_bf16_teacher_targets(
                 model=self.model,
                 input_ids_2d=ids_2d,
@@ -2134,8 +2418,9 @@ class BF16JointLoRAHNSARTrainer:
                 max_kl_tokens=cfg.max_kl_tokens,
                 max_layer_align_tokens=cfg.max_layer_align_tokens,
                 max_router_qblocks=cfg.max_router_qblocks,
-                teacher_prefill_chunk_size=cfg.teacher_prefill_chunk_size,
+                teacher_prefill_chunk_size=eff_teacher_chunk,
                 answer_start=sample.answer_start,
+                offload_to_cpu=use_cpu_offload,
             )
 
             loss_micro, m_micro = forward_bf16_student_joint_losses(
@@ -2151,8 +2436,14 @@ class BF16JointLoRAHNSARTrainer:
                 layer_out_weight=cfg.layer_out_weight,
                 router_kl_weight=cfg.router_kl_weight,
                 key_conc_weight=cfg.key_conc_weight,
+                key_margin_weight=cfg.key_margin_weight,
+                key_margin_value=cfg.key_margin_value,
+                p16_token_conc_weight=cfg.p16_token_conc_weight,
+                freeze_vo_lora=(
+                    cfg.vo_lora_lr is not None and float(cfg.vo_lora_lr) <= 0.0
+                ),
                 gradient_checkpointing=cfg.gradient_checkpointing,
-                mlp_token_chunk=cfg.mlp_token_chunk,
+                mlp_token_chunk=eff_mlp_chunk,
             )
             (loss_micro / float(n_accum)).backward()
 
@@ -2922,6 +3213,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_tr.add_argument("--init-lora-path", type=str, default="")
     p_tr.add_argument("--lora-rank", type=int, default=16)
     p_tr.add_argument("--lora-alpha", type=float, default=32.0)
+    p_tr.add_argument("--qk-lora-rank", type=int, default=None)
+    p_tr.add_argument("--vo-lora-rank", type=int, default=None)
+    p_tr.add_argument("--qk-lora-alpha", type=float, default=None)
+    p_tr.add_argument("--vo-lora-alpha", type=float, default=None)
     p_tr.add_argument(
         "--lora-targets",
         type=str,
@@ -2932,12 +3227,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_tr.add_argument("--grad-accum-steps", type=int, default=1)
     p_tr.add_argument("--max-seq-len", type=int, default=16384)
     p_tr.add_argument("--lora-lr", type=float, default=1.0e-4)
+    p_tr.add_argument("--qk-lora-lr", type=float, default=None)
+    p_tr.add_argument("--vo-lora-lr", type=float, default=None)
     p_tr.add_argument("--attngate-lr", type=float, default=2.0e-4)
     p_tr.add_argument("--hnsar-lr", type=float, default=3.0e-4)
     p_tr.add_argument("--kl-weight", type=float, default=1.0)
     p_tr.add_argument("--layer-out-weight", type=float, default=0.25)
     p_tr.add_argument("--router-kl-weight", type=float, default=0.35)
     p_tr.add_argument("--key-conc-weight", type=float, default=0.25)
+    p_tr.add_argument("--key-margin-weight", type=float, default=0.0)
+    p_tr.add_argument("--key-margin-value", type=float, default=1.5)
+    p_tr.add_argument("--p16-token-conc-weight", type=float, default=0.0)
+    p_tr.add_argument("--mlp-token-chunk", type=int, default=4096)
+    p_tr.add_argument("--offload-teacher-targets-to-cpu", action="store_true")
+    p_tr.add_argument("--fine16-budget-threshold", type=int, default=8192)
+    p_tr.add_argument("--page-continuity-alpha", type=float, default=0.0)
     p_tr.add_argument("--prefill-backend", type=str, default="auto")
     p_tr.add_argument("--save-every", type=int, default=20)
     p_tr.add_argument("--attn-impl", type=str, default="sdpa")
@@ -3005,10 +3309,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "train-joint":
         dataset = JointSelfReplayDataset.from_manifest(args.replay_manifest)
+        eff_rank = int(args.qk_lora_rank) if args.qk_lora_rank is not None else int(args.lora_rank)
+        eff_alpha = (
+            float(args.qk_lora_alpha)
+            if args.qk_lora_alpha is not None
+            else (float(2 * eff_rank) if args.qk_lora_rank is not None else float(args.lora_alpha))
+        )
         lora_cfg = GlobalNoPELoRAConfig(
-            rank=int(args.lora_rank),
-            alpha=float(args.lora_alpha),
+            rank=eff_rank,
+            alpha=eff_alpha,
             target_projections=_parse_str_csv(args.lora_targets),
+            qk_rank=int(args.qk_lora_rank) if args.qk_lora_rank is not None else None,
+            vo_rank=int(args.vo_lora_rank) if args.vo_lora_rank is not None else None,
+            qk_alpha=float(args.qk_lora_alpha) if args.qk_lora_alpha is not None else None,
+            vo_alpha=float(args.vo_lora_alpha) if args.vo_lora_alpha is not None else None,
         )
         init_hnsar = Path(args.init_hnsar_path) if args.init_hnsar_path else None
         resolved_backend: PrefillBackend = (
@@ -3026,6 +3340,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 budget_cap=8192,
                 fusion_mode="online_lse",
                 prefill_backend=resolved_backend,
+                fine16_budget_threshold=int(args.fine16_budget_threshold),
+                page_continuity_alpha=float(args.page_continuity_alpha),
                 enable_router_ste=True,
             ),
         )
@@ -3037,13 +3353,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             grad_accum_steps=int(args.grad_accum_steps),
             budgets=_parse_int_csv(args.budgets),
             lora_lr=float(args.lora_lr),
+            qk_lora_lr=args.qk_lora_lr,
+            vo_lora_lr=args.vo_lora_lr,
             attngate_lr=float(args.attngate_lr),
             hnsar_lr=float(args.hnsar_lr),
             kl_weight=float(args.kl_weight),
             layer_out_weight=float(args.layer_out_weight),
             router_kl_weight=float(args.router_kl_weight),
             key_conc_weight=float(args.key_conc_weight),
+            key_margin_weight=float(args.key_margin_weight),
+            key_margin_value=float(args.key_margin_value),
+            p16_token_conc_weight=float(args.p16_token_conc_weight),
             max_seq_len=int(args.max_seq_len),
+            mlp_token_chunk=int(args.mlp_token_chunk),
+            offload_teacher_targets_to_cpu=bool(args.offload_teacher_targets_to_cpu),
+            fine16_budget_threshold=int(args.fine16_budget_threshold),
+            page_continuity_alpha=float(args.page_continuity_alpha),
             save_every=int(args.save_every),
             vram_limit_gib=float(args.vram_limit_gib),
             max_vm_uptime_hours=float(args.max_vm_uptime_hours),
@@ -3056,22 +3381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "smoke-eval":
         dataset = JointSelfReplayDataset.from_manifest(args.replay_manifest)
-        from safetensors import safe_open
-
-        with safe_open(args.lora_path, framework="pt", device="cpu") as sf:
-            meta = sf.metadata() or {}
-        lora_cfg = GlobalNoPELoRAConfig(
-            rank=int(meta.get("rank", 16)),
-            alpha=float(meta.get("alpha", 32.0)),
-            target_projections=tuple(
-                json.loads(
-                    meta.get(
-                        "target_projections",
-                        json.dumps(list(DEFAULT_LORA_TARGET_PROJECTIONS)),
-                    )
-                )
-            ),
-        )
+        lora_cfg = GlobalNoPELoRAConfig.from_safetensors(args.lora_path)
         model = MuseGlimmerBF16LoRACausalLM.from_pretrained(
             checkpoint_dir=args.model_path,
             device=dev,

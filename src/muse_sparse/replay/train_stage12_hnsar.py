@@ -188,6 +188,14 @@ def load_hnsar_router_checkpoint(
             fusion_mode if fusion_mode is not None else default_fusion  # type: ignore[assignment]
         )
         cfg_kwargs: dict[str, Any] = {"fusion_mode": resolved_fusion}
+        if "fine16_budget_threshold" in manifest_meta:
+            cfg_kwargs["fine16_budget_threshold"] = int(manifest_meta["fine16_budget_threshold"])
+        elif "fine16_budget_threshold" in header_meta:
+            cfg_kwargs["fine16_budget_threshold"] = int(header_meta["fine16_budget_threshold"])
+        if "page_continuity_alpha" in manifest_meta:
+            cfg_kwargs["page_continuity_alpha"] = float(manifest_meta["page_continuity_alpha"])
+        elif "page_continuity_alpha" in header_meta:
+            cfg_kwargs["page_continuity_alpha"] = float(header_meta["page_continuity_alpha"])
         if config_overrides is not None:
             cfg_kwargs.update(config_overrides)
         cfg = HNSARConfig(**cfg_kwargs)
@@ -219,6 +227,12 @@ def load_hnsar_router_checkpoint(
                 manifest_meta.get(
                     "fine16_budget_threshold",
                     header_meta.get("fine16_budget_threshold", 8192),
+                )
+            ),
+            "page_continuity_alpha": float(
+                manifest_meta.get(
+                    "page_continuity_alpha",
+                    header_meta.get("page_continuity_alpha", 0.0),
                 )
             ),
             "global_layer_indices": list(

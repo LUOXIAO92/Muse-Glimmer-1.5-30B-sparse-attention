@@ -197,7 +197,11 @@ def make_tiny_muse_glimmer_text_config(
 
 @dataclass(frozen=True)
 class GlobalNoPELoRAConfig:
-    """Hyperparameters for ultra-lightweight 13-layer Global-NoPE ``QKV(/O)`` LoRA adapters."""
+    """Hyperparameters for ultra-lightweight 13-layer Global-NoPE ``QKV(/O)`` LoRA adapters.
+
+    Supports both uniform rank (``rank``, ``alpha``) and asymmetric QK vs VO ranks
+    (e.g., ``qk_rank=32, vo_rank=4``, with ``alpha_p = 2 * rank_p`` by default).
+    """
 
     rank: int = 16
     alpha: float = 32.0
@@ -205,6 +209,10 @@ class GlobalNoPELoRAConfig:
     target_projections: tuple[str, ...] = DEFAULT_LORA_TARGET_PROJECTIONS
     layer_indices: tuple[int, ...] | None = None
     param_dtype: torch.dtype = torch.float32
+    qk_rank: int | None = None
+    vo_rank: int | None = None
+    qk_alpha: float | None = None
+    vo_alpha: float | None = None
 
     def __post_init__(self) -> None:
         if int(self.rank) <= 0:
@@ -213,7 +221,13 @@ class GlobalNoPELoRAConfig:
             raise ValueError(f"LoRA alpha must be non-negative, got {self.alpha}")
         if not (0.0 <= float(self.dropout) < 1.0):
             raise ValueError(f"LoRA dropout must be in [0, 1), got {self.dropout}")
+        if self.qk_rank is not None and int(self.qk_rank) <= 0:
+            raise ValueError(f"qk_rank must be positive when set, got {self.qk_rank}")
+        if self.vo_rank is not None and int(self.vo_rank) < 0:
+            raise ValueError(f"vo_rank must be >= 0 when set, got {self.vo_rank}")
         projs = tuple(str(p) for p in self.target_projections)
+        if self.vo_rank == 0:
+            projs = tuple(p for p in projs if p not in ("v_proj", "o_proj"))
         if not projs:
             raise ValueError("target_projections must be non-empty.")
         invalid = [p for p in projs if p not in ALLOWED_LORA_TARGET_PROJECTIONS]
@@ -229,6 +243,85 @@ class GlobalNoPELoRAConfig:
             object.__setattr__(
                 self, "layer_indices", tuple(int(i) for i in self.layer_indices)
             )
+
+    def rank_for_projection(self, proj_name: str) -> int:
+        if proj_name in ("q_proj", "k_proj") and self.qk_rank is not None:
+            return int(self.qk_rank)
+        if proj_name in ("v_proj", "o_proj") and self.vo_rank is not None:
+            return int(self.vo_rank)
+        return int(self.rank)
+
+    def alpha_for_projection(self, proj_name: str) -> float:
+        if proj_name in ("q_proj", "k_proj"):
+            if self.qk_alpha is not None:
+                return float(self.qk_alpha)
+            if self.qk_rank is not None:
+                return float(2.0 * int(self.qk_rank))
+        if proj_name in ("v_proj", "o_proj"):
+            if self.vo_alpha is not None:
+                return float(self.vo_alpha)
+            if self.vo_rank is not None:
+                return float(2.0 * int(self.vo_rank))
+        return float(self.alpha)
+
+    def scaling_for_projection(self, proj_name: str) -> float:
+        return self.alpha_for_projection(proj_name) / float(
+            max(1, self.rank_for_projection(proj_name))
+        )
+
+    def rank_by_projection(self) -> dict[str, int]:
+        return {p: self.rank_for_projection(p) for p in self.target_projections}
+
+    def alpha_by_projection(self) -> dict[str, float]:
+        return {p: self.alpha_for_projection(p) for p in self.target_projections}
+
+    def scaling_by_projection(self) -> dict[str, float]:
+        return {p: self.scaling_for_projection(p) for p in self.target_projections}
+
+    @classmethod
+    def from_safetensors(cls, lora_path: str | Path) -> "GlobalNoPELoRAConfig":
+        """Reconstruct uniform or asymmetric ``GlobalNoPELoRAConfig`` from safetensors header/shapes."""
+        with safe_open(str(lora_path), framework="pt", device="cpu") as sf:
+            meta = sf.metadata() or {}
+            tensor_shapes = {k: tuple(sf.get_tensor(k).shape) for k in sf.keys() if k.endswith(".lora_A")}
+        target_projs = tuple(
+            json.loads(
+                meta.get(
+                    "target_projections",
+                    json.dumps(list(DEFAULT_LORA_TARGET_PROJECTIONS)),
+                )
+            )
+        )
+        base_rank = int(meta.get("rank", 16))
+        base_alpha = float(meta.get("alpha", float(2 * base_rank)))
+
+        rank_map: dict[str, int] = {}
+        if "rank_by_projection" in meta:
+            rank_map = {str(k): int(v) for k, v in json.loads(meta["rank_by_projection"]).items()}
+        else:
+            for k, shp in tensor_shapes.items():
+                parts = k.split(".")
+                if len(parts) == 5 and parts[3] in ALLOWED_LORA_TARGET_PROJECTIONS:
+                    rank_map[parts[3]] = int(shp[0])
+
+        alpha_map: dict[str, float] = {}
+        if "alpha_by_projection" in meta:
+            alpha_map = {str(k): float(v) for k, v in json.loads(meta["alpha_by_projection"]).items()}
+
+        qk_r = next((rank_map[p] for p in ("q_proj", "k_proj") if p in rank_map), None)
+        vo_r = next((rank_map[p] for p in ("v_proj", "o_proj") if p in rank_map), None)
+        qk_a = next((alpha_map[p] for p in ("q_proj", "k_proj") if p in alpha_map), None)
+        vo_a = next((alpha_map[p] for p in ("v_proj", "o_proj") if p in alpha_map), None)
+
+        return cls(
+            rank=base_rank,
+            alpha=base_alpha,
+            target_projections=target_projs,
+            qk_rank=qk_r if (qk_r is not None and qk_r != base_rank) else None,
+            vo_rank=vo_r if (vo_r is not None and vo_r != base_rank) else None,
+            qk_alpha=qk_a,
+            vo_alpha=vo_a,
+        )
 
     @property
     def scaling(self) -> float:
@@ -387,8 +480,8 @@ class GlobalNoPELoRAManager:
                     cur = cur.base_linear
                 wrapped = GlobalNoPELoRALinear(
                     base_linear=cur,
-                    rank=cfg.rank,
-                    alpha=cfg.alpha,
+                    rank=cfg.rank_for_projection(proj_name),
+                    alpha=cfg.alpha_for_projection(proj_name),
                     dropout=cfg.dropout,
                     param_dtype=cfg.param_dtype,
                     lora_enabled=lora_enabled,
@@ -463,6 +556,9 @@ class GlobalNoPELoRAManager:
         tensors = self.export_state_dict(storage_dtype=storage_dtype)
         num_params = sum(int(t.numel()) for t in tensors.values())
 
+        rank_map = self.config.rank_by_projection()
+        alpha_map = self.config.alpha_by_projection()
+        scaling_map = self.config.scaling_by_projection()
         header_meta: dict[str, str] = {
             "schema_version": LORA_SCHEMA_VERSION,
             "format": "muse_sparse_global_nope_lora",
@@ -470,6 +566,9 @@ class GlobalNoPELoRAManager:
             "rank": str(self.config.rank),
             "alpha": f"{float(self.config.alpha):.6f}",
             "scaling": f"{self.config.scaling:.8f}",
+            "rank_by_projection": json.dumps(rank_map, sort_keys=True),
+            "alpha_by_projection": json.dumps(alpha_map, sort_keys=True),
+            "scaling_by_projection": json.dumps(scaling_map, sort_keys=True),
             "target_projections": json.dumps(list(self.config.target_projections)),
             "global_layer_indices": json.dumps(list(self.layer_indices)),
             "num_parameters": str(num_params),
@@ -498,6 +597,8 @@ class GlobalNoPELoRAManager:
             "rank": int(self.config.rank),
             "alpha": float(self.config.alpha),
             "scaling": float(self.config.scaling),
+            "rank_by_projection": rank_map,
+            "alpha_by_projection": alpha_map,
             "target_projections": list(self.config.target_projections),
             "global_layer_indices": list(self.layer_indices),
             "storage_dtype": header_meta["storage_dtype"],
@@ -521,6 +622,13 @@ class GlobalNoPELoRAManager:
                 header_meta = dict(sf.metadata())
             for k in sf.keys():
                 loaded_tensors[k] = sf.get_tensor(k)
+
+        scaling_by_proj: dict[str, float] = {}
+        if "scaling_by_projection" in header_meta:
+            scaling_by_proj = {
+                str(k): float(v)
+                for k, v in json.loads(header_meta["scaling_by_projection"]).items()
+            }
 
         expected_keys: set[str] = set()
         missing: list[str] = []
@@ -556,7 +664,9 @@ class GlobalNoPELoRAManager:
                     mod.lora_B.copy_(
                         tb.to(device=mod.lora_B.device, dtype=mod.lora_B.dtype)
                     )
-                    if "scaling" in header_meta:
+                    if proj_name in scaling_by_proj:
+                        mod.scaling = float(scaling_by_proj[proj_name])
+                    elif "scaling" in header_meta:
                         mod.scaling = float(header_meta["scaling"])
                     elif "alpha" in header_meta and "rank" in header_meta:
                         mod.alpha = float(header_meta["alpha"])
@@ -1151,6 +1261,7 @@ class MuseGlimmerBF16LoRACausalLM(nn.Module):
                     "fusion_mode": hnsar_config.fusion_mode,
                     "prefill_backend": hnsar_config.prefill_backend,
                     "fine16_budget_threshold": hnsar_config.fine16_budget_threshold,
+                    "page_continuity_alpha": hnsar_config.page_continuity_alpha,
                     "enable_router_ste": hnsar_config.enable_router_ste,
                     "router_ste_weight": hnsar_config.router_ste_weight,
                 }

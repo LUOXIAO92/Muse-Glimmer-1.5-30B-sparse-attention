@@ -2,10 +2,11 @@
 
 This document provides the full numerical tables behind the visual charts in [`../README.md`](../README.md), along with the complete environment-variable reference for one-click `vLLM` Docker serving.
 
-- **Raw Machine-Readable Metrics**: [`../results/t10_final_pareto_metrics.json`](../results/t10_final_pareto_metrics.json) & [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json)
+- **Raw Machine-Readable Metrics**: [`../results/t10_final_pareto_metrics.json`](../results/t10_final_pareto_metrics.json), [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json), & [`../results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json`](../results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json)
+- **Phase-2B Ultra-Low-Budget RULER (`512–32k`), 6-Variant Hyperparameter Matrix, SVD Analysis, & Official Model Card Report**: [`./phase2_ruler_tuning_and_modelcard_report.md`](./phase2_ruler_tuning_and_modelcard_report.md)
 - **Live Multimodal Head-to-Head & `2k–256k` `FULL CUDAGraph` Speed Report**: [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md)
 - **Full Research & Ablation Report**: [`./final_sparse_attention_report.md`](./final_sparse_attention_report.md)
-- **Reproducible Chart Generator**: [`../scripts/generate_readme_charts.py`](../scripts/generate_readme_charts.py)
+- **Reproducible Chart Generators**: [`../scripts/generate_readme_charts.py`](../scripts/generate_readme_charts.py) & [`../scripts/plot_phase2b_ruler_and_modelcard.py`](../scripts/plot_phase2b_ruler_and_modelcard.py)
 
 ---
 
@@ -61,8 +62,10 @@ All 15 environment variables supported by [`../docker-compose.yml`](../docker-co
 | :--- | :--- | :--- |
 | `MODEL_PATH` | *(required on host)* | Host path to read-only `Muse-Glimmer-1.5-30B-NVFP4` directory (mounted `:ro` into `/models/Muse-Glimmer-1.5-30B-NVFP4`) |
 | `MUSE_SPARSE_ENABLE` | `1` | `1` activates the 13-layer Global NoPE sparse plugin; `0` runs unmodified dense `vLLM` |
-| `MUSE_SPARSE_MODE` | `hnsar` | `hnsar` (`H-NSAR` `6.29M`-param learned sparse router + coarse-summary merge), `quest_calibrated` (`832` static head weights, router-free), `quest_free` (zero-parameter training-free baseline) |
-| `MUSE_SPARSE_BUDGET` | `8192` | `16384`, `8192`, `4096`, `2048` (or any integer `>= 16`), `top_2pct`, `top_1pct` (`min = 2048`, `cap = 16384`) |
+| `MUSE_SPARSE_MODE` | `hnsar` | `hnsar` (`H-NSAR` `6.29M`-param learned sparse router + coarse-summary merge), `hnsar_lora` (one-click Phase-2B `13.64M`-param Pure `QK-Only` LoRA `r=32` + `H-NSAR` routers, auto-bundled in `weights/`), `quest_calibrated` (`832` static head weights, router-free), `quest_free` (zero-parameter training-free baseline) |
+| `MUSE_SPARSE_BUDGET` | `8192` | `16384`, `8192`, `4096`, `2048`, `1024` (or any integer `>= 16`), `top_2pct`, `top_1pct` (`min = 2048`, `cap = 16384`) |
+| `MUSE_SPARSE_WEIGHTS_PATH` | *(auto)* | Optional override for `H-NSAR` router `.safetensors` (auto-selects bundled Phase-1 `weights/hnsar_stage3_routers_bf16.safetensors` for `hnsar` or bundled Phase-2B `weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors` for `hnsar_lora`) |
+| `MUSE_SPARSE_LORA_PATH` | *(auto)* | Optional override for Global-NoPE LoRA `.safetensors` (alias `MUSE_GLOBAL_NOPE_LORA_PATH`; auto-selects bundled `weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors` when `MUSE_SPARSE_MODE=hnsar_lora`, or `none` for `hnsar`) |
 | `MUSE_SPARSE_LOG_EVERY` | `64` | Interval (in sparse Layer-51 steps) for `[muse_sparse]` active KV ratio telemetry logs |
 | `SERVED_MODEL_NAME` | `muse-glimmer-1.5-30b-sparse` | OpenAI model ID exposed on `/v1/models`, `/v1/chat/completions`, and `/v1/completions` |
 | `MAX_MODEL_LEN` | `65536` | Maximum context length allocated by `vLLM` (`65536`–`131072` fits comfortably on 1× 32 GB GPU) |
@@ -111,3 +114,29 @@ All 4 configurations verified `Capturing CUDA graphs (FULL): 100%` across all 52
 | **`128k`** (`130,309` tok) | `60.70 tok/s` / `22.75 s` | **`61.81 tok/s`** / **`15.29 s`** | **`62.43 tok/s`** / **`14.39 s`** | **`64.27 tok/s`** / **`14.40 s`** | `c=2`: **All 3 beat Full** (`124.9` / `123.0` / `122.0` vs `113.0`, **`+10.5%`**) |
 | **`192k`** (`195,418` tok) | `58.67 tok/s` / `42.69 s` | **`60.49 tok/s`** / **`23.68 s`** | **`61.44 tok/s`** / **`22.05 s`** | **`63.66 tok/s`** / **`22.30 s`** | All 3 beat Full on **both** decode (`+3.1%–8.5%`) & TTFT (`1.80×–1.94×`) |
 | **`256k`** (`260,586` tok) | `56.20 tok/s` / `67.69 s` | **`60.71 tok/s` (`+8.0%`)** / **`29.98 s` (`2.26×`)** | **`60.76 tok/s` (`+8.1%`)** / **`29.06 s` (`2.33×`)** | **`63.10 tok/s` (`+12.3%`)** / **`30.37 s` (`2.23×`)** | All 3 beat Full on **both** decode (`+8.0%–12.3%`) & TTFT (`2.23×–2.33×`) |
+
+---
+
+## 5. Phase-2B Ultra-Low-Budget RULER (`512–32k`), 6-Variant Hyperparameter Matrix, & Official Model Card Benchmarks (`BF16`)
+
+Full per-horizon matrices, 13-layer SVD singular-value spectrum (`r = 16 → 24 → 32 → 256`), and detailed ablations are published in [`./phase2_ruler_tuning_and_modelcard_report.md`](./phase2_ruler_tuning_and_modelcard_report.md) and [`../results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json`](../results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json).
+
+### 5.1 6-Variant Hyperparameter & Ultra-Low-Budget RULER Summary (`16k–128k`)
+
+| Variant | Targets (`r_QK / r_VO`) | Total Params | Budget Curriculum | `32k` Held-Out KL (`8k / 4k / 2k / 1k`) ↓ | RULER 4-Len Avg (`8k / 4k / 2k / 1k`) ↑ | `128k` RULER (`2k / 4k / 8k / 16k / 32k`) ↑ |
+| :--- | :---: | ---: | :--- | :---: | :---: | :---: |
+| `Phase-1 H-NSAR` | None (`0 / 0`) | `6.29M` | `[16k, 8k, 4k, 2k]` | `0.0034 / 0.0123 / 0.0287 / 0.0839` | `85.53 / 72.50 / 54.33 / 30.48%` | `40.0 / 48.9 / 71.5 / 74.6 / 84.6%` |
+| `Phase-2A QK-Only` | `Q, K` (`16 / 0`) | `9.96M` | `[8k, 4k, 2k, 16k]` | `0.0103 / 0.0242 / — / —` | `84.42 / 74.52 / 62.60 / 32.69%` | `41.9 / 53.9 / 68.9 / 83.1 / 83.1%` |
+| `Phase-2A QKV/O` | `Q, K, V, O` (`16 / 16`) | `13.64M` | `[8k, 4k, 2k, 16k]` | `0.0112 / 0.0219 / — / —` | `86.78 / 76.06 / 66.16 / —` | `40.0 / 51.5 / 78.5 / 78.5 / 86.2%` |
+| `Phase-2B QK-Tuned` | `Q, K` (`24 / 0`) | `11.80M` | `[8k, 4k, 8k, 2k, 8k, 16k]` | `0.0243 / 0.0274 / 0.0391 / 0.0949` | `89.23 / 72.88 / 58.80 / 42.40%` | `40.4 / 51.9 / 69.6 / 82.3 / 99.2%` |
+| `Phase-2B Asym QK32+VO4` | `Q, K, V, O` (`32 / 4`) | `14.55M` | `[8k, 4k, 2k, 1k, 4k, 2k]` | **`0.0193 / 0.0218 / 0.0293`** `/ 0.0760` | `85.58 / 73.56 / 61.83 / 39.43%` | `46.2 / 59.6 / 67.7 / 86.2 / 99.2%` |
+| **`Phase-2B Pure QK r=32` *(Champion)*** | **`Q, K` (`32 / 0`)** | **`13.64M`** | **`[8k, 4k, 2k, 1k, 4k, 2k]`** | `0.0230 / 0.0239 / 0.0296 /` **`0.0755`** | **`89.91 / 74.08 / 62.40 / 42.89%`** | **`55.4 / 61.9 / 78.1 / 88.9 / 100.0%`** |
+
+### 5.2 Direct Official `Muse Glimmer 1.5` Model Card Long-Context & Multimodal Head-to-Head (`1.8B ViT-G/14` Intact)
+
+| Benchmark | Split & Avg Prompt Tokens | Published Model Card | Measured `Full Attention BF16` | Measured `Pure QK r=32 @ 8,192` | Measured `Pure QK r=32` Aggressive (`@ 4k / @ 2k`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`MLCR (AA)`** | `AA-LCR` v1.1 (`n=28`, `94.4k` tok) | `23.3%` | **`78.57%`** | **`67.86%`** (`11.5×`, `86.4%` ret.) | **`67.86%`** (`@ 4,096`, `23.0×`, zero drop) |
+| **`Screenspot pro (Original)`** | `ScreenSpot-Pro` (`n=48`, `4.3k` tok) | `72.6%` | **`62.50%`** | **`62.50%`** (`+0.00%` exact parity) | **`64.58%`** (`@ 2,048`, **`+2.08 pp` > Full!**) |
+| **`MMMU Pro`** | `MMMU_Pro` (`n=60`, `1.3k+0.9k` tok) | `80.0%` | **`61.66%`** | `58.34%` (`vision 60.0%` parity) | **`63.34%`** (`@ 2,048`, **`+1.68 pp` > Full!**) |
+| **`Chartography (Original)`** | `Chartography-v1.1` (`n=2` public) | `29.8%` | `0.00%` (`0/2`) | `0.00%` (`0/2`, exact parity) | `0.00%` (`0/2` `@ 2,048`, exact parity) |

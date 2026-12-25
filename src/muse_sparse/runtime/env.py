@@ -50,6 +50,15 @@ DEFAULT_BUNDLED_HNSAR_SAFETENSORS: Path = _resolve_bundled_asset(
 DEFAULT_BUNDLED_HNSAR_MANIFEST: Path = _resolve_bundled_asset(
     "weights/router_manifest.json"
 )
+DEFAULT_BUNDLED_PHASE2B_HNSAR_SAFETENSORS: Path = _resolve_bundled_asset(
+    "weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors"
+)
+DEFAULT_BUNDLED_PHASE2B_LORA_SAFETENSORS: Path = _resolve_bundled_asset(
+    "weights/global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors"
+)
+DEFAULT_BUNDLED_PHASE2B_MANIFEST: Path = _resolve_bundled_asset(
+    "weights/phase2b_joint_manifest.json"
+)
 DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON: Path = _resolve_bundled_asset(
     "configs/calibrated_qhead_weights.json"
 )

@@ -23,9 +23,11 @@ Environment overrides:
   PORT                    Host/container HTTP port (default: 8000)
   MUSE_SPARSE_ENABLE      1 (sparse Global NoPE active) | 0 (dense vLLM baseline)
   MUSE_SPARSE_MODE        hnsar (default, 6.29M-param sparse router + coarse-summary merge)
+                        | hnsar_lora (one-click Phase-2B Pure QK-Only LoRA r=32 + H-NSAR routers, 13.64M params; best extreme-compression & 128k accuracy)
                         | quest_calibrated (router-free head-calibrated Quest + XAttention, 832 static head weights)
                         | quest_free (training-free Quest + XAttention baseline, 0 parameters)
-  MUSE_SPARSE_BUDGET      8192 (default) | 16384 | 4096 | 2048 | top_2pct | top_1pct
+  MUSE_SPARSE_BUDGET      8192 (default) | 16384 | 4096 | 2048 | 1024 | top_2pct | top_1pct
+  MUSE_SPARSE_LORA_PATH   Optional path override for Global-NoPE LoRA safetensors (auto-bundled when MUSE_SPARSE_MODE=hnsar_lora)
   LANGUAGE_MODEL_ONLY     0 (default, full Vision + Text multimodal) | 1 (text-only)
   MAX_MODEL_LEN           Maximum context length (default: 65536)
   GPU_MEMORY_UTILIZATION  vLLM GPU memory fraction (default: 0.88)
