@@ -317,10 +317,12 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
 
         self.assertEqual(
             SUPPORTED_SPARSE_MODES,
-            ("hnsar", "quest_calibrated", "quest_free"),
+            ("hnsar", "hnsar_v3", "quest_calibrated", "quest_free"),
         )
         for mode_in, exp_mode in (
             ("hnsar", "hnsar"),
+            ("hnsar_v3", "hnsar_v3"),
+            ("phase3", "hnsar_v3"),
             ("stage3_hnsar", "hnsar"),
             ("tier2_hnsar", "hnsar"),
             ("quest_calibrated", "quest_calibrated"),

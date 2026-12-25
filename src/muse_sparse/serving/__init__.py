@@ -1,5 +1,9 @@
 """Native vLLM general_plugins sparse-attention serving integration for Muse-Glimmer-1.5-30B."""
 
+from .triton_sparse_decode_v3 import (
+    run_triton_cudagraph_sparse_decode_v3,
+    update_v3_subblock4_cache_static_decode,
+)
 from .vllm_plugin import (
     SUPPORTED_SPARSE_MODES,
     GlobalNoPELoRALayerTensors,
@@ -38,4 +42,6 @@ __all__ = [
     "register_vllm_sparse_plugin",
     "reset_sparse_plugin_telemetry",
     "reset_vllm_lora_pack_cache",
+    "run_triton_cudagraph_sparse_decode_v3",
+    "update_v3_subblock4_cache_static_decode",
 ]
