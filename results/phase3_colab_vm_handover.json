@@ -1,0 +1,66 @@
+{
+  "bf16_checkpoint": {
+    "expected_shards": 12,
+    "language_backbone_tensors": 627,
+    "model_id": "meta-models/Muse-Glimmer-1.5-30B",
+    "multimodal_vision_tower_included": true,
+    "precision": "BF16",
+    "total_shard_gib": 55.463,
+    "total_tensors": 1436,
+    "verified_shards": 12,
+    "vision_tower_tensors": 809
+  },
+  "bf16_shard_count": 12,
+  "bf16_tensor_count": 1436,
+  "free_disk_gib": 177.248,
+  "gpu": {
+    "accelerator": "G4",
+    "compute_capability": "12.0",
+    "cuda_version": "13.0",
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "torch_version": "2.14.1+cu130",
+    "vram_gib": 94.971
+  },
+  "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "hardware_policy": {
+    "active_assignments": 1,
+    "allowed_targets": [
+      "G4",
+      "A100_HIGH_MEM"
+    ],
+    "execution_mode": "jupyter_ipynb_only",
+    "h100_used": false,
+    "poll_interval_sec": 1.5,
+    "polling_mode": "async_1.5s_pipeline"
+  },
+  "packages": {
+    "Pillow": "13.0.0",
+    "datasets": "5.0.1",
+    "flashinfer": true,
+    "hf_transfer": "0.1.9",
+    "pyarrow": "27.0.0",
+    "safetensors": "0.8.0",
+    "torch": "2.14.1+cu130",
+    "transformers": "5.27.1",
+    "triton": "3.8.0"
+  },
+  "phase": "phase3_colab_vm_handover",
+  "ready": true,
+  "schema_version": 1,
+  "self_replay_cache": {
+    "pre_uploaded": true,
+    "seq_lens": [
+      16384,
+      32768
+    ],
+    "sha256_verified": true,
+    "shard_count": 2,
+    "total_bytes": 5909482,
+    "total_samples": 32,
+    "total_tokens": 650960
+  },
+  "session_alias": "muse-train",
+  "task_id": "29",
+  "vm_warm_and_active": true,
+  "vram_gib": 94.971
+}
