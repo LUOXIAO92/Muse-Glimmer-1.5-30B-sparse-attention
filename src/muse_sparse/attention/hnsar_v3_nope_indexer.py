@@ -46,10 +46,18 @@ from typing import Any, Literal
 from ..runtime.env import (
     GLOBAL_NOPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
+    compat_flash_attn_func,
     ensure_runtime_path,
 )
 
 ensure_runtime_path()
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
 
 from safetensors import safe_open
 from safetensors.torch import save_file as save_safetensors_file
@@ -61,20 +69,281 @@ from ..kv_cache.hierarchical_paged_kv import HierarchicalPagedKVCache, KVCacheMo
 from ..kv_cache.summary_quantization import (
     QuantizedSummaryTensor,
     SummaryKVMode,
+    dequantize_fp8_e4m3_per_vector,
     normalize_summary_kv_mode,
     quantize_dequantize_summary,
+    quantize_fp8_e4m3_per_vector,
 )
 from .hnsar_attention import (
     FusionMode,
     HNSARBranchFusion,
     HNSARCoarseCompressionBranch,
+    _SharedHNSARKernelWorkspaces,
     build_flex_block_mask_from_2kv,
     _get_compiled_flex_attention,
 )
 
-HNSARv3PrefillBackend = Literal["auto", "flex", "reference"]
+HNSARv3PrefillBackend = Literal["auto", "triton", "flex", "reference"]
 HNSAR_V3_SCHEMA_VERSION: str = "3.0"
 _INV_SOFTPLUS_1: float = math.log(math.e - 1.0)  # softplus(0 + _INV_SOFTPLUS_1) == 1.0
+_LOG2E: float = 1.4426950408889634
+_LN2: float = math.log(2.0)
+
+
+if triton is not None:
+
+    @triton.jit
+    def _triton_compact_p16_mask_kernel(
+        mask_ptr,
+        sm_g,
+        sm_r,
+        sm_p,
+        sel_p_ptr,
+        sel_cnt_ptr,
+        num_tiles,
+        num_pages,
+        max_sel_p,
+        BLOCK_P: tl.constexpr,
+    ):
+        g = tl.program_id(0)
+        r = tl.program_id(1)
+        row_base = g * sm_g + r * sm_r
+        out_base = (g * num_tiles + r) * max_sel_p
+        cnt = tl.zeros((), dtype=tl.int32)
+        p_offs = tl.arange(0, BLOCK_P)
+        for p0 in range(0, num_pages, BLOCK_P):
+            p_idx = p0 + p_offs
+            in_p = p_idx < num_pages
+            m_val = tl.load(mask_ptr + row_base + p_idx * sm_p, mask=in_p, other=0) != 0
+            m_i = m_val.to(tl.int32)
+            cs = tl.cumsum(m_i, axis=0)
+            out_pos = cnt + cs - 1
+            tl.store(
+                sel_p_ptr + out_base + out_pos,
+                p_idx.to(tl.int32),
+                mask=m_val & (out_pos < max_sel_p),
+            )
+            cnt += tl.sum(m_i, axis=0)
+        tl.store(sel_cnt_ptr + g * num_tiles + r, tl.minimum(cnt, max_sel_p))
+
+    @triton.jit
+    def _triton_p16_block_sparse_prefill_kernel(
+        q_ptr,
+        sq_h,
+        sq_t,
+        sq_d,
+        k_ptr,
+        sk_g,
+        sk_t,
+        sk_d,
+        v_ptr,
+        sv_g,
+        sv_t,
+        sv_d,
+        sel_p_ptr,
+        sel_cnt_ptr,
+        u_out_ptr,
+        su_h,
+        su_t,
+        su_d,
+        lse_out_ptr,
+        sl_h,
+        sl_t,
+        q_len,
+        k_len,
+        q_offset,
+        qt_start,
+        q_tile_size,
+        num_tiles,
+        max_sel_p,
+        TOKENS_PER_CTA: tl.constexpr,
+        SM_SCALE_LOG2: tl.constexpr,
+        LN2: tl.constexpr,
+    ):
+        """Exact GQA-16:1 P=16 block-sparse BF16 TensorCore Flash-Prefill (arbitrary q_offset/q_tile_size)."""
+        g = tl.program_id(0)
+        r = tl.program_id(1)
+        sub = tl.program_id(2)
+
+        qt_g = qt_start + r
+        t0_glob = qt_g * q_tile_size + sub * TOKENS_PER_CTA
+        t1_glob = t0_glob + TOKENS_PER_CTA
+        if (t1_glob <= q_offset) or (t0_glob >= q_offset + q_len):
+            return
+
+        BLOCK_M: tl.constexpr = TOKENS_PER_CTA * 16
+        m_offs = tl.arange(0, BLOCK_M)
+        d_offs = tl.arange(0, 128)
+        k_offs = tl.arange(0, 16)
+
+        tok_in_sub = m_offs >> 4
+        h_in_g = m_offs & 15
+        t_glob = t0_glob + tok_in_sub
+        t_loc = t_glob - q_offset
+        row_valid = (t_loc >= 0) & (t_loc < q_len)
+        hq = g * 16 + h_in_g
+
+        q_tile = tl.load(
+            q_ptr + hq[:, None] * sq_h + t_loc[:, None] * sq_t + d_offs[None, :] * sq_d,
+            mask=row_valid[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+
+        cnt = tl.load(sel_cnt_ptr + g * num_tiles + r).to(tl.int32)
+        sel_base = (g * num_tiles + r) * max_sel_p
+
+        m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+
+        for idx in range(0, cnt):
+            p = tl.load(sel_p_ptr + sel_base + idx).to(tl.int32)
+            k_glob = p * 16 + k_offs
+            if p * 16 < t1_glob:
+                k_valid = k_glob < k_len
+                k_tile = tl.load(
+                    k_ptr + g * sk_g + k_glob[:, None] * sk_t + d_offs[None, :] * sk_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                v_tile = tl.load(
+                    v_ptr + g * sv_g + k_glob[:, None] * sv_t + d_offs[None, :] * sv_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                ).to(tl.bfloat16)
+
+                qk = tl.dot(q_tile, tl.trans(k_tile)).to(tl.float32) * SM_SCALE_LOG2
+
+                if ((p + 1) * 16 > t0_glob) or ((p + 1) * 16 > k_len):
+                    qk = tl.where(
+                        (k_glob[None, :] <= t_glob[:, None]) & (k_glob[None, :] < k_len),
+                        qk,
+                        float("-inf"),
+                    )
+
+                m_ij = tl.max(qk, axis=1)
+                m_new = tl.maximum(m_i, m_ij)
+                m_safe = tl.where(m_new > -1.0e30, m_new, 0.0)
+                alpha = tl.where(m_i > -1.0e30, tl.math.exp2(m_i - m_safe), 0.0)
+                p_exp = tl.where(
+                    qk > -1.0e30, tl.math.exp2(qk - m_safe[:, None]), 0.0
+                )
+
+                l_i = l_i * alpha + tl.sum(p_exp, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(
+                    p_exp.to(tl.bfloat16), v_tile
+                ).to(tl.float32)
+                m_i = m_new
+
+        has_val = l_i > 0.0
+        lse_nat = tl.where(
+            has_val,
+            (m_i + tl.math.log2(tl.where(has_val, l_i, 1.0))) * LN2,
+            float("-inf"),
+        )
+        inv_l = tl.where(has_val, 1.0 / tl.where(has_val, l_i, 1.0), 0.0)
+        o_tile = (acc * inv_l[:, None]).to(tl.bfloat16)
+
+        tl.store(
+            u_out_ptr + hq[:, None] * su_h + t_loc[:, None] * su_t + d_offs[None, :] * su_d,
+            o_tile,
+            mask=row_valid[:, None],
+        )
+        tl.store(
+            lse_out_ptr + hq * sl_h + t_loc * sl_t,
+            lse_nat,
+            mask=row_valid,
+        )
+
+
+def _run_triton_p16_block_sparse_prefill(
+    q_tilde_bhsd: torch.Tensor,
+    k_tilde_bhsd: torch.Tensor,
+    v_bhsd: torch.Tensor,
+    tile_page_mask_2kv: torch.Tensor,
+    *,
+    q_tile_size: int,
+    qt_start: int,
+    q_offset: int,
+    sm_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch exact BF16 TensorCore Triton `P=16` block-sparse Flash-Prefill (`GQA 16:1, head_dim=128`)."""
+    assert triton is not None
+    bsz, h_q, q_len, dim = q_tilde_bhsd.shape
+    _, h_kv, k_len, _ = k_tilde_bhsd.shape
+    num_tiles = int(tile_page_mask_2kv.shape[2])
+    num_pages = int(tile_page_mask_2kv.shape[3])
+    device = q_tilde_bhsd.device
+
+    q_bf16 = q_tilde_bhsd.to(torch.bfloat16).contiguous()
+    k_bf16 = k_tilde_bhsd.to(torch.bfloat16).contiguous()
+    v_bf16 = v_bhsd.to(torch.bfloat16).contiguous()
+    u_out = torch.empty((bsz, h_q, q_len, dim), dtype=torch.bfloat16, device=device)
+    lse_out = torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
+
+    tokens_per_cta = 4
+    n_sub = max(1, (int(q_tile_size) + tokens_per_cta - 1) // tokens_per_cta)
+    sm_scale_log2 = float(sm_scale) * _LOG2E
+
+    for b in range(bsz):
+        mask_b = tile_page_mask_2kv[b].to(torch.uint8).contiguous()  # [H_k, num_tiles, num_pages]
+        max_sel_p = max(1, int(mask_b.sum(dim=-1).max().item()))
+        sel_p = torch.empty((h_kv, num_tiles, max_sel_p), dtype=torch.int32, device=device)
+        sel_cnt = torch.empty((h_kv, num_tiles), dtype=torch.int32, device=device)
+        _triton_compact_p16_mask_kernel[(h_kv, num_tiles)](
+            mask_b,
+            mask_b.stride(0),
+            mask_b.stride(1),
+            mask_b.stride(2),
+            sel_p,
+            sel_cnt,
+            num_tiles,
+            num_pages,
+            max_sel_p,
+            BLOCK_P=256,
+        )
+        qb = q_bf16[b]
+        kb = k_bf16[b]
+        vb = v_bf16[b]
+        ub = u_out[b]
+        lb = lse_out[b]
+        _triton_p16_block_sparse_prefill_kernel[(h_kv, num_tiles, n_sub)](
+            qb,
+            qb.stride(0),
+            qb.stride(1),
+            qb.stride(2),
+            kb,
+            kb.stride(0),
+            kb.stride(1),
+            kb.stride(2),
+            vb,
+            vb.stride(0),
+            vb.stride(1),
+            vb.stride(2),
+            sel_p,
+            sel_cnt,
+            ub,
+            ub.stride(0),
+            ub.stride(1),
+            ub.stride(2),
+            lb,
+            lb.stride(0),
+            lb.stride(1),
+            q_len,
+            k_len,
+            int(q_offset),
+            int(qt_start),
+            int(q_tile_size),
+            num_tiles,
+            max_sel_p,
+            TOKENS_PER_CTA=tokens_per_cta,
+            SM_SCALE_LOG2=sm_scale_log2,
+            LN2=_LN2,
+            num_warps=4,
+            num_stages=2,
+        )
+
+    return u_out.to(q_tilde_bhsd.dtype), lse_out
 
 
 def _compute_file_sha256(path: Path) -> str:
@@ -153,7 +422,7 @@ class HNSARv3Config:
     # KV & summary/indexer cache precision:
     kv_mode: KVCacheMode = "bfloat16"
     summary_kv_mode: SummaryKVMode = "bfloat16"
-    default_max_seq_len: int = 132096
+    default_max_seq_len: int = 163840
 
     # Execution & training dtype:
     prefill_backend: HNSARv3PrefillBackend = "auto"
@@ -905,6 +1174,7 @@ class HNSARv3KVSession:
         kv_mode: str = "bfloat16",
         summary_kv_mode: SummaryKVMode = "bfloat16",
         enable_cmp: bool = True,
+        store_kv: bool = True,
         num_qo_heads: int = 32,
         num_kv_heads: int = 2,
         head_dim: int = 128,
@@ -923,6 +1193,7 @@ class HNSARv3KVSession:
         self.base_cmp_block_size = int(base_cmp_block_size)
         self.summary_kv_mode: SummaryKVMode = normalize_summary_kv_mode(summary_kv_mode)
         self.enable_cmp = bool(enable_cmp)
+        self.store_kv = bool(store_kv)
         self.device = torch.device(device)
 
         self.max_pages_per_seq = (int(max_seq_len) + 15) // 16
@@ -930,11 +1201,15 @@ class HNSARv3KVSession:
         self.max_subblocks4 = self.max_pages_per_seq * 4
         self.max_blocks64 = (self.max_seq_len + self.base_cmp_block_size - 1) // self.base_cmp_block_size
 
-        # Main P=16 KV store (uses HierarchicalPagedKVCache on CUDA when head_dim==128; clean paged tensor on CPU/tiny):
+        # Main P=16 KV store (skipped when `store_kv=False`, e.g., when HuggingFace DynamicCache owns K/V):
         self._use_hierarchical_kv = (
-            self.device.type == "cuda" and self.head_dim == 128
+            self.store_kv and self.device.type == "cuda" and self.head_dim == 128
         )
-        if self._use_hierarchical_kv:
+        if not self.store_kv:
+            self.kv_cache = None
+            self._k_pages_ref = None
+            self._v_pages_ref = None
+        elif self._use_hierarchical_kv:
             self.kv_cache: HierarchicalPagedKVCache | None = HierarchicalPagedKVCache(
                 batch_size=self.batch_size,
                 max_seq_len=self.max_seq_len,
@@ -974,6 +1249,7 @@ class HNSARv3KVSession:
         )
         self.num_committed_sub4: int = 0
         self.tail_sub4_len: int = 0
+        self._tail_snapshots: dict[int, dict[str, Any]] = {}
 
         # Optional quantized `cmp` 64-token summary caches (ONLY allocated when enable_cmp=True):
         if self.enable_cmp:
@@ -1019,10 +1295,156 @@ class HNSARv3KVSession:
         self.num_committed_blocks64 = 0
         self.tail_cmp64_len = 0
         self._seq_len = 0
+        self._tail_snapshots.clear()
+
+    def snapshot_tail_state(self) -> dict[str, Any]:
+        """Snapshot tiny partial-tail buffers at ``self._seq_len`` for O(1) exact prefix rollback."""
+        snap: dict[str, Any] = {
+            "seq_len": int(self._seq_len),
+            "num_committed_sub4": int(self.num_committed_sub4),
+            "tail_sub4_len": int(self.tail_sub4_len),
+            "tail_idx_k_raw": self.tail_idx_k_raw.detach().cpu().clone(),
+            "num_committed_blocks64": int(self.num_committed_blocks64),
+            "tail_cmp64_len": int(self.tail_cmp64_len),
+            "tail_k_cmp_buf": (
+                self.tail_k_cmp_buf.detach().cpu().clone()
+                if self.tail_k_cmp_buf is not None
+                else None
+            ),
+            "tail_v_cmp_buf": (
+                self.tail_v_cmp_buf.detach().cpu().clone()
+                if self.tail_v_cmp_buf is not None
+                else None
+            ),
+        }
+        self._tail_snapshots[int(self._seq_len)] = snap
+        return snap
+
+    @torch.no_grad()
+    def truncate_to(
+        self,
+        target_len: int,
+        *,
+        k_prefix_bhsd: torch.Tensor | None = None,
+        v_prefix_bhsd: torch.Tensor | None = None,
+    ) -> None:
+        """O(1) exact rollback of quantized indexer & cmp caches to ``target_len <= seq_len``."""
+        tgt = int(target_len)
+        if tgt <= 0:
+            self.reset()
+            return
+        if tgt >= self._seq_len:
+            return
+        snap = self._tail_snapshots.get(tgt, None)
+        if snap is not None:
+            self.num_committed_sub4 = int(snap["num_committed_sub4"])
+            self.tail_sub4_len = int(snap["tail_sub4_len"])
+            self.tail_idx_k_raw.copy_(snap["tail_idx_k_raw"].to(device=self.device))
+            self.num_committed_blocks64 = int(snap["num_committed_blocks64"])
+            self.tail_cmp64_len = int(snap["tail_cmp64_len"])
+            if self.tail_k_cmp_buf is not None and snap["tail_k_cmp_buf"] is not None:
+                self.tail_k_cmp_buf.copy_(snap["tail_k_cmp_buf"].to(device=self.device))
+            if self.tail_v_cmp_buf is not None and snap["tail_v_cmp_buf"] is not None:
+                self.tail_v_cmp_buf.copy_(snap["tail_v_cmp_buf"].to(device=self.device))
+        else:
+            self.num_committed_sub4 = tgt // self.subblock_size
+            self.tail_sub4_len = 0
+            self.tail_idx_k_raw.zero_()
+            self.num_committed_blocks64 = tgt // self.base_cmp_block_size
+            rem64 = tgt % self.base_cmp_block_size
+            if (
+                self.enable_cmp
+                and rem64 > 0
+                and k_prefix_bhsd is not None
+                and v_prefix_bhsd is not None
+                and self.tail_k_cmp_buf is not None
+                and self.tail_v_cmp_buf is not None
+            ):
+                base64 = self.num_committed_blocks64 * self.base_cmp_block_size
+                self.tail_k_cmp_buf[:, :, :rem64, :] = k_prefix_bhsd[
+                    :, :, base64:tgt, :
+                ].to(torch.bfloat16)
+                self.tail_v_cmp_buf[:, :, :rem64, :] = v_prefix_bhsd[
+                    :, :, base64:tgt, :
+                ].to(torch.bfloat16)
+                self.tail_cmp64_len = rem64
+            else:
+                self.tail_cmp64_len = 0
+
+        if self.kv_cache is not None:
+            self.kv_cache.seq_lens.fill_(tgt)
+        self._seq_len = tgt
 
     @property
     def seq_len(self) -> int:
         return self._seq_len
+
+    @torch.no_grad()
+    def grow_to(self, new_max_seq_len: int) -> None:
+        """Grow summary/indexer cache capacity in-place while preserving all committed history bit-exact."""
+        new_max_pages = (int(new_max_seq_len) + 15) // 16
+        new_max_seq = new_max_pages * 16
+        if new_max_seq <= self.max_seq_len:
+            return
+        if self.store_kv and self.kv_cache is not None:
+            raise NotImplementedError(
+                "In-place grow_to is supported for DynamicCache (store_kv=False) and CPU reference sessions."
+            )
+
+        new_max_sub4 = new_max_pages * 4
+        new_max_blk64 = (
+            new_max_seq + self.base_cmp_block_size - 1
+        ) // self.base_cmp_block_size
+
+        new_idx = QuantizedSummaryTensor(
+            (self.batch_size, self.num_kv_heads, new_max_sub4, self.indexer_head_dim),
+            mode=self.summary_kv_mode,
+            device=self.device,
+        )
+        new_idx.copy_prefix_from(self.idx_k_sub4_cache, dim=2, count=self.num_committed_sub4)
+        self.idx_k_sub4_cache = new_idx
+
+        if (
+            self.enable_cmp
+            and self.k_cmp64_cache is not None
+            and self.v_cmp64_cache is not None
+        ):
+            new_kc = QuantizedSummaryTensor(
+                (self.batch_size, self.num_kv_heads, new_max_blk64, self.head_dim),
+                mode=self.summary_kv_mode,
+                device=self.device,
+            )
+            new_vc = QuantizedSummaryTensor(
+                (self.batch_size, self.num_kv_heads, new_max_blk64, self.head_dim),
+                mode=self.summary_kv_mode,
+                device=self.device,
+            )
+            new_kc.copy_prefix_from(self.k_cmp64_cache, dim=2, count=self.num_committed_blocks64)
+            new_vc.copy_prefix_from(self.v_cmp64_cache, dim=2, count=self.num_committed_blocks64)
+            self.k_cmp64_cache = new_kc
+            self.v_cmp64_cache = new_vc
+
+        if self._k_pages_ref is not None and self._v_pages_ref is not None:
+            old_p = self.max_pages_per_seq
+            new_kp = torch.zeros(
+                (self.batch_size, self.num_kv_heads, new_max_pages, 16, self.head_dim),
+                dtype=self._k_pages_ref.dtype,
+                device=self.device,
+            )
+            new_vp = torch.zeros(
+                (self.batch_size, self.num_kv_heads, new_max_pages, 16, self.head_dim),
+                dtype=self._v_pages_ref.dtype,
+                device=self.device,
+            )
+            new_kp[:, :, :old_p].copy_(self._k_pages_ref)
+            new_vp[:, :, :old_p].copy_(self._v_pages_ref)
+            self._k_pages_ref = new_kp
+            self._v_pages_ref = new_vp
+
+        self.max_pages_per_seq = new_max_pages
+        self.max_seq_len = new_max_seq
+        self.max_subblocks4 = new_max_sub4
+        self.max_blocks64 = new_max_blk64
 
     def summary_cache_memory_bytes(self) -> dict[str, int]:
         """Return exact allocated storage bytes of quantized indexer & cmp caches."""
@@ -1055,18 +1477,19 @@ class HNSARv3KVSession:
                 f"HNSARv3KVSession overflow: {self._seq_len + seq_add} > {self.max_seq_len}"
             )
 
-        # 1. Main P=16 KV append:
-        if self.kv_cache is not None:
-            self.kv_cache.append(k_tilde_bhsd, v_bhsd, kv_input_layout="BHSD")
-        else:
-            assert self._k_pages_ref is not None and self._v_pages_ref is not None
-            pos = torch.arange(
-                self._seq_len, self._seq_len + seq_add, device=self.device, dtype=torch.long
-            )
-            p_ids = pos // 16
-            s_ids = pos % 16
-            self._k_pages_ref[:, :, p_ids, s_ids, :] = k_tilde_bhsd.to(torch.bfloat16)
-            self._v_pages_ref[:, :, p_ids, s_ids, :] = v_bhsd.to(torch.bfloat16)
+        # 1. Main P=16 KV append (only when session owns KV storage):
+        if self.store_kv:
+            if self.kv_cache is not None:
+                self.kv_cache.append(k_tilde_bhsd, v_bhsd, kv_input_layout="BHSD")
+            else:
+                assert self._k_pages_ref is not None and self._v_pages_ref is not None
+                pos = torch.arange(
+                    self._seq_len, self._seq_len + seq_add, device=self.device, dtype=torch.long
+                )
+                p_ids = pos // 16
+                s_ids = pos % 16
+                self._k_pages_ref[:, :, p_ids, s_ids, :] = k_tilde_bhsd.to(torch.bfloat16)
+                self._v_pages_ref[:, :, p_ids, s_ids, :] = v_bhsd.to(torch.bfloat16)
 
         # 2. Incremental 4-token sub-block indexer key append (Pure NoPE linear mean + k_norm -> Quantized!):
         k_raw = core.indexer.project_raw_keys(hidden_states_btd).float()  # [B, H_k, seq_add, d_idx]
@@ -1242,11 +1665,39 @@ class HNSARv3KVSession:
         vc = torch.cat(vc_parts, dim=2) if len(vc_parts) > 1 else vc_parts[0]
         return kc, vc, counts
 
+    @staticmethod
+    def gather_selected_pages_from_contiguous_kv(
+        k_full_bhsd: torch.Tensor,
+        v_full_bhsd: torch.Tensor,
+        sel_logical_bgk: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather ``[B, H_k, K*16, D]`` BF16 KV directly from contiguous ``DynamicCache`` tensors."""
+        bsz, h_kv, seq_len, dim = k_full_bhsd.shape
+        k_cnt = int(sel_logical_bgk.shape[-1])
+        device = k_full_bhsd.device
+        intra16 = torch.arange(16, device=device, dtype=torch.long).view(1, 1, 1, 16)
+        tok_idx = (sel_logical_bgk.long().unsqueeze(-1) * 16 + intra16).reshape(
+            bsz, h_kv, k_cnt * 16
+        )
+        safe_idx = tok_idx.clamp(min=0, max=max(0, seq_len - 1)).unsqueeze(-1).expand(
+            bsz, h_kv, k_cnt * 16, dim
+        )
+        k_sel = torch.gather(k_full_bhsd, 2, safe_idx)
+        v_sel = torch.gather(v_full_bhsd, 2, safe_idx)
+        return k_sel, v_sel
+
     def gather_selected_pages_kv(
         self,
         sel_logical_bgk: torch.Tensor,
+        *,
+        k_full_bhsd: torch.Tensor | None = None,
+        v_full_bhsd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather ``[B, H_k, K_pages * 16, D]`` BF16 KV tensors for selected logical ``P=16`` pages."""
+        if k_full_bhsd is not None and v_full_bhsd is not None:
+            return self.gather_selected_pages_from_contiguous_kv(
+                k_full_bhsd, v_full_bhsd, sel_logical_bgk
+            )
         bsz, h_kv, k_cnt = sel_logical_bgk.shape
         if self.kv_cache is not None:
             # Dequantize/gather from HierarchicalPagedKVCache
@@ -1375,6 +1826,26 @@ class HNSARv3Core(nn.Module):
         device = q_tilde_bhsd.device
         num_tiles = int(tile_page_mask_2kv.shape[2])
         num_pages = int(tile_page_mask_2kv.shape[3])
+
+        use_triton = (
+            backend in ("triton", "auto")
+            and triton is not None
+            and device.type == "cuda"
+            and not torch.is_grad_enabled()
+            and dim == 128
+            and grp == 16
+        )
+        if use_triton:
+            return _run_triton_p16_block_sparse_prefill(
+                q_tilde_bhsd=q_tilde_bhsd,
+                k_tilde_bhsd=k_tilde_bhsd,
+                v_bhsd=v_bhsd,
+                tile_page_mask_2kv=tile_page_mask_2kv,
+                q_tile_size=int(q_tile_size),
+                qt_start=int(qt_start),
+                q_offset=int(q_offset),
+                sm_scale=self.config.sm_scale,
+            )
 
         use_flex = (
             backend in ("flex", "auto")
@@ -1561,6 +2032,43 @@ class HNSARv3Core(nn.Module):
             fractional_hard_cap=self.config.fractional_hard_cap,
         )
 
+        # Fast exact causal FlashAttention/SDPA passthrough whenever B_eff >= k_len on inference chunks:
+        if (
+            not torch.is_grad_enabled()
+            and plan.is_dense_passthrough
+            and active_backend != "reference"
+            and device.type == "cuda"
+        ):
+            u_bshd = compat_flash_attn_func(
+                q_tilde_bhsd.transpose(1, 2).to(torch.bfloat16),
+                k_tilde_bhsd.transpose(1, 2).to(torch.bfloat16),
+                v_bhsd.transpose(1, 2).to(torch.bfloat16),
+                causal=True,
+                softmax_scale=self.config.sm_scale,
+            )
+            u_fast = u_bshd.transpose(1, 2).to(q_tilde_bhsd.dtype)
+            qt0 = q_off // tile_sz
+            qt1 = (q_off + q_len + tile_sz - 1) // tile_sz
+            n_t = max(1, qt1 - qt0)
+            n_p = (k_len + 15) // 16
+            slc_tok_fast = torch.full((bsz, h_kv), k_len, dtype=torch.int32, device=device)
+            cmp_zero = torch.zeros((bsz, h_kv), dtype=torch.int32, device=device)
+            return HNSARv3ForwardResult(
+                u_fused=u_fast,
+                u_slc=u_fast,
+                u_cmp=torch.zeros_like(u_fast),
+                lse_slc=torch.zeros((bsz, h_q, q_len), dtype=torch.float32, device=device),
+                lse_cmp=torch.full((bsz, h_q, q_len), float("-inf"), dtype=torch.float32, device=device),
+                lambda_cmp=torch.zeros((bsz, h_q, q_len), dtype=torch.float32, device=device),
+                lambda_slc=torch.ones((bsz, h_q, q_len), dtype=torch.float32, device=device),
+                n_rem=torch.zeros((bsz, h_kv, n_t, 0), dtype=torch.int32, device=device),
+                budget_plan=plan,
+                selected_pages_mask=torch.ones((bsz, h_kv, n_t, n_p), dtype=torch.bool, device=device),
+                slc_active_tokens_per_kv=slc_tok_fast,
+                cmp_active_blocks_per_kv=cmp_zero,
+                total_active_tokens_per_kv=slc_tok_fast,
+            )
+
         # 1. Build 4-token linear-mean + k_norm sub-block keys (optionally NVFP4/FP8 quantized):
         can_reuse_session = (
             not torch.is_grad_enabled()
@@ -1723,6 +2231,8 @@ class HNSARv3Core(nn.Module):
         *,
         k_new_bhsd: torch.Tensor | None = None,
         v_new_bhsd: torch.Tensor | None = None,
+        k_full_bhsd: torch.Tensor | None = None,
+        v_full_bhsd: torch.Tensor | None = None,
         budget_cap: int | None = None,
         budget_ratio: float | None = None,
         enable_cmp: bool | None = None,
@@ -1817,33 +2327,52 @@ class HNSARv3Core(nn.Module):
             sel_mask.scatter_(-1, sel_pages, True)
 
         # Attend strictly over selected P=16 pages (handling partial final page cleanly):
-        k_sel, v_sel = kv_session.gather_selected_pages_kv(sel_pages)  # [B, H_k, K*16, D]
-        k_cnt = int(sel_pages.shape[-1])
-        rem = seq_len % 16
-        invalid_tok: torch.Tensor | None = None
-        if rem != 0:
-            last_p = seq_len // 16
-            intra16 = torch.arange(16, device=device, dtype=torch.long).view(1, 1, 1, 16)
-            invalid_tok = (
-                (sel_pages.unsqueeze(-1) == last_p) & (intra16 >= rem)
-            ).reshape(bsz, h_kv, k_cnt * 16)
-            k_sel = k_sel.masked_fill(invalid_tok.unsqueeze(-1), 0.0)
-            v_sel = v_sel.masked_fill(invalid_tok.unsqueeze(-1), 0.0)
+        if plan.is_dense_passthrough and k_full_bhsd is not None and v_full_bhsd is not None:
+            q_grp = q_tilde_bhd.float().view(bsz, h_kv, grp, self.config.head_dim)
+            logits = (
+                torch.einsum("bghd,bgkd->bghk", q_grp, k_full_bhsd.float())
+                * self.config.sm_scale
+            )
+            lse_grp = torch.logsumexp(logits, dim=-1)
+            probs = torch.exp(logits - lse_grp.unsqueeze(-1))
+            u_slc = (
+                torch.einsum("bghk,bgkd->bghd", probs, v_full_bhsd.float())
+                .reshape(bsz, self.config.num_qo_heads, self.config.head_dim)
+                .to(q_tilde_bhd.dtype)
+            )
+            lse_slc = lse_grp.reshape(bsz, self.config.num_qo_heads)
+        else:
+            k_sel, v_sel = kv_session.gather_selected_pages_kv(
+                sel_pages,
+                k_full_bhsd=k_full_bhsd,
+                v_full_bhsd=v_full_bhsd,
+            )  # [B, H_k, K*16, D]
+            k_cnt = int(sel_pages.shape[-1])
+            rem = seq_len % 16
+            invalid_tok: torch.Tensor | None = None
+            if rem != 0:
+                last_p = seq_len // 16
+                intra16 = torch.arange(16, device=device, dtype=torch.long).view(1, 1, 1, 16)
+                invalid_tok = (
+                    (sel_pages.unsqueeze(-1) == last_p) & (intra16 >= rem)
+                ).reshape(bsz, h_kv, k_cnt * 16)
+                k_sel = k_sel.masked_fill(invalid_tok.unsqueeze(-1), 0.0)
+                v_sel = v_sel.masked_fill(invalid_tok.unsqueeze(-1), 0.0)
 
-        q_grp = q_tilde_bhd.float().view(bsz, h_kv, grp, self.config.head_dim)
-        logits = (
-            torch.einsum("bghd,bgkd->bghk", q_grp, k_sel.float()) * self.config.sm_scale
-        )
-        if invalid_tok is not None:
-            logits = logits.masked_fill(invalid_tok.unsqueeze(2), float("-inf"))
-        lse_grp = torch.logsumexp(logits, dim=-1)  # [B, H_k, grp]
-        probs = torch.exp(logits - lse_grp.unsqueeze(-1))
-        u_slc = (
-            torch.einsum("bghk,bgkd->bghd", probs, v_sel.float())
-            .reshape(bsz, self.config.num_qo_heads, self.config.head_dim)
-            .to(q_tilde_bhd.dtype)
-        )
-        lse_slc = lse_grp.reshape(bsz, self.config.num_qo_heads)
+            q_grp = q_tilde_bhd.float().view(bsz, h_kv, grp, self.config.head_dim)
+            logits = (
+                torch.einsum("bghd,bgkd->bghk", q_grp, k_sel.float()) * self.config.sm_scale
+            )
+            if invalid_tok is not None:
+                logits = logits.masked_fill(invalid_tok.unsqueeze(2), float("-inf"))
+            lse_grp = torch.logsumexp(logits, dim=-1)  # [B, H_k, grp]
+            probs = torch.exp(logits - lse_grp.unsqueeze(-1))
+            u_slc = (
+                torch.einsum("bghk,bgkd->bghd", probs, v_sel.float())
+                .reshape(bsz, self.config.num_qo_heads, self.config.head_dim)
+                .to(q_tilde_bhd.dtype)
+            )
+            lse_slc = lse_grp.reshape(bsz, self.config.num_qo_heads)
 
         p_valid_tok = torch.clamp(
             seq_len - torch.arange(num_pages, device=device, dtype=torch.int32) * 16,
@@ -1958,7 +2487,127 @@ class HNSARv3GlobalAttention(nn.Module):
             if core is None
             else core
         )
+        self._kv_session: HNSARv3KVSession | None = None
+        self._active_session_token: int = -1
         self.last_result: HNSARv3ForwardResult | None = None
+
+    def release_dynamic_cache_session(self) -> None:
+        """Release any lazy ``HNSARv3KVSession`` attached to a HuggingFace ``DynamicCache``."""
+        self._kv_session = None
+        self._active_session_token = -1
+
+    def snapshot_dynamic_cache_tail(self) -> dict[str, Any] | None:
+        """Snapshot partial sub4/cmp64 tail state for exact O(1) shared-prefix rollback."""
+        if self._kv_session is None:
+            return None
+        return self._kv_session.snapshot_tail_state()
+
+    def _ensure_dynamic_session(
+        self,
+        batch_size: int,
+        required_seq_len: int,
+        device: torch.device,
+        *,
+        enable_cmp: bool,
+        summary_kv_mode: SummaryKVMode,
+    ) -> HNSARv3KVSession:
+        target_max = max(
+            int(self.config.default_max_seq_len), int(required_seq_len) + 4096
+        )
+        target_max = ((target_max + 63) // 64) * 64
+        if (
+            self._kv_session is not None
+            and self._kv_session.batch_size == batch_size
+            and self._kv_session.device == device
+            and self._kv_session.summary_kv_mode == summary_kv_mode
+            and (not enable_cmp or self._kv_session.enable_cmp)
+        ):
+            if self._kv_session.max_seq_len < required_seq_len:
+                self._kv_session.grow_to(target_max)
+            return self._kv_session
+
+        self._kv_session = HNSARv3KVSession(
+            batch_size=batch_size,
+            max_seq_len=target_max,
+            kv_mode=self.config.kv_mode,
+            summary_kv_mode=summary_kv_mode,
+            enable_cmp=bool(enable_cmp or self.config.include_cmp_modules),
+            store_kv=False,  # DynamicCache owns contiguous K/V — zero duplicate KV HBM!
+            num_qo_heads=self.config.num_qo_heads,
+            num_kv_heads=self.config.num_kv_heads,
+            head_dim=self.config.head_dim,
+            indexer_head_dim=self.config.indexer_head_dim,
+            subblock_size=self.config.subblock_size,
+            base_cmp_block_size=self.config.base_cmp_block_size,
+            device=device,
+        )
+        return self._kv_session
+
+    @torch.no_grad()
+    def _sync_dynamic_cache_to_session(
+        self,
+        past_key_values: Any,
+        hidden_states: torch.Tensor,
+        k_new_bhsd: torch.Tensor,
+        v_new_bhsd: torch.Tensor,
+        k_full_bhsd: torch.Tensor,
+        v_full_bhsd: torch.Tensor,
+        *,
+        enable_cmp: bool,
+        summary_kv_mode: SummaryKVMode,
+    ) -> HNSARv3KVSession:
+        bsz, _, k_len, _ = k_full_bhsd.shape
+        seq_add = int(k_new_bhsd.shape[2])
+        q_offset = k_len - seq_add
+        session = self._ensure_dynamic_session(
+            bsz,
+            k_len,
+            k_full_bhsd.device,
+            enable_cmp=enable_cmp,
+            summary_kv_mode=summary_kv_mode,
+        )
+
+        token_map = getattr(past_key_values, "_hnsar_v3_layer_tokens", None)
+        if token_map is None:
+            token_map = {}
+            setattr(past_key_values, "_hnsar_v3_layer_tokens", token_map)
+
+        cached_tok = token_map.get(self.layer_idx, None)
+        if cached_tok is not None and cached_tok == self._active_session_token:
+            cur_len = session.seq_len
+            if cur_len == q_offset:
+                session.append(
+                    hidden_states.detach(),
+                    k_new_bhsd.detach(),
+                    v_new_bhsd.detach(),
+                    self.hnsar_v3,
+                )
+                return session
+            if 0 <= q_offset < cur_len:
+                session.truncate_to(
+                    target_len=q_offset,
+                    k_prefix_bhsd=k_full_bhsd[:, :, :q_offset, :],
+                    v_prefix_bhsd=v_full_bhsd[:, :, :q_offset, :],
+                )
+                session.append(
+                    hidden_states.detach(),
+                    k_new_bhsd.detach(),
+                    v_new_bhsd.detach(),
+                    self.hnsar_v3,
+                )
+                return session
+
+        new_tok = _SharedHNSARKernelWorkspaces.mint_session_token()
+        token_map[self.layer_idx] = new_tok
+        self._active_session_token = new_tok
+        session.reset()
+        session.append(
+            hidden_states.detach(),
+            k_new_bhsd.detach(),
+            v_new_bhsd.detach(),
+            self.hnsar_v3,
+        )
+        return session
 
     def project_qkv_and_gate(
         self,
@@ -2006,6 +2655,9 @@ class HNSARv3GlobalAttention(nn.Module):
                 f"Global NoPE layer {self.layer_idx} must receive position_embeddings=None."
             )
         del attention_mask
+        if past_key_values is None:
+            past_key_values = kwargs.get("cache", None)
+
         bsz, seq_len, _ = hidden_states.shape
         q_tilde, k_tilde, v, gate_bhsd, gate_flat = self.project_qkv_and_gate(hidden_states)
 
@@ -2014,6 +2666,66 @@ class HNSARv3GlobalAttention(nn.Module):
         enable_cmp = kwargs.get("enable_cmp", None)
         summary_kv_mode = kwargs.get("summary_kv_mode", None)
         return_result = bool(kwargs.get("return_hnsar_result", False))
+
+        # Branch A: HuggingFace `DynamicCache` (chunked prefill + greedy decode + shared-prefix rollback):
+        if past_key_values is not None and hasattr(past_key_values, "update"):
+            cache_kwargs = {"cache_position": kwargs.get("cache_position", None)}
+            k_full, v_full = past_key_values.update(
+                k_tilde, v, self.layer_idx, cache_kwargs
+            )
+            eff_cmp = self.config.enable_cmp if enable_cmp is None else bool(enable_cmp)
+            eff_sm = (
+                self.config.summary_kv_mode
+                if summary_kv_mode is None
+                else normalize_summary_kv_mode(summary_kv_mode)
+            )
+            dyn_session = self._sync_dynamic_cache_to_session(
+                past_key_values=past_key_values,
+                hidden_states=hidden_states,
+                k_new_bhsd=k_tilde,
+                v_new_bhsd=v,
+                k_full_bhsd=k_full,
+                v_full_bhsd=v_full,
+                enable_cmp=eff_cmp,
+                summary_kv_mode=eff_sm,
+            )
+            k_len = int(k_full.shape[2])
+            if seq_len == 1 and k_len > 1:
+                res = self.hnsar_v3.forward_decode_paged(
+                    hidden_states_q=hidden_states,
+                    q_tilde_bhd=q_tilde.squeeze(2),
+                    gate_bhd=gate_bhsd.squeeze(2),
+                    kv_session=dyn_session,
+                    k_full_bhsd=k_full,
+                    v_full_bhsd=v_full,
+                    budget_cap=b_cap,
+                    budget_ratio=b_rat,
+                    enable_cmp=eff_cmp,
+                )
+                u_flat = res.u_fused.reshape(bsz, 1, -1)
+            else:
+                res = self.hnsar_v3.forward_prefill(
+                    hidden_states_q=hidden_states,
+                    hidden_states_k=hidden_states,
+                    q_tilde_bhsd=q_tilde,
+                    k_tilde_bhsd=k_full,
+                    v_bhsd=v_full,
+                    gate_bhsd=gate_bhsd,
+                    budget_cap=b_cap,
+                    budget_ratio=b_rat,
+                    enable_cmp=eff_cmp,
+                    summary_kv_mode=eff_sm,
+                    q_tile_size=kwargs.get("q_tile_size", None),
+                    backend=kwargs.get("prefill_backend", None),
+                    kv_session=dyn_session,
+                    q_offset=k_len - seq_len,
+                    session_already_updated=True,
+                )
+                u_flat = res.u_fused.transpose(1, 2).reshape(bsz, seq_len, -1).contiguous()
+
+            self.last_result = res if (return_result or not torch.is_grad_enabled()) else None
+            attn_out = self.base_attn.o_proj(u_flat * gate_flat)
+            return attn_out, (res if return_result else None)
 
         session = kwargs.get("hnsar_v3_session", None)
         if session is None and isinstance(past_key_values, HNSARv3KVSession):
@@ -2092,20 +2804,22 @@ def save_hnsar_v3_checkpoint(
 
     tensors: dict[str, torch.Tensor] = {}
     has_cmp_written = False
+    use_fp8_store = storage_dtype == torch.float8_e4m3fn
+
+    def _pack_proj(key: str, w: torch.Tensor) -> None:
+        if use_fp8_store:
+            q_fp8, s_f32 = quantize_fp8_e4m3_per_vector(w.detach().cpu())
+            tensors[key] = q_fp8.contiguous()
+            tensors[f"{key}_scale"] = s_f32.contiguous()
+        else:
+            tensors[key] = w.detach().to(device="cpu", dtype=storage_dtype).contiguous()
+
     for k_str in sorted_keys:
         l_idx = int(k_str)
         core: HNSARv3Core = cores[k_str]  # type: ignore[assignment]
         idx_prefix = f"layers.{l_idx}.self_attn.indexer"
-        tensors[f"{idx_prefix}.attn_q_proj.weight"] = (
-            core.indexer.attn_q_proj.weight.detach()
-            .to(device="cpu", dtype=storage_dtype)
-            .contiguous()
-        )
-        tensors[f"{idx_prefix}.attn_k_proj.weight"] = (
-            core.indexer.attn_k_proj.weight.detach()
-            .to(device="cpu", dtype=storage_dtype)
-            .contiguous()
-        )
+        _pack_proj(f"{idx_prefix}.attn_q_proj.weight", core.indexer.attn_q_proj.weight)
+        _pack_proj(f"{idx_prefix}.attn_k_proj.weight", core.indexer.attn_k_proj.weight)
         # Keep tiny 128-element RMSNorm weights in FP32 for lossless precision:
         tensors[f"{idx_prefix}.q_norm.weight"] = (
             core.indexer.q_norm.weight.detach()
@@ -2120,19 +2834,20 @@ def save_hnsar_v3_checkpoint(
         if core.indexer.head_proj is not None:
             tensors[f"{idx_prefix}.head_proj.weight"] = (
                 core.indexer.head_proj.weight.detach()
-                .to(device="cpu", dtype=storage_dtype)
+                .to(device="cpu", dtype=torch.bfloat16 if use_fp8_store else storage_dtype)
                 .contiguous()
             )
 
         if include_cmp and core.cmp_branch is not None and core.fusion is not None:
             has_cmp_written = True
+            cmp_dt = torch.bfloat16 if use_fp8_store else storage_dtype
             for pname, p in core.cmp_branch.named_parameters():
                 tensors[f"layers.{l_idx}.self_attn.cmp_branch.{pname}"] = (
-                    p.detach().to(device="cpu", dtype=storage_dtype).contiguous()
+                    p.detach().to(device="cpu", dtype=cmp_dt).contiguous()
                 )
             for pname, p in core.fusion.named_parameters():
                 tensors[f"layers.{l_idx}.self_attn.fusion.{pname}"] = (
-                    p.detach().to(device="cpu", dtype=storage_dtype).contiguous()
+                    p.detach().to(device="cpu", dtype=cmp_dt).contiguous()
                 )
 
     num_params = sum(int(t.numel()) for t in tensors.values())
@@ -2248,15 +2963,25 @@ def load_hnsar_v3_checkpoint(
     )
 
     dev = torch.device(device)
+
+    def _unpack_proj(key: str) -> torch.Tensor:
+        t = raw_tensors[key]
+        scale_key = f"{key}_scale"
+        if t.dtype == torch.float8_e4m3fn and scale_key in raw_tensors:
+            return dequantize_fp8_e4m3_per_vector(
+                t, raw_tensors[scale_key], out_dtype=param_dtype
+            ).to(device=dev)
+        return t.to(device=dev, dtype=param_dtype)
+
     with torch.no_grad():
         for l_idx in layer_indices:
             core: HNSARv3Core = cores[str(l_idx)]  # type: ignore[assignment]
             idx_prefix = f"layers.{l_idx}.self_attn.indexer"
             core.indexer.attn_q_proj.weight.copy_(
-                raw_tensors[f"{idx_prefix}.attn_q_proj.weight"].to(device=dev, dtype=param_dtype)
+                _unpack_proj(f"{idx_prefix}.attn_q_proj.weight")
             )
             core.indexer.attn_k_proj.weight.copy_(
-                raw_tensors[f"{idx_prefix}.attn_k_proj.weight"].to(device=dev, dtype=param_dtype)
+                _unpack_proj(f"{idx_prefix}.attn_k_proj.weight")
             )
             core.indexer.q_norm.weight.copy_(
                 raw_tensors[f"{idx_prefix}.q_norm.weight"].to(device=dev, dtype=param_dtype)

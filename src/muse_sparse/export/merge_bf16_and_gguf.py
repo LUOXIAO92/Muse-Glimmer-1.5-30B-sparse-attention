@@ -45,6 +45,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file as save_safetensors_file
 import torch
 
+from ..kv_cache.summary_quantization import dequantize_fp8_e4m3_per_vector
 from ..runtime.env import (
     GLOBAL_NOPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
@@ -798,10 +799,20 @@ def merge_bf16_checkpoint(
         with safe_open(str(ip), framework="pt", device="cpu") as sf:
             if sf.metadata() is not None:
                 idx_meta = dict(sf.metadata())
-            for k in sf.keys():
+            all_keys = list(sf.keys())
+            key_set = set(all_keys)
+            for k in all_keys:
+                if k.endswith(".weight_scale"):
+                    continue
                 if (not include_cmp) and (".cmp_branch." in k or ".fusion." in k):
                     continue
-                t = sf.get_tensor(k).contiguous()
+                t = sf.get_tensor(k)
+                scale_k = f"{k}_scale"
+                if t.dtype == torch.float8_e4m3fn and scale_k in key_set:
+                    t = dequantize_fp8_e4m3_per_vector(
+                        t, sf.get_tensor(scale_k), out_dtype=torch.bfloat16
+                    )
+                t = t.contiguous()
                 # Normalize prefix `layers.{l}.self_attn...` -> `{layer_prefix}.layers.{l}.self_attn...`:
                 if k.startswith("layers."):
                     hf_k = f"{layer_prefix}.{k}"
@@ -1232,9 +1243,19 @@ def export_standalone_indexer_gguf(
     with safe_open(str(ip), framework="pt", device="cpu") as sf:
         if sf.metadata() is not None:
             idx_meta = dict(sf.metadata())
-        for k in sf.keys():
+        all_keys = list(sf.keys())
+        key_set = set(all_keys)
+        for k in all_keys:
+            if k.endswith(".weight_scale"):
+                continue
             if ".indexer." in k:
-                idx_tensors[k] = sf.get_tensor(k)
+                t = sf.get_tensor(k)
+                scale_k = f"{k}_scale"
+                if t.dtype == torch.float8_e4m3fn and scale_k in key_set:
+                    t = dequantize_fp8_e4m3_per_vector(
+                        t, sf.get_tensor(scale_k), out_dtype=torch.bfloat16
+                    )
+                idx_tensors[k] = t
 
     h_kv = int(idx_meta.get("num_kv_heads", 2))
     h_q_per_kv = int(idx_meta.get("num_indexer_q_heads_per_kv", 4))

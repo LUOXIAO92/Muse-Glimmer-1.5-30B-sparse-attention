@@ -41,6 +41,7 @@ from ..runtime.env import (
     DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     DEFAULT_BUNDLED_PHASE2B_HNSAR_SAFETENSORS,
     DEFAULT_BUNDLED_PHASE2B_LORA_SAFETENSORS,
+    DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS,
     GLOBAL_NOPE_LAYER_INDICES,
     ensure_runtime_path,
 )
@@ -452,10 +453,12 @@ class SparseServingConfig:
             if enable_cmp_raw
             else True
         )
+        summary_kv_raw = src.get("MUSE_SPARSE_SUMMARY_KV_MODE", "").strip()
         summary_kv_mode = normalize_summary_kv_mode(
-            src.get("MUSE_SPARSE_SUMMARY_KV_MODE", "bfloat16")
+            summary_kv_raw if summary_kv_raw else "bfloat16"
         )
-        q_tile_size = int(src.get("MUSE_SPARSE_Q_TILE_SIZE", "16").strip())
+        q_tile_raw = src.get("MUSE_SPARSE_Q_TILE_SIZE", "").strip()
+        q_tile_size = int(q_tile_raw) if q_tile_raw else 16
 
         if mode == "hnsar_v3":
             w_override = (
@@ -468,9 +471,13 @@ class SparseServingConfig:
             Path(w_override)
             if w_override
             else (
-                DEFAULT_BUNDLED_PHASE2B_HNSAR_SAFETENSORS
-                if use_bundled_phase2b
-                else DEFAULT_BUNDLED_HNSAR_SAFETENSORS
+                DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS
+                if mode == "hnsar_v3"
+                else (
+                    DEFAULT_BUNDLED_PHASE2B_HNSAR_SAFETENSORS
+                    if use_bundled_phase2b
+                    else DEFAULT_BUNDLED_HNSAR_SAFETENSORS
+                )
             )
         )
         if weights_path.is_file() and weights_path.suffix.lower() == ".safetensors":
@@ -489,9 +496,9 @@ class SparseServingConfig:
                 if mode == "hnsar_v3":
                     if not enable_cmp_raw and "enable_cmp" in _st_meta:
                         enable_cmp = _st_meta["enable_cmp"] == "1"
-                    if "MUSE_SPARSE_SUMMARY_KV_MODE" not in src and "summary_kv_mode" in _st_meta:
+                    if not summary_kv_raw and "summary_kv_mode" in _st_meta:
                         summary_kv_mode = normalize_summary_kv_mode(_st_meta["summary_kv_mode"])
-                    if "MUSE_SPARSE_Q_TILE_SIZE" not in src and "q_tile_size" in _st_meta:
+                    if not q_tile_raw and "q_tile_size" in _st_meta:
                         q_tile_size = int(_st_meta["q_tile_size"])
             except Exception:  # noqa: BLE001
                 pass

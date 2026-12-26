@@ -1,5 +1,9 @@
 """Tier-1 (`Quest/LServe + XAttention + Loki`) & Tier-2 (`H-NSAR`) sparse attention modules."""
 
+from ..runtime.env import (
+    DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS,
+    DEFAULT_BUNDLED_PHASE3_MANIFEST,
+)
 from .baseline_quest_xattention import (
     EXPECTED_TIER1_CALIBRATED_DELTA_SCALARS,
     EXPECTED_TIER1_CALIBRATED_W_SCALARS,
@@ -71,6 +75,8 @@ __all__ = [
     "CalibratedQHeadParameters",
     "DEFAULT_BUNDLED_HNSAR_MANIFEST",
     "DEFAULT_BUNDLED_HNSAR_SAFETENSORS",
+    "DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS",
+    "DEFAULT_BUNDLED_PHASE3_MANIFEST",
     "DecodeGranularity",
     "DecoupledNoPEPageIndexer",
     "EXPECTED_ATTNGATE_PARAMS_13_LAYERS",

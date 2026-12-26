@@ -96,6 +96,10 @@ echo " Served Model Name      : ${SERVED_MODEL_NAME}"
 echo " Sparse Plugin Enabled  : ${MUSE_SPARSE_ENABLE:-1}"
 echo " Sparse Mode            : ${MUSE_SPARSE_MODE:-hnsar}"
 echo " Active Global Budget   : ${MUSE_SPARSE_BUDGET:-8192}"
+if [[ "${MUSE_SPARSE_MODE:-hnsar}" == "hnsar_v3" || "${MUSE_SPARSE_MODE:-hnsar}" == "phase3" || "${MUSE_SPARSE_MODE:-hnsar}" == "phase3_nope" ]]; then
+  echo " Phase-3 Coarse cmp     : ${MUSE_SPARSE_ENABLE_CMP:-auto (from weights metadata)}"
+  echo " Phase-3 Summary Cache  : ${MUSE_SPARSE_SUMMARY_KV_MODE:-auto (nvfp4)}"
+fi
 echo " Global-NoPE LoRA Path  : ${LORA_DISPLAY}"
 echo " Max Context Length     : ${MAX_MODEL_LEN}"
 echo " Multimodal Vision      : $( [[ "${LANGUAGE_MODEL_ONLY}" == "1" || "${LANGUAGE_MODEL_ONLY}" == "true" ]] && echo "disabled (LANGUAGE_MODEL_ONLY=1)" || echo "enabled (Vision + Text)" )"

@@ -1070,6 +1070,139 @@ class TestPhase3NoPEPageIndexer(unittest.TestCase):
                     ast.parse(src)
                 self.assertIn("run_with_heartbeat", raw1)
 
+    def test_09_dynamic_session_grow_in_place_preserves_history(self) -> None:
+        """Chunked prefill crossing default_max_seq_len must grow in-place without dropping earlier KV/indexer history."""
+        from transformers.cache_utils import DynamicCache
+
+        torch.manual_seed(202639)
+        tiny_cfg = make_tiny_muse_glimmer_text_config(
+            num_hidden_layers=4,
+            hidden_size=128,
+            intermediate_size=256,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=32,
+            vocab_size=256,
+        )
+        model = MuseGlimmerBF16LoRACausalLM.from_config(
+            tiny_cfg, device="cpu", dtype=torch.bfloat16, seed=202639
+        )
+        base_attn = model.text_model.layers[3].self_attn
+        cfg_small = HNSARv3Config(
+            hidden_size=128,
+            num_qo_heads=8,
+            num_kv_heads=2,
+            head_dim=32,
+            num_indexer_q_heads_per_kv=2,
+            indexer_head_dim=32,
+            q_tile_size=16,
+            budget_cap=128,
+            enable_cmp=True,
+            include_cmp_modules=True,
+            summary_kv_mode="nvfp4",
+            default_max_seq_len=192,
+            prefill_backend="reference",
+        )
+        cfg_large = HNSARv3Config(
+            hidden_size=128,
+            num_qo_heads=8,
+            num_kv_heads=2,
+            head_dim=32,
+            num_indexer_q_heads_per_kv=2,
+            indexer_head_dim=32,
+            q_tile_size=16,
+            budget_cap=128,
+            enable_cmp=True,
+            include_cmp_modules=True,
+            summary_kv_mode="nvfp4",
+            default_max_seq_len=512,
+            prefill_backend="reference",
+        )
+        core = HNSARv3Core(config=cfg_small, layer_idx=3)
+        attn_grow = HNSARv3GlobalAttention(base_attn, layer_idx=3, config=cfg_small, core=core)
+        attn_ref = HNSARv3GlobalAttention(base_attn, layer_idx=3, config=cfg_large, core=core)
+
+        h_full = torch.randn((1, 270, 128), dtype=torch.bfloat16)
+        cache_grow = DynamicCache()
+        cache_ref = DynamicCache()
+        with torch.no_grad():
+            for c0 in (0, 128, 256):
+                c1 = min(270, c0 + 128)
+                out_g, _ = attn_grow(h_full[:, c0:c1, :], past_key_values=cache_grow)
+                out_r, _ = attn_ref(h_full[:, c0:c1, :], past_key_values=cache_ref)
+                self.assertEqual(
+                    float((out_g - out_r).abs().max().item()),
+                    0.0,
+                    f"Chunk [{c0}:{c1}] mismatch after grow_to!",
+                )
+            # Also verify next-token decode matches bit-exact:
+            h_dec = torch.randn((1, 1, 128), dtype=torch.bfloat16)
+            dec_g, _ = attn_grow(h_dec, past_key_values=cache_grow)
+            dec_r, _ = attn_ref(h_dec, past_key_values=cache_ref)
+            self.assertEqual(float((dec_g - dec_r).abs().max().item()), 0.0)
+            assert attn_grow._kv_session is not None
+            self.assertEqual(attn_grow._kv_session.seq_len, 271)
+            self.assertGreaterEqual(attn_grow._kv_session.max_seq_len, 271)
+
+    def test_10_bundled_phase3_weights_manifest_and_one_click_hnsar_v3_mode(self) -> None:
+        """Bundled 68.4 MiB Phase-3 FP8-packed safetensors + manifest pass SHA-256 & one-click vLLM config."""
+        import hashlib
+        from safetensors import safe_open
+        from muse_sparse.runtime.env import (
+            DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS,
+            DEFAULT_BUNDLED_PHASE3_MANIFEST,
+        )
+
+        st_path = DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS
+        manifest_path = DEFAULT_BUNDLED_PHASE3_MANIFEST
+        self.assertTrue(st_path.is_file(), f"Missing bundled Phase-3 weights: {st_path}")
+        self.assertTrue(manifest_path.is_file(), f"Missing Phase-3 manifest: {manifest_path}")
+
+        size_bytes = st_path.stat().st_size
+        self.assertLess(size_bytes, 100 * 1024 * 1024, "Bundled weights must stay < 100 MB")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        art = manifest["artifacts"]["hnsar_v3_indexer_and_cmp"]
+        self.assertEqual(size_bytes, int(art["size_bytes"]))
+        self.assertEqual(hashlib.sha256(st_path.read_bytes()).hexdigest(), art["sha256"])
+
+        with safe_open(str(st_path), framework="pt", device="cpu") as sf:
+            self.assertEqual(len(list(sf.keys())), int(art["num_tensors"]))
+            meta = sf.metadata() or {}
+            self.assertEqual(meta.get("format"), "muse_sparse_hnsar_v3")
+            self.assertEqual(meta.get("storage_dtype"), "float8_e4m3fn")
+            self.assertEqual(meta.get("use_rope"), "0")
+            self.assertEqual(meta.get("summary_kv_mode"), "nvfp4")
+
+        # Verify one-click MUSE_SPARSE_MODE=hnsar_v3 with Docker Compose empty-string defaults:
+        cfg_default = SparseServingConfig.from_env(
+            {
+                "MUSE_SPARSE_MODE": "hnsar_v3",
+                "MUSE_SPARSE_BUDGET": "4096",
+                "MUSE_SPARSE_ENABLE_CMP": "",
+                "MUSE_SPARSE_SUMMARY_KV_MODE": "",
+                "MUSE_SPARSE_Q_TILE_SIZE": "",
+            }
+        )
+        self.assertEqual(cfg_default.mode, "hnsar_v3")
+        self.assertEqual(cfg_default.weights_path, st_path)
+        self.assertTrue(cfg_default.enable_cmp)
+        self.assertEqual(cfg_default.summary_kv_mode, "nvfp4")
+        self.assertEqual(cfg_default.q_tile_size, 16)
+        self.assertIsNone(cfg_default.lora_path)
+
+        # Verify explicit same-checkpoint cmp=OFF + bfloat16 summary toggle:
+        cfg_off = SparseServingConfig.from_env(
+            {
+                "MUSE_SPARSE_MODE": "hnsar_v3",
+                "MUSE_SPARSE_BUDGET": "2048",
+                "MUSE_SPARSE_ENABLE_CMP": "0",
+                "MUSE_SPARSE_SUMMARY_KV_MODE": "bfloat16",
+            }
+        )
+        self.assertEqual(cfg_off.mode, "hnsar_v3")
+        self.assertFalse(cfg_off.enable_cmp)
+        self.assertEqual(cfg_off.summary_kv_mode, "bfloat16")
+
 
 if __name__ == "__main__":
     unittest.main()

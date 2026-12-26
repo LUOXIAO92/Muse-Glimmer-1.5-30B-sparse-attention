@@ -1,0 +1,109 @@
+{
+  "schema_version": "3.0",
+  "variant": "phase3_nope_4x4_p16_hq2_d128_frozen96",
+  "description": "Winning Phase-3 (H-NSAR v3) Decoupled Pure-NoPE 4x4-Token -> P=16 Page Indexer + Stage-2 Adaptive Online-LSE cmp across the 13 Global NoPE layers [3, 7, ..., 51]. Leaves 100% of the 30.5B text backbone and 1.8B ViT-G/14 perception encoder strictly frozen (zero LoRA required). Supports same-checkpoint cmp=ON vs cmp=OFF toggling and BF16 / FP8_E4M3 / unit-scale NVFP4 summary caches.",
+  "global_layer_indices": [
+    3,
+    7,
+    11,
+    15,
+    19,
+    23,
+    27,
+    31,
+    35,
+    39,
+    43,
+    47,
+    51
+  ],
+  "architecture": {
+    "hidden_size": 6656,
+    "num_qo_heads": 32,
+    "num_kv_heads": 2,
+    "head_dim": 128,
+    "num_indexer_q_heads_per_kv": 2,
+    "num_indexer_q_heads": 4,
+    "indexer_head_dim": 128,
+    "subblock_size": 4,
+    "page_size": 16,
+    "q_tile_size": 16,
+    "use_head_proj": true,
+    "use_rope": false,
+    "norm_unit_offset": true,
+    "fusion_mode": "online_lse",
+    "default_summary_kv_mode": "nvfp4",
+    "base_weights_frozen": true,
+    "lora_required": false
+  },
+  "trainable_parameters": {
+    "indexer_13_layers": 66803712,
+    "cmp_and_fusion_13_layers": 960768,
+    "total_trainable_parameters": 67764480
+  },
+  "training_curriculum": {
+    "data_source": "100% frozen native BF16 Muse-Glimmer-1.5-30B self-replay (52 training trajectories, 1,966,080 tokens across 16k-128k; 8 held-out 32k validation trajectories; 0 external tokens)",
+    "stage1_steps": 96,
+    "stage1_grad_accum": 2,
+    "stage1_max_seq_len": 65536,
+    "stage1_query_samples": 256,
+    "stage1_qat_summary_ste": "nvfp4",
+    "stage1_warm_start": "Base Global NoPE k_proj + importance-diversity top-2 q_proj heads per KV group (q_norm=2.87 -> 3.87x, k_norm=0.0 -> unit RMS)",
+    "stage1_heldout_32k_val_na_page_kl": {
+      "step_0": 3.65524,
+      "step_64": 0.41907,
+      "step_96": 0.39734
+    },
+    "stage1_heldout_32k_val_na_recall_at_8": {
+      "step_0": 0.4026,
+      "step_64": 0.5089,
+      "step_96": 0.5195
+    },
+    "stage1_heldout_32k_val_na_recall_at_32": {
+      "step_0": 0.4638,
+      "step_64": 0.5651,
+      "step_96": 0.5716
+    },
+    "stage2_cmp_steps": 18,
+    "stage2_cmp_budgets": [
+      512,
+      1024,
+      2048,
+      4096,
+      8192,
+      16384
+    ],
+    "stage2_peak_layer_cos_sim": 0.9992
+  },
+  "artifacts": {
+    "hnsar_v3_indexer_and_cmp": {
+      "file": "hnsar_v3_nope_indexer_fp8.safetensors",
+      "size_bytes": 71705024,
+      "size_mib": 68.383,
+      "num_tensors": 221,
+      "stored_scalars_including_fp8_scales": 69053504,
+      "storage_dtype": "float8_e4m3fn",
+      "weight_cosine_vs_bf16_mean": 0.99963,
+      "sha256": "e7792effd0041e990de420de96ba2e60d091ab90416db7ce114ea9731a001645",
+      "metadata": {
+        "schema_version": "3.0",
+        "format": "muse_sparse_hnsar_v3",
+        "variant": "phase3_nope_4x4_p16_hq2_d128_frozen96",
+        "stage": "stage2_cmp_aligned",
+        "storage_dtype": "float8_e4m3fn",
+        "global_layer_indices": "[3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]",
+        "num_indexer_q_heads_per_kv": "2",
+        "indexer_head_dim": "128",
+        "subblock_size": "4",
+        "page_size": "16",
+        "q_tile_size": "16",
+        "use_head_proj": "1",
+        "use_rope": "0",
+        "enable_cmp": "1",
+        "has_cmp_weights": "1",
+        "fusion_mode": "online_lse",
+        "summary_kv_mode": "nvfp4"
+      }
+    }
+  }
+}

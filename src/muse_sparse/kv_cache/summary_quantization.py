@@ -388,6 +388,26 @@ class QuantizedSummaryTensor:
                 self.scales.zero_()
 
     @torch.no_grad()
+    def copy_prefix_from(
+        self, src: "QuantizedSummaryTensor", dim: int, count: int
+    ) -> None:
+        """Bit-exact copy of the first ``count`` entries along leading dim ``dim`` from ``src``."""
+        c = int(count)
+        if c <= 0:
+            return
+        if src.mode != self.mode or src.dim != self.dim:
+            raise ValueError(
+                f"Incompatible QuantizedSummaryTensor copy: src=({src.mode}, {src.dim}) vs dst=({self.mode}, {self.dim})"
+            )
+        d = dim if dim >= 0 else len(self.logical_shape) + dim
+        if d < 0 or d >= len(self.lead_shape):
+            raise ValueError(f"Invalid leading dim {dim} for shape {self.logical_shape}")
+        slc = tuple(slice(0, c) if i == d else slice(None) for i in range(len(self.lead_shape)))
+        self.data[slc].copy_(src.data[slc].to(device=self.device))
+        if self.scales is not None and src.scales is not None:
+            self.scales[slc].copy_(src.scales[slc].to(device=self.device))
+
+    @torch.no_grad()
     def write_index(self, idx: Any, values: torch.Tensor) -> None:
         """Quantize and store ``values`` at arbitrary leading slice/index ``idx``."""
         if int(values.shape[-1]) != self.dim:
