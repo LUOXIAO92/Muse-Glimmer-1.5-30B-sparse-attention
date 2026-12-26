@@ -65,9 +65,12 @@ from muse_sparse.kv_cache import (  # noqa: E402
     QuantizedSummaryTensor,
     bytes_per_summary_vector,
     dequantize_fp8_e4m3_per_vector,
+    dequantize_ggml_q4_0_summary,
     dequantize_nvfp4_unit_scale,
     estimate_indexer_cache_bytes,
+    normalize_summary_kv_mode,
     quantize_fp8_e4m3_per_vector,
+    quantize_ggml_q4_0_summary,
     quantize_nvfp4_unit_scale,
 )
 from muse_sparse.replay import (  # noqa: E402
@@ -79,6 +82,14 @@ from muse_sparse.runtime.bf16_lora_model import (  # noqa: E402
     GlobalNoPELoRAConfig,
     MuseGlimmerBF16LoRACausalLM,
     make_tiny_muse_glimmer_text_config,
+)
+from muse_sparse.runtime.q4_gguf_model import (  # noqa: E402
+    BoundedSlidingWindowDynamicCache,
+    FrozenGGUFQ4Linear,
+    MuseGlimmerGGUFQ4CausalLM,
+    attach_phase3_indexer_to_model,
+    gguf_q4_tensor_type,
+    set_phase3_indexer_runtime_params,
 )
 from muse_sparse.serving import (  # noqa: E402
     PagedGlobalBlockSummaryCache,
@@ -1202,6 +1213,260 @@ class TestPhase3NoPEPageIndexer(unittest.TestCase):
         self.assertEqual(cfg_off.mode, "hnsar_v3")
         self.assertFalse(cfg_off.enable_cmp)
         self.assertEqual(cfg_off.summary_kv_mode, "bfloat16")
+
+    def test_11_ggml_q4_0_summary_quantization_72b_and_indexer_cache(self) -> None:
+        """GGML Q4_0 summary quantization matches exact 72 B/vec footprint and integrates end-to-end with H-NSAR v3."""
+        self.assertEqual(normalize_summary_kv_mode("q4_0"), "q4_0")
+        self.assertEqual(normalize_summary_kv_mode("ggml_q4_0"), "q4_0")
+        self.assertEqual(bytes_per_summary_vector("q4_0", 128), 72)
+        self.assertEqual(bytes_per_summary_vector("q4_0", 128), bytes_per_summary_vector("nvfp4", 128))
+
+        est_128k = estimate_indexer_cache_bytes(131072, mode="q4_0")
+        self.assertEqual(est_128k["bytes_per_vector"], 72)
+        self.assertAlmostEqual(float(est_128k["total_mib"]), 58.5, places=3)
+        self.assertAlmostEqual(float(est_128k["compression_vs_bf16"]), 3.5556, places=3)
+
+        torch.manual_seed(202641)
+        x = F.normalize(torch.randn(2, 3, 64, 128, dtype=torch.float32), dim=-1) * math.sqrt(128.0)
+        packed, scales = quantize_ggml_q4_0_summary(x)
+        self.assertEqual(tuple(packed.shape), (2, 3, 64, 64))
+        self.assertEqual(packed.dtype, torch.uint8)
+        self.assertEqual(tuple(scales.shape), (2, 3, 64, 4))
+        self.assertEqual(scales.dtype, torch.float16)
+        self.assertEqual(packed.nbytes + scales.nbytes, 2 * 3 * 64 * 72)
+
+        x_rec = dequantize_ggml_q4_0_summary(packed, scales, out_dtype=torch.float32)
+        cos = float(F.cosine_similarity(x.reshape(1, -1), x_rec.reshape(1, -1)).item())
+        self.assertGreater(cos, 0.994)
+
+        # QuantizedSummaryTensor exact storage + write/read/index_copy_/index_select/copy_prefix_from:
+        qst = QuantizedSummaryTensor((1, 2, 16, 128), mode="q4_0", device="cpu")
+        self.assertEqual(qst.nbytes, 1 * 2 * 16 * 72)
+        vals = F.normalize(torch.randn(1, 2, 8, 128), dim=-1) * math.sqrt(128.0)
+        qst.write_index((slice(None), slice(None), slice(0, 8)), vals)
+        read_back = qst.read_index((slice(None), slice(None), slice(0, 8)), out_dtype=torch.float32)
+        self.assertGreater(
+            float(F.cosine_similarity(vals.reshape(1, -1), read_back.reshape(1, -1)).item()),
+            0.994,
+        )
+        idx_t = torch.tensor([2, 5, 7], dtype=torch.long)
+        sel = qst.index_select(2, idx_t, out_dtype=torch.float32)
+        self.assertEqual(float((sel - read_back[:, :, idx_t, :]).abs().max().item()), 0.0)
+
+        qst2 = QuantizedSummaryTensor((1, 2, 32, 128), mode="q4_0", device="cpu")
+        qst2.copy_prefix_from(qst, dim=2, count=8)
+        self.assertEqual(
+            float((qst2.read_index((slice(None), slice(None), slice(0, 8))) - read_back).abs().max().item()),
+            0.0,
+        )
+
+        # End-to-end HNSARv3Core prefill + decode using summary_kv_mode="q4_0" (both cmp=OFF & cmp=ON):
+        for cmp_flag in (False, True):
+            cfg = HNSARv3Config(
+                hidden_size=64,
+                num_qo_heads=4,
+                num_kv_heads=2,
+                head_dim=32,
+                num_indexer_q_heads_per_kv=2,
+                indexer_head_dim=32,
+                q_tile_size=16,
+                budget_cap=64,
+                enable_cmp=cmp_flag,
+                include_cmp_modules=True,
+                summary_kv_mode="q4_0",
+                prefill_backend="reference",
+            )
+            core = HNSARv3Core(config=cfg, layer_idx=3)
+            sess = HNSARv3KVSession(
+                batch_size=1,
+                max_seq_len=256,
+                summary_kv_mode="q4_0",
+                enable_cmp=True,
+                num_qo_heads=4,
+                num_kv_heads=2,
+                head_dim=32,
+                indexer_head_dim=32,
+                device="cpu",
+            )
+            h_in = torch.randn(1, 128, 64, dtype=torch.bfloat16)
+            q_in = torch.randn(1, 4, 128, 32, dtype=torch.bfloat16)
+            k_in = torch.randn(1, 2, 128, 32, dtype=torch.bfloat16)
+            v_in = torch.randn(1, 2, 128, 32, dtype=torch.bfloat16)
+            g_in = torch.sigmoid(torch.randn(1, 4, 128, 32, dtype=torch.bfloat16))
+            with torch.no_grad():
+                res_p = core.forward_prefill(
+                    h_in, h_in, q_in, k_in, v_in, g_in, kv_session=sess
+                )
+                self.assertTrue(bool(torch.isfinite(res_p.u_fused).all().item()))
+                res_d = core.forward_decode_paged(
+                    torch.randn(1, 1, 64, dtype=torch.bfloat16),
+                    torch.randn(1, 4, 32, dtype=torch.bfloat16),
+                    torch.sigmoid(torch.randn(1, 4, 32, dtype=torch.bfloat16)),
+                    sess,
+                    k_new_bhsd=torch.randn(1, 2, 1, 32, dtype=torch.bfloat16),
+                    v_new_bhsd=torch.randn(1, 2, 1, 32, dtype=torch.bfloat16),
+                )
+                self.assertTrue(bool(torch.isfinite(res_d.u_fused).all().item()))
+
+    def test_12_frozen_gguf_q4_linear_and_model_with_phase3_indexer(self) -> None:
+        """FrozenGGUFQ4Linear (Q4_0 / Q4_K / Q6_K) & MuseGlimmerGGUFQ4CausalLM + Phase-3 Indexer roundtrip on CPU."""
+        torch.manual_seed(202642)
+        w = torch.randn(64, 256, dtype=torch.float32) * 0.05
+        x = torch.randn(2, 5, 256, dtype=torch.bfloat16)
+
+        expected_bpw = {"q4_0": 4.5, "q4_k": 4.5, "q6_k": 6.5625}
+        min_cos = {"q4_0": 0.993, "q4_k": 0.995, "q6_k": 0.9995}
+        for gtype in ("q4_0", "q4_k", "q6_k"):
+            lin = FrozenGGUFQ4Linear.from_float_weight(
+                w, ggml_type=gtype, compute_dtype=torch.bfloat16
+            )
+            self.assertAlmostEqual(lin.bits_per_weight(), expected_bpw[gtype], places=4)
+            w_deq = lin.dequantize_weight(torch.float32)
+            w_cos = float(F.cosine_similarity(w.reshape(1, -1), w_deq.reshape(1, -1)).item())
+            self.assertGreater(w_cos, min_cos[gtype], f"Low weight cosine for {gtype}: {w_cos}")
+
+            y_lin = lin(x)
+            y_ref = F.linear(x, lin.dequantize_weight(torch.bfloat16))
+            self.assertEqual(tuple(y_lin.shape), (2, 5, 64))
+            self.assertLess(float((y_lin - y_ref).abs().max().item()), 1e-5)
+
+        # Verify llama.cpp Q4_K_M tensor assignment policy for 52-layer Muse-Glimmer:
+        self.assertEqual(gguf_q4_tensor_type("lm_head", None, 52, "q4_k_m"), "q6_k")
+        self.assertEqual(gguf_q4_tensor_type("v_proj", 10, 52, "q4_k_m"), "q6_k")
+        self.assertEqual(gguf_q4_tensor_type("q_proj", 10, 52, "q4_k_m"), "q4_k")
+        self.assertEqual(gguf_q4_tensor_type("mlp.down_proj", 0, 52, "q4_k_m"), "q6_k")
+        self.assertEqual(gguf_q4_tensor_type("mlp.down_proj", 51, 52, "q4_k_m"), "q6_k")
+        self.assertEqual(gguf_q4_tensor_type("mlp.down_proj", 7, 52, "q4_k_m"), "q4_k")
+        self.assertEqual(gguf_q4_tensor_type("lm_head", None, 52, "q4_0"), "q4_0")
+
+        # Full synthetic MuseGlimmerGGUFQ4CausalLM + zero-shot Phase-3 Indexer attachment on CPU:
+        tiny_cfg = make_tiny_muse_glimmer_text_config(
+            num_hidden_layers=4,
+            hidden_size=256,
+            intermediate_size=512,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=32,
+            vocab_size=256,
+        )
+        q4_model = MuseGlimmerGGUFQ4CausalLM.from_config(
+            tiny_cfg, device="cpu", quant_scheme="q4_k_m", compute_dtype=torch.bfloat16, seed=202642
+        )
+        # 1D norms stay in FP32 matching llama.cpp GGUF F32 norm precision:
+        self.assertEqual(q4_model.text_model.layers[0].input_layernorm.weight.dtype, torch.float32)
+        self.assertEqual(q4_model.text_model.norm.weight.dtype, torch.float32)
+        rep = q4_model.memory_report()
+        self.assertGreater(rep.q4_k_tensors, 0)
+        self.assertGreater(rep.q6_k_tensors, 0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_p = Path(tmpdir) / "tiny_v3.safetensors"
+            v3_cfg = HNSARv3Config(
+                hidden_size=256,
+                num_qo_heads=8,
+                num_kv_heads=2,
+                head_dim=32,
+                num_indexer_q_heads_per_kv=2,
+                indexer_head_dim=32,
+                q_tile_size=16,
+                budget_cap=64,
+                enable_cmp=True,
+                include_cmp_modules=True,
+                summary_kv_mode="q4_0",
+                prefill_backend="reference",
+            )
+            cores = build_13_layer_hnsar_v3_cores(config=v3_cfg, layer_indices=(3,), device="cpu")
+            save_hnsar_v3_checkpoint(cores, ckpt_p, storage_dtype=torch.float8_e4m3fn, include_cmp=True)
+
+            installed, _ = attach_phase3_indexer_to_model(
+                q4_model,
+                checkpoint_path=ckpt_p,
+                enable_cmp=False,
+                summary_kv_mode="q4_0",
+                budget_cap=64,
+                prefill_backend="reference",
+            )
+            self.assertIn(3, installed)
+            ids = torch.randint(0, 256, (1, 96), dtype=torch.long)
+            with torch.no_grad():
+                out_off = q4_model(input_ids=ids, use_cache=False, logits_to_keep=4).logits
+                self.assertTrue(bool(torch.isfinite(out_off).all().item()))
+                set_phase3_indexer_runtime_params(installed, enable_cmp=True, budget_cap=64)
+                out_on = q4_model(input_ids=ids, use_cache=False, logits_to_keep=4).logits
+                self.assertTrue(bool(torch.isfinite(out_on).all().item()))
+            q4_model.restore_global_nope_attention()
+            self.assertNotIsInstance(q4_model.text_model.layers[3].self_attn, HNSARv3GlobalAttention)
+
+    def test_13_bounded_swa_2048_cache_equivalence_and_compaction(self) -> None:
+        """BoundedSlidingWindowDynamicCache (window=2048) matches unbounded DynamicCache on L=4200 > 4096."""
+        from transformers.cache_utils import DynamicCache
+
+        torch.manual_seed(202643)
+        tiny_cfg = make_tiny_muse_glimmer_text_config(
+            num_hidden_layers=4,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=128,
+        )
+        tiny_cfg.sliding_window = 2048
+        tiny_cfg._attn_implementation = "sdpa"
+        # Use float32 for exact mathematical equivalence verification without BF16 ULP noise:
+        model = MuseGlimmerBF16LoRACausalLM.from_config(
+            tiny_cfg, device="cpu", dtype=torch.float32, seed=202643
+        )
+
+        seq_len = 4200  # strictly > 4096 and > 2 * sliding_window (2048)!
+        chunk_sz = 1024
+        ids = torch.randint(0, 128, (1, seq_len + 1), dtype=torch.long)
+
+        with torch.no_grad():
+            # Unbounded DynamicCache() (keeps all 4200 tokens on SWA layers, still applies sliding mask):
+            unb_cache = DynamicCache()
+            for c0 in range(0, seq_len, chunk_sz):
+                c1 = min(c0 + chunk_sz, seq_len)
+                _ = model.text_model(
+                    input_ids=ids[:, c0:c1], past_key_values=unb_cache, use_cache=True
+                )
+            logits_unb = model.forward(
+                input_ids=ids[:, seq_len : seq_len + 1],
+                past_key_values=unb_cache,
+                use_cache=True,
+                logits_to_keep=1,
+            ).logits
+
+            # BoundedSlidingWindowDynamicCache(config=tiny_cfg) with chunk-wise view compaction:
+            bnd_cache = BoundedSlidingWindowDynamicCache(config=tiny_cfg)
+            for c0 in range(0, seq_len, chunk_sz):
+                c1 = min(c0 + chunk_sz, seq_len)
+                _ = model.text_model(
+                    input_ids=ids[:, c0:c1], past_key_values=bnd_cache, use_cache=True
+                )
+                bnd_cache.compact_sliding_window_layers_()
+                self.assertLessEqual(bnd_cache.max_swa_cached_tokens(), 2047)
+
+            logits_bnd = model.forward(
+                input_ids=ids[:, seq_len : seq_len + 1],
+                past_key_values=bnd_cache,
+                use_cache=True,
+                logits_to_keep=1,
+            ).logits
+
+        self.assertEqual(bnd_cache.max_swa_cached_tokens(), 2047)
+        self.assertEqual(unb_cache.layers[0].keys.shape[-2], seq_len + 1)
+        self.assertEqual(bnd_cache.layers[3].keys.shape[-2], seq_len + 1)  # Global NoPE intact
+        self.assertLess(
+            bnd_cache.swa_kv_bytes(),
+            unb_cache.layers[0].keys.untyped_storage().nbytes() * 6,
+        )
+        max_diff = float((logits_bnd - logits_unb).abs().max().item())
+        self.assertLess(
+            max_diff,
+            1e-4,
+            f"Bounded SWA-2048 cache diverged from unbounded DynamicCache on L={seq_len}: {max_diff}",
+        )
 
 
 if __name__ == "__main__":

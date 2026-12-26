@@ -2,12 +2,12 @@
 
 This document provides the full numerical tables behind the visual charts in [`../README.md`](../README.md), along with the complete environment-variable reference for one-click `vLLM` Docker serving.
 
-- **Raw Machine-Readable Metrics**: [`../results/t10_final_pareto_metrics.json`](../results/t10_final_pareto_metrics.json), [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json), [`../results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json`](../results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json), & [`../results/phase3_nope_indexer_and_cmp_ablation_benchmarks.json`](../results/phase3_nope_indexer_and_cmp_ablation_benchmarks.json)
-- **Phase-3 (`H-NSAR v3`) Decoupled Pure-NoPE Indexer, `cmp=ON/OFF` & `NVFP4` Ablations, Official Model Card, & `BF16 → GGUF v3` Report**: [`./phase3_decoupled_nope_indexer_and_cmp_ablation_report.md`](./phase3_decoupled_nope_indexer_and_cmp_ablation_report.md)
+- **Raw Machine-Readable Metrics**: [`../results/t10_final_pareto_metrics.json`](../results/t10_final_pareto_metrics.json), [`../results/head_to_head_benchmarks.json`](../results/head_to_head_benchmarks.json), [`../results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json`](../results/phase2_ruler_2k_32k_and_modelcard_benchmarks.json), [`../results/phase3_nope_indexer_and_cmp_ablation_benchmarks.json`](../results/phase3_nope_indexer_and_cmp_ablation_benchmarks.json), & [`../results/phase3_nvfp4_and_q4_transfer_benchmarks.json`](../results/phase3_nvfp4_and_q4_transfer_benchmarks.json)
+- **Phase-3 (`H-NSAR v3`) Decoupled Pure-NoPE Indexer, `cmp=ON/OFF` & `NVFP4` Ablations, Official Model Card, `BF16 → GGUF v3` Export, & Zero-Shot `NVFP4` / `GGUF Q4` Transfer Report**: [`./phase3_decoupled_nope_indexer_and_cmp_ablation_report.md`](./phase3_decoupled_nope_indexer_and_cmp_ablation_report.md)
 - **Phase-2B Ultra-Low-Budget RULER (`512–32k`), 6-Variant Hyperparameter Matrix, SVD Analysis, & Official Model Card Report**: [`./phase2_ruler_tuning_and_modelcard_report.md`](./phase2_ruler_tuning_and_modelcard_report.md)
 - **Live Multimodal Head-to-Head & `2k–256k` `FULL CUDAGraph` Speed Report**: [`./head_to_head_benchmarks.md`](./head_to_head_benchmarks.md)
 - **Full Research & Ablation Report**: [`./final_sparse_attention_report.md`](./final_sparse_attention_report.md)
-- **Reproducible Chart Generators**: [`../scripts/generate_readme_charts.py`](../scripts/generate_readme_charts.py), [`../scripts/plot_phase2b_ruler_and_modelcard.py`](../scripts/plot_phase2b_ruler_and_modelcard.py), & [`../scripts/plot_phase3_indexer_and_cmp_ablation.py`](../scripts/plot_phase3_indexer_and_cmp_ablation.py)
+- **Reproducible Chart Generators**: [`../scripts/generate_readme_charts.py`](../scripts/generate_readme_charts.py), [`../scripts/plot_phase2b_ruler_and_modelcard.py`](../scripts/plot_phase2b_ruler_and_modelcard.py), [`../scripts/plot_phase3_indexer_and_cmp_ablation.py`](../scripts/plot_phase3_indexer_and_cmp_ablation.py), & [`../scripts/plot_phase3_nvfp4_and_q4_transfer.py`](../scripts/plot_phase3_nvfp4_and_q4_transfer.py)
 
 ---
 
@@ -66,7 +66,7 @@ All 19 environment variables supported by [`../docker-compose.yml`](../docker-co
 | `MUSE_SPARSE_MODE` | `hnsar` | `hnsar` (`H-NSAR` `6.29M`-param learned sparse router + coarse-summary merge), `hnsar_v3` (**Phase-3 Champion**: Decoupled Pure-NoPE `4×4 → P=16` Page Indexer, `68.38 MiB` FP8-packed, `100%` frozen backbone + zero LoRA, auto-bundled in `weights/hnsar_v3_nope_indexer_fp8.safetensors`), `hnsar_lora` (Phase-2B `13.64M`-param Pure `QK-Only` LoRA `r=32` + `H-NSAR` routers), `quest_calibrated` (`832` static head weights, router-free), `quest_free` (zero-parameter training-free baseline) |
 | `MUSE_SPARSE_BUDGET` | `8192` | `16384`, `8192`, `4096`, `2048`, `1024`, `512` (or any integer `>= 16`), `top_2pct`, `top_1pct` (`min = 2048`, `cap = 16384`) |
 | `MUSE_SPARSE_ENABLE_CMP` | *(auto)* | (`hnsar_v3` only) `1` enables Stage-2 adaptive `Online-LSE` coarse summaries (default from bundled metadata; best for diffuse long-doc synthesis & extreme multimodal); `0` gives `100%` of non-anchor budget to exact `P=16` pages (pure GGUF-ready indexer; fastest & `75.0%` `MLCR @ 2k`) |
-| `MUSE_SPARSE_SUMMARY_KV_MODE` | *(auto)* | (`hnsar_v3` only) `nvfp4` (auto-default for bundled `hnsar_v3`: unit-scale `72 B/vec`, `3.56×` smaller summary HBM), `fp8_e4m3` (`132 B/vec`, `1.94×`), `bfloat16` (`256 B/vec`) |
+| `MUSE_SPARSE_SUMMARY_KV_MODE` | *(auto)* | (`hnsar_v3` only) `nvfp4` (auto-default for bundled `hnsar_v3`: unit-scale `72 B/vec`, `3.56×` smaller summary HBM), `q4_0` (`GGML_TYPE_Q4_0` block-32, identical `72 B/vec` / `3.56×` smaller for GGUF deployment), `fp8_e4m3` (`132 B/vec`, `1.94×`), `bfloat16` (`256 B/vec`) |
 | `MUSE_SPARSE_Q_TILE_SIZE` | `16` | (`hnsar_v3` only) Query tile size for exact single-token `q_t` tile-max prefill coalescing |
 | `MUSE_SPARSE_WEIGHTS_PATH` | *(auto)* | Optional override for `H-NSAR` router `.safetensors` (auto-selects bundled Phase-1 `weights/hnsar_stage3_routers_bf16.safetensors` for `hnsar` or Phase-2B `weights/hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors` for `hnsar_lora`) |
 | `MUSE_SPARSE_V3_WEIGHTS_PATH` | *(auto)* | Optional override for `hnsar_v3` Phase-3 indexer `.safetensors` (auto-selects bundled `weights/hnsar_v3_nope_indexer_fp8.safetensors`) |
@@ -191,3 +191,16 @@ llama-quantize --leave-output-tensor --tensor-type 'blk\.\d+\.indexer\.=f16' \
   ./exports/muse_glimmer_1_5_30b_hnsar_v3_bf16.gguf \
   ./exports/muse_glimmer_1_5_30b_hnsar_v3_Q4_K_M.gguf Q4_K_M
 ```
+
+### 6.4 Zero-Shot Cross-Quantization Transfer (`BF16 → Native NVFP4 & GGUF Q4_K_M + GGML Q4_0 Summary Cache`, Single `32.6 GiB` RTX 5090)
+
+Evaluated the bundled `68.38 MiB` `BF16`-trained Phase-3 Indexer (`weights/hnsar_v3_nope_indexer_fp8.safetensors`) with **`0` retraining steps (`100%` zero-shot)** on Native `Muse-Glimmer-1.5-30B-NVFP4` (`14.59 GiB`, `W4A4` MLP + `W4A16` Attn/LM-Head, `72 B/vec` `nvfp4` summaries) and in-memory `GGUF Q4_K_M` (`15.74 GiB`, `340 Q4_K + 78 Q6_K`, FP32 norms, `72 B/vec` `GGML Q4_0` summaries), using bounded `SWA-2048` eviction (`<= 2,047` cached tokens, `77.96 MiB` total SWA KV at `128k`). Full per-family and per-horizon metrics in [`../results/phase3_nvfp4_and_q4_transfer_benchmarks.json`](../results/phase3_nvfp4_and_q4_transfer_benchmarks.json) and Section 6 of [`./phase3_decoupled_nope_indexer_and_cmp_ablation_report.md`](./phase3_decoupled_nope_indexer_and_cmp_ablation_report.md).
+
+| Backbone & Mode (`0` Retraining) | Peak VRAM (`128k`) | `32k` Intra-KL (`16k / 8k / 4k / 2k / 1k`) ↓ | `32k` E2E KL vs `BF16_Full` (`Floor → 8k / 1k`) ↓ | `128k` RULER (`1k / 2k / 8k` or `Full`) ↑ | **4-Horizon Mean RULER (`1k / 2k / 8k` or `Full`)** ↑ |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Native NVFP4 Full` *(Dense)*** | `17.35 GiB` | `0.00000` (ref) | `0.17245` (`94.13%` top-1) | `100.00%` | **`100.00%`** |
+| **`GGUF Q4_K_M Full` *(Dense)*** | `18.53 GiB` | `0.00000` (ref) | **`0.05555`** (`95.30%` top-1) | `100.00%` | **`100.00%`** |
+| **`Native NVFP4 + Phase-3 cmp=ON (NVFP4)`** | `19.57 GiB` | `0.0292 / 0.0348 / 0.0425 / 0.0594 / 0.0896` | `0.1725 → 0.2034 / 0.2924` | `89.23 /` **`99.23`** `/` **`100.00%`** | `91.54 / 96.92 /` **`100.00%`** |
+| **`Native NVFP4 + Phase-3 cmp=OFF (NVFP4)`** | `19.57 GiB` | `0.0291 / 0.0357 / 0.0440 / 0.0593 / 0.0913` | `0.1725 → 0.2080 / 0.2983` | `89.23 / 95.38 / 99.23%` | **`93.65`** `/ 95.96 / 99.81%` |
+| **`GGUF Q4 + Phase-3 cmp=OFF (Q4_0, Pure GGUF)`** | `20.23 GiB` | **`0.0056`** `/ 0.0106 / 0.0184 / 0.0299 / 0.0556` | **`0.0556 → 0.0588 / 0.1042`** | `86.92 / 96.15 / 99.23%` | `92.69 / 95.58 / 99.62%` |
+| **`GGUF Q4 + Phase-3 cmp=ON (Q4_0)`** | `20.66 GiB` | `0.0063 /` **`0.0088 / 0.0174 / 0.0287 / 0.0538`** | **`0.0556 → 0.0608 / 0.1019`** | `86.92 /` **`98.46`** `/ 99.23%` | `91.54 /` **`98.08`** `/ 99.62%` |

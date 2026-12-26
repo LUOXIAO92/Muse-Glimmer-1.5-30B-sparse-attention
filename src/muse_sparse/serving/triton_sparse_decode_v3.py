@@ -22,9 +22,11 @@ from ..kv_cache.summary_quantization import (
     QuantizedSummaryTensor,
     SummaryKVMode,
     dequantize_fp8_e4m3_per_vector,
+    dequantize_ggml_q4_0_summary,
     dequantize_nvfp4_unit_scale,
     normalize_summary_kv_mode,
     quantize_fp8_e4m3_per_vector,
+    quantize_ggml_q4_0_summary,
     quantize_nvfp4_unit_scale,
 )
 
@@ -89,6 +91,13 @@ def update_v3_subblock4_cache_static_decode(
         idx_k_sub4.scales[phys, :, sub_i] = torch.where(
             is_complete.squeeze(-1), s_f32, cur_s
         )
+    elif idx_k_sub4.mode == "q4_0":
+        assert idx_k_sub4.scales is not None
+        p_u8, s_f16 = quantize_ggml_q4_0_summary(k_bar)
+        cur_p = idx_k_sub4.data[phys, :, sub_i, :]
+        cur_s = idx_k_sub4.scales[phys, :, sub_i, :]
+        idx_k_sub4.data[phys, :, sub_i, :] = torch.where(is_complete, p_u8, cur_p)
+        idx_k_sub4.scales[phys, :, sub_i, :] = torch.where(is_complete, s_f16, cur_s)
     else:
         assert idx_k_sub4.scales is not None
         p_u8, s_fp8 = quantize_nvfp4_unit_scale(k_bar, use_flashinfer=False)

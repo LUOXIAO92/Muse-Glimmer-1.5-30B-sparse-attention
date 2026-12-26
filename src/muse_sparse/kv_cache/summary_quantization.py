@@ -1,17 +1,19 @@
-"""Unit-scale NVFP4 (`FP4_E2M1 x FP8_E4M3`, `block_size=16`) & FP8_E4M3 summary/indexer cache quantization.
+"""Unit-scale NVFP4 (`FP4_E2M1 x FP8_E4M3`, `block_size=16`), GGML `Q4_0` (`block_size=32`), & FP8_E4M3 summary/indexer cache quantization.
 
 Because post-RMSNorm 4-token sub-block indexer keys ``k_bar_u^{idx,(g)}`` (`d_idx = 128`) have unit
-coordinate RMS (`~1.0`) — identical to ``Muse-Glimmer``'s ``qk_norm`` keys — unit-scale NVFP4
-(`global_scale = 1.0`, `group_size = 16`) compresses each 128-dim summary vector from:
+coordinate RMS (`~1.0`) — identical to ``Muse-Glimmer``'s ``qk_norm`` keys — 4-bit block quantization
+compresses each 128-dim summary vector from:
 
 * ``bfloat16``: ``256 B`` (`128 x 2 B`)
 * ``fp8_e4m3``: ``132 B`` (`128 x 1 B` FP8 E4M3FN + `4 B` FP32 per-vector scale; ``1.939x`` smaller)
 * ``nvfp4``:    ``72 B``  (`64 B` packed FP4 E2M1 `uint8` + `8 B` `float8_e4m3fn` group-16 scales;
   ``3.556x`` smaller than BF16!)
+* ``q4_0``:     ``72 B``  (standard ``GGML_TYPE_Q4_0``: four 32-element blocks of `2 B` FP16 delta
+  + `16 B` packed int4 = `18 B / 32 elems` = ``72 B`` per 128-dim vector; ``3.556x`` smaller!)
 
 Across all 13 Global NoPE layers (`H_k = 2`, 4-token sub-blocks):
-* At ``1M`` (`1,048,576`) tokens: ``1.625 GiB`` (BF16) -> ``0.457 GiB`` (NVFP4)
-* At ``128k`` (`131,072`) tokens: ``208.0 MiB`` (BF16) -> ``58.5 MiB`` (NVFP4)
+* At ``1M`` (`1,048,576`) tokens: ``1.625 GiB`` (BF16) -> ``0.457 GiB`` (`nvfp4` / `q4_0`)
+* At ``128k`` (`131,072`) tokens: ``208.0 MiB`` (BF16) -> ``58.5 MiB`` (`nvfp4` / `q4_0`)
 
 Provides exact pure-PyTorch CPU/CUDA reference quantize/dequantize with automatic FlashInfer
 Blackwell fastpath when available on CUDA.
@@ -33,14 +35,16 @@ except ImportError:
 
 import torch
 
-SummaryKVMode = Literal["bfloat16", "fp8_e4m3", "nvfp4"]
+SummaryKVMode = Literal["bfloat16", "fp8_e4m3", "nvfp4", "q4_0"]
 SUPPORTED_SUMMARY_KV_MODES: tuple[SummaryKVMode, ...] = (
     "bfloat16",
     "fp8_e4m3",
     "nvfp4",
+    "q4_0",
 )
 
 NVFP4_GROUP_SIZE: int = 16
+Q4_0_BLOCK_SIZE: int = 32
 FP4_E2M1_MAX: float = 6.0
 FP8_E4M3_MAX: float = 448.0
 FP8_E4M3_MIN_POS_SUBNORMAL: float = 2.0**-9  # 0.001953125
@@ -57,6 +61,8 @@ def normalize_summary_kv_mode(mode: str | None) -> SummaryKVMode:
         return "fp8_e4m3"
     if m in ("nvfp4", "fp4", "fp4_e2m1", "nvfp4_unit_scale"):
         return "nvfp4"
+    if m in ("q4_0", "q4", "ggml_q4_0", "gguf_q4_0"):
+        return "q4_0"
     raise ValueError(
         f"Unsupported summary_kv_mode={mode!r}; expected one of {SUPPORTED_SUMMARY_KV_MODES}."
     )
@@ -65,9 +71,18 @@ def normalize_summary_kv_mode(mode: str | None) -> SummaryKVMode:
 def bytes_per_summary_vector(mode: SummaryKVMode, dim: int = 128) -> int:
     """Return exact storage footprint in bytes per ``dim``-element summary vector."""
     d = int(dim)
-    if d <= 0 or d % NVFP4_GROUP_SIZE != 0:
-        raise ValueError(f"Summary vector dim must be a positive multiple of {NVFP4_GROUP_SIZE}, got {d}")
     m = normalize_summary_kv_mode(mode)
+    if d <= 0 or d % NVFP4_GROUP_SIZE != 0:
+        raise ValueError(
+            f"Summary vector dim must be a positive multiple of {NVFP4_GROUP_SIZE}, got {d}"
+        )
+    if m == "q4_0":
+        if d % Q4_0_BLOCK_SIZE != 0:
+            raise ValueError(
+                f"Q4_0 summary vector dim must be a positive multiple of {Q4_0_BLOCK_SIZE}, got {d}"
+            )
+        # GGML_TYPE_Q4_0: 18 B per 32-element block (16 B packed int4 + 2 B fp16 delta) = 72 B for dim=128
+        return (d // 2) + (d // Q4_0_BLOCK_SIZE) * 2
     if m == "bfloat16":
         return d * 2
     if m == "fp8_e4m3":
@@ -272,6 +287,72 @@ def dequantize_fp8_e4m3_per_vector(
     return (q_fp8.float() * scale_f32.float().unsqueeze(-1)).to(out_dtype)
 
 
+def quantize_ggml_q4_0_summary(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``[..., D]`` (`D % 32 == 0`) into exact ``GGML_TYPE_Q4_0`` ``(packed_u8, scales_f16)``.
+
+    Matches ``llama.cpp`` ``quantize_row_q4_0_ref`` bit-for-bit per 32-element block:
+    * Signed delta ``d = x[argmax(|x|)] / -8.0`` stored in IEEE ``float16`` (`2 B / 32 elems`)
+    * 4-bit unsigned codes ``q = clamp(floor(x / d + 8.5), 0, 15)`` packed in GGML split-half
+      nibble order: ``packed[j] = q[j] | (q[16 + j] << 4)`` (`16 B / 32 elems`)
+    * Exact footprint: ``18 B / 32 elems`` = ``72 B`` per 128-dim vector (identical to ``nvfp4``).
+    """
+    if x.ndim < 1:
+        raise ValueError(f"Expected >=1D tensor, got shape {tuple(x.shape)}")
+    dim = int(x.shape[-1])
+    if dim % Q4_0_BLOCK_SIZE != 0:
+        raise ValueError(
+            f"Last dimension {dim} must be divisible by Q4_0_BLOCK_SIZE={Q4_0_BLOCK_SIZE}."
+        )
+    lead_shape = x.shape[:-1]
+    n_rows = int(x.numel() // dim)
+    n_blocks = dim // Q4_0_BLOCK_SIZE
+    if n_rows == 0:
+        return (
+            torch.empty((*lead_shape, dim // 2), dtype=torch.uint8, device=x.device),
+            torch.empty((*lead_shape, n_blocks), dtype=torch.float16, device=x.device),
+        )
+
+    x_blk = x.float().reshape(n_rows, n_blocks, Q4_0_BLOCK_SIZE)
+    max_idx = x_blk.abs().argmax(dim=-1, keepdim=True)
+    signed_max = torch.gather(x_blk, -1, max_idx).squeeze(-1)  # [N, n_blocks]
+    d_f16 = (signed_max / -8.0).to(torch.float16)
+    d_f32 = d_f16.float()
+    inv_d = torch.where(d_f32 != 0.0, 1.0 / d_f32, torch.zeros_like(d_f32)).unsqueeze(-1)
+    q = torch.clamp(torch.floor(x_blk * inv_d + 8.5), 0.0, 15.0).to(torch.uint8)
+    packed = (q[..., :16] | (q[..., 16:] << 4)).reshape(*lead_shape, dim // 2).contiguous()
+    return packed, d_f16.reshape(*lead_shape, n_blocks).contiguous()
+
+
+def dequantize_ggml_q4_0_summary(
+    packed_u8: torch.Tensor,
+    scales_f16: torch.Tensor,
+    *,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Exact ``GGML_TYPE_Q4_0`` dequantization of ``(packed_u8, scales_f16)`` -> ``[..., D]``."""
+    if packed_u8.dtype != torch.uint8:
+        raise TypeError(f"Expected uint8 packed_u8, got {packed_u8.dtype}")
+    lead_shape = packed_u8.shape[:-1]
+    half_dim = int(packed_u8.shape[-1])
+    dim = half_dim * 2
+    if dim % Q4_0_BLOCK_SIZE != 0:
+        raise ValueError(f"Unpacked dim {dim} must be divisible by {Q4_0_BLOCK_SIZE}")
+    n_rows = int(packed_u8.numel() // max(1, half_dim))
+    if n_rows == 0:
+        return torch.empty((*lead_shape, dim), dtype=out_dtype, device=packed_u8.device)
+
+    n_blocks = dim // Q4_0_BLOCK_SIZE
+    p_blk = packed_u8.reshape(n_rows, n_blocks, 16)
+    lo = (p_blk & 0x0F).to(torch.float32) - 8.0
+    hi = (p_blk >> 4).to(torch.float32) - 8.0
+    vals = torch.cat([lo, hi], dim=-1)  # [N, n_blocks, 32]
+    d_f32 = scales_f16.reshape(n_rows, n_blocks, 1).float()
+    out = (vals * d_f32).reshape(*lead_shape, dim)
+    return out.to(out_dtype)
+
+
 def quantize_dequantize_summary(
     x: torch.Tensor,
     mode: SummaryKVMode = "bfloat16",
@@ -286,6 +367,9 @@ def quantize_dequantize_summary(
     elif m == "fp8_e4m3":
         q_fp8, s_f32 = quantize_fp8_e4m3_per_vector(x.detach())
         q_deq = dequantize_fp8_e4m3_per_vector(q_fp8, s_f32, out_dtype=x.dtype)
+    elif m == "q4_0":
+        p_u8, s_f16 = quantize_ggml_q4_0_summary(x.detach())
+        q_deq = dequantize_ggml_q4_0_summary(p_u8, s_f16, out_dtype=x.dtype)
     else:
         p_u8, s_fp8 = quantize_nvfp4_unit_scale(x.detach(), use_flashinfer=use_flashinfer)
         q_deq = dequantize_nvfp4_unit_scale(
@@ -311,12 +395,12 @@ class QuantizedSummaryStorageStats:
 
 
 class QuantizedSummaryTensor:
-    """Pre-allocated summary/indexer cache tensor supporting ``bfloat16 | fp8_e4m3 | nvfp4``.
+    """Pre-allocated summary/indexer cache tensor supporting ``bfloat16 | fp8_e4m3 | nvfp4 | q4_0``.
 
-    Stores an arbitrary logical shape ``(*lead_shape, D)`` (with ``D % 16 == 0``) directly in the
-    requested compressed format and provides O(1) indexed writes/reads for both contiguous sequence
-    caches (``[B, H_k, max_subblocks, D]``) and physical-block-indexed vLLM caches
-    (``[num_blocks, H_k, 4, D]`` or ``[num_blocks, H_k, D]``).
+    Stores an arbitrary logical shape ``(*lead_shape, D)`` (with ``D % 16 == 0``, and ``D % 32 == 0``
+    for ``q4_0``) directly in the requested compressed format and provides O(1) indexed writes/reads
+    for both contiguous sequence caches (``[B, H_k, max_subblocks, D]``) and physical-block-indexed
+    vLLM caches (``[num_blocks, H_k, 4, D]`` or ``[num_blocks, H_k, D]``).
     """
 
     def __init__(
@@ -329,14 +413,18 @@ class QuantizedSummaryTensor:
         if len(logical_shape) < 1:
             raise ValueError(f"logical_shape must be >=1D, got {logical_shape}")
         dim = int(logical_shape[-1])
+        self.mode: SummaryKVMode = normalize_summary_kv_mode(mode)
         if dim % NVFP4_GROUP_SIZE != 0:
             raise ValueError(
                 f"Summary dim {dim} must be divisible by {NVFP4_GROUP_SIZE}."
             )
+        if self.mode == "q4_0" and dim % Q4_0_BLOCK_SIZE != 0:
+            raise ValueError(
+                f"Q4_0 summary dim {dim} must be divisible by {Q4_0_BLOCK_SIZE}."
+            )
         self.logical_shape: tuple[int, ...] = tuple(int(s) for s in logical_shape)
         self.lead_shape: tuple[int, ...] = self.logical_shape[:-1]
         self.dim: int = dim
-        self.mode: SummaryKVMode = normalize_summary_kv_mode(mode)
         self.device = torch.device(device)
 
         if self.mode == "bfloat16":
@@ -350,6 +438,15 @@ class QuantizedSummaryTensor:
             )
             self.scales = torch.ones(
                 self.lead_shape, dtype=torch.float32, device=self.device
+            )
+        elif self.mode == "q4_0":
+            self.data = torch.zeros(
+                (*self.lead_shape, self.dim // 2), dtype=torch.uint8, device=self.device
+            )
+            self.scales = torch.zeros(
+                (*self.lead_shape, self.dim // Q4_0_BLOCK_SIZE),
+                dtype=torch.float16,
+                device=self.device,
             )
         else:
             self.data = torch.zeros(
@@ -424,6 +521,12 @@ class QuantizedSummaryTensor:
             self.data[idx] = q_fp8
             self.scales[idx] = s_f32
             return
+        if self.mode == "q4_0":
+            assert self.scales is not None
+            p_u8, s_f16 = quantize_ggml_q4_0_summary(vals)
+            self.data[idx] = p_u8
+            self.scales[idx] = s_f16
+            return
         assert self.scales is not None
         p_u8, s_fp8 = quantize_nvfp4_unit_scale(vals)
         self.data[idx] = p_u8
@@ -447,6 +550,12 @@ class QuantizedSummaryTensor:
             self.data.index_copy_(dim, idx, q_fp8)
             self.scales.index_copy_(dim, idx, s_f32)
             return
+        if self.mode == "q4_0":
+            assert self.scales is not None
+            p_u8, s_f16 = quantize_ggml_q4_0_summary(vals)
+            self.data.index_copy_(dim, idx, p_u8)
+            self.scales.index_copy_(dim, idx, s_f16)
+            return
         assert self.scales is not None
         p_u8, s_fp8 = quantize_nvfp4_unit_scale(vals)
         self.data.index_copy_(dim, idx, p_u8)
@@ -464,6 +573,11 @@ class QuantizedSummaryTensor:
         if self.mode == "fp8_e4m3":
             assert self.scales is not None
             return dequantize_fp8_e4m3_per_vector(
+                self.data[idx], self.scales[idx], out_dtype=out_dtype
+            )
+        if self.mode == "q4_0":
+            assert self.scales is not None
+            return dequantize_ggml_q4_0_summary(
                 self.data[idx], self.scales[idx], out_dtype=out_dtype
             )
         assert self.scales is not None
@@ -489,6 +603,13 @@ class QuantizedSummaryTensor:
         if self.mode == "fp8_e4m3":
             assert self.scales is not None
             return dequantize_fp8_e4m3_per_vector(
+                self.data.index_select(dim, idx),
+                self.scales.index_select(dim, idx),
+                out_dtype=out_dtype,
+            )
+        if self.mode == "q4_0":
+            assert self.scales is not None
+            return dequantize_ggml_q4_0_summary(
                 self.data.index_select(dim, idx),
                 self.scales.index_select(dim, idx),
                 out_dtype=out_dtype,
