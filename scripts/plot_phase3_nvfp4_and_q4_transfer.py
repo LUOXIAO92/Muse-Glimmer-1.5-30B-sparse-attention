@@ -87,8 +87,8 @@ def render_transfer_chart(metrics: dict[str, Any], out_path: Path) -> None:
         figure=fig,
         hspace=0.40,
         wspace=0.22,
-        top=0.875,
-        bottom=0.075,
+        top=0.862,
+        bottom=0.072,
         left=0.06,
         right=0.975,
     )
@@ -110,17 +110,19 @@ def render_transfer_chart(metrics: dict[str, Any], out_path: Path) -> None:
         "Phase-3 Pure-NoPE 4×4→P=16 Indexer: Zero-Shot Transfer to Native NVFP4 & GGUF Q4 Backbones",
         fontsize=14.0,
         fontweight="bold",
-        y=0.962,
+        y=0.966,
         color=TEXT_DARK,
     )
     fig.text(
         0.5,
-        0.922,
-        f"0 Retraining Steps (68.4 MiB Bundled FP8-Pack)  •  NVFP4 ({nv_mem:.2f} GiB) & GGUF Q4_K_M ({q4_mem:.2f} GiB)  •  "
+        0.916,
+        "Identical 68.38 MiB FP8-Packed Indexer Loaded on Both Backbones (0 Retraining Steps, Identical Unpacked FP32 Compute)\n"
+        f"Official Meta NVFP4 ({nv_mem:.2f} GiB) & Our llama.cpp-Spec Q4_K_M from Meta BF16 ({q4_mem:.2f} GiB)  •  "
         f"72 B/vec NVFP4 & Q4_0 Summaries  •  RTX 5090 Peak <= {max(pk_nv, pk_q4):.2f} GiB (SWA <= {swa_mib:.1f} MiB)",
         ha="center",
         va="center",
-        fontsize=9.5,
+        fontsize=9.1,
+        linespacing=1.35,
         color=TEXT_MUTED,
     )
 

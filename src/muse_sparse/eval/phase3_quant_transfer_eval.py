@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import gc
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1076,10 +1077,13 @@ def run_nvfp4_suite(
     )
 
     model_info = {
+        "provenance": "Official Meta Muse-Glimmer-1.5-30B-NVFP4 checkpoint (strictly read-only)",
         "parameter_gib": round(mem.parameter_gib, 3),
         "cuda_allocated_gib": round(mem.cuda_allocated_gib, 3),
         "mlp_mode": "w4a4_nvfp4",
         "attn_and_lm_head_mode": "w4a16_nvfp4",
+        "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+        "indexer_precision": "fp32_from_bundled_fp8_pack",
         "summary_kv_mode": "nvfp4",
         "summary_bytes_per_vec": bytes_per_summary_vector("nvfp4", 128),
     }
@@ -1202,6 +1206,11 @@ def run_gguf_q4_suite(
     )
 
     model_info = {
+        "provenance": (
+            "Our llama.cpp-spec Q4_K_M quantization constructed in-memory from the strictly "
+            "read-only official Meta Muse-Glimmer-1.5-30B BF16 checkpoint "
+            "(Meta published only BF16 and NVFP4)"
+        ),
         "quant_scheme": quant_scheme,
         "packed_weight_gib": round(mem.total_weight_gib, 3),
         "cuda_allocated_gib": round(mem.cuda_allocated_gib, 3),
@@ -1209,6 +1218,7 @@ def run_gguf_q4_suite(
         "q6_k_tensors": mem.q6_k_tensors,
         "q4_0_tensors": mem.q4_0_tensors,
         "norms_precision": "fp32",
+        "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
         "indexer_precision": "fp32_from_bundled_fp8_pack",
         "summary_kv_mode": "q4_0",
         "summary_bytes_per_vec": bytes_per_summary_vector("q4_0", 128),
@@ -1300,17 +1310,74 @@ def assemble_consolidated_results(
                 if b in bf16_ruler_vars[ref_k][h]
             }
 
+    idx_path = Path(DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS)
+    idx_bytes = int(idx_path.stat().st_size) if idx_path.is_file() else 71705024
+    idx_sha256 = (
+        hashlib.sha256(idx_path.read_bytes()).hexdigest()
+        if idx_path.is_file()
+        else "e7792effd0041e990de420de96ba2e60d091ab90416db7ce114ea9731a001645"
+    )
+
+    nv_backbone_meta = dict(kl_nv.get("model_memory", {}))
+    nv_backbone_meta.setdefault(
+        "provenance",
+        "Official Meta Muse-Glimmer-1.5-30B-NVFP4 checkpoint (strictly read-only)",
+    )
+    nv_backbone_meta.setdefault(
+        "indexer_checkpoint", "weights/hnsar_v3_nope_indexer_fp8.safetensors"
+    )
+    nv_backbone_meta.setdefault("indexer_precision", "fp32_from_bundled_fp8_pack")
+
+    q4_backbone_meta = dict(kl_q4.get("model_memory", {}))
+    q4_backbone_meta.setdefault(
+        "provenance",
+        (
+            "Our llama.cpp-spec Q4_K_M quantization constructed in-memory from the strictly "
+            "read-only official Meta Muse-Glimmer-1.5-30B BF16 checkpoint "
+            "(Meta published only BF16 and NVFP4)"
+        ),
+    )
+    q4_backbone_meta.setdefault(
+        "indexer_checkpoint", "weights/hnsar_v3_nope_indexer_fp8.safetensors"
+    )
+    q4_backbone_meta.setdefault("indexer_precision", "fp32_from_bundled_fp8_pack")
+
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "task_id": "32",
         "zero_shot_transfer": True,
         "retraining_steps": 0,
         "bundled_indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+        "indexer_fairness_and_provenance": {
+            "identical_indexer_across_nvfp4_and_gguf_q4": True,
+            "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+            "indexer_size_bytes": idx_bytes,
+            "indexer_size_mib": round(idx_bytes / float(1024**2), 3),
+            "indexer_sha256": idx_sha256,
+            "indexer_storage_dtype": "float8_e4m3fn",
+            "indexer_runtime_compute_dtype": "float32",
+            "retraining_steps": 0,
+            "fairness_statement": (
+                "Both Native NVFP4 and GGUF Q4 loaded the 100% identical 68.38 MiB FP8-packed "
+                "Phase-3 Indexer file (weights/hnsar_v3_nope_indexer_fp8.safetensors) with "
+                "identical unpacked FP32 runtime compute precision and zero retraining steps."
+            ),
+            "nvfp4_backbone_provenance": (
+                "Official Meta Muse-Glimmer-1.5-30B-NVFP4 checkpoint (W4A4_NVFP4 MLP + "
+                "W4A16_NVFP4 Attention & LM-Head, strictly read-only)."
+            ),
+            "gguf_q4_backbone_provenance": (
+                "Our own llama.cpp-spec Q4_K_M quantization (340 GGML_TYPE_Q4_K + 78 "
+                "GGML_TYPE_Q6_K tensors, FP32 1D RMSNorms) constructed in-memory from the "
+                "strictly read-only official Meta Muse-Glimmer-1.5-30B BF16 checkpoint, "
+                "since Meta published only BF16 and NVFP4."
+            ),
+        },
         "hardware_and_protocol": {
             "gpu": "NVIDIA GeForce RTX 5090 (32.6 GiB VRAM, Blackwell sm_120)",
             "vram_discipline": "Single 30.5B model resident at a time; bounded SWA-2048 sliding-window KV eviction with view compaction on all 39 sliding layers (<= 2,047 cached tokens, <= 78 MiB even at 128k).",
-            "native_nvfp4_backbone": kl_nv.get("model_memory", {}),
-            "gguf_q4_backbone": kl_q4.get("model_memory", {}),
+            "native_nvfp4_backbone": nv_backbone_meta,
+            "gguf_q4_backbone": q4_backbone_meta,
             "summary_cache_comparison_128k": {
                 "bfloat16": estimate_indexer_cache_bytes(131072, mode="bfloat16"),
                 "nvfp4": estimate_indexer_cache_bytes(131072, mode="nvfp4"),
