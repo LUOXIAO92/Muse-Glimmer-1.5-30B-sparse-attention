@@ -50,11 +50,128 @@ from torch.utils.data import Dataset
 from transformers.cache_utils import DynamicCache
 
 from ..runtime.nvfp4_model import MuseGlimmerNVFP4CausalLM, load_tokenizer
-from ..runtime.vllm_replay_plugin import (
-    DEFAULT_VLLM_GPU_MEMORY_UTILIZATION,
-    ReplayBackend,
-    SelfReplayEngine,
-)
+
+DEFAULT_VLLM_GPU_MEMORY_UTILIZATION: float = 0.68
+ReplayBackend = str
+
+
+def _sample_top_k_top_p(
+    logits: torch.Tensor,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    top_k: int = 64,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    if temperature <= 0.0:
+        return logits.argmax(dim=-1)
+    scaled = logits.float() / float(temperature)
+    vocab_size = scaled.shape[-1]
+    if 0 < top_k < vocab_size:
+        topk_vals, topk_idx = torch.topk(scaled, k=int(top_k), dim=-1)
+    else:
+        topk_vals, topk_idx = torch.sort(scaled, descending=True, dim=-1)
+    probs = torch.softmax(topk_vals, dim=-1)
+    if 0.0 < top_p < 1.0:
+        sorted_probs, sort_order = torch.sort(probs, descending=True, dim=-1)
+        sorted_idx = torch.gather(topk_idx, -1, sort_order)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        drop_mask = (cum_probs - sorted_probs) > float(top_p)
+        drop_mask[..., 0] = False
+        filtered = sorted_probs.masked_fill(drop_mask, 0.0)
+        filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        sampled_local = torch.multinomial(filtered, num_samples=1, generator=generator)
+        return torch.gather(sorted_idx, -1, sampled_local).squeeze(-1)
+    sampled_local = torch.multinomial(probs, num_samples=1, generator=generator)
+    return torch.gather(topk_idx, -1, sampled_local).squeeze(-1)
+
+
+class _ReplayOutput:
+    def __init__(self, prompt_token_ids: list[int], generated_token_ids: list[int], text: str) -> None:
+        self.prompt_token_ids = prompt_token_ids
+        self.generated_token_ids = generated_token_ids
+        self.text = text
+
+
+class SelfReplayEngine:
+    """Lightweight PyTorch NVFP4 self-replay trajectory generator (zero legacy replay plugin deps)."""
+
+    def __init__(
+        self,
+        checkpoint_dir: str | Path = DEFAULT_NVFP4_CHECKPOINT,
+        backend: ReplayBackend = "pytorch",
+        gpu_memory_utilization: float = DEFAULT_VLLM_GPU_MEMORY_UTILIZATION,
+        max_model_len: int = 32768,
+        max_num_seqs: int = 48,
+    ) -> None:
+        del backend, gpu_memory_utilization, max_model_len, max_num_seqs
+        self.checkpoint_dir = Path(checkpoint_dir)
+        self.active_backend = "pytorch"
+        self.fallback_reason: str | None = None
+        self.tokenizer = load_tokenizer(self.checkpoint_dir)
+        self.model: MuseGlimmerNVFP4CausalLM | None = None
+
+    def __enter__(self) -> "SelfReplayEngine":
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.model = MuseGlimmerNVFP4CausalLM.from_pretrained(
+            self.checkpoint_dir, device=dev, mlp_mode="w4a4"
+        )
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.model = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    @torch.no_grad()
+    def generate(
+        self,
+        prompt_token_ids: Sequence[Sequence[int]],
+        max_new_tokens: int = 2048,
+        min_new_tokens: int = 0,
+        temperature: float = 1.0,
+        top_p: float = 0.95,
+        top_k: int = 64,
+        seed: int = 42,
+    ) -> list[_ReplayOutput]:
+        assert self.model is not None
+        dev = self.model.device
+        gen = torch.Generator(device=dev)
+        gen.manual_seed(int(seed))
+        eos = getattr(self.model.config, "eos_token_id", None)
+        eos_set = {eos} if isinstance(eos, int) else set(eos or ())
+        results: list[_ReplayOutput] = []
+        for p_ids in prompt_token_ids:
+            ids = torch.tensor([list(map(int, p_ids))], dtype=torch.long, device=dev)
+            cache = DynamicCache(config=self.model.config)
+            gen_ids: list[int] = []
+            cur = ids
+            for step in range(int(max_new_tokens)):
+                out = self.model.forward(
+                    input_ids=cur, past_key_values=cache, use_cache=True, logits_to_keep=1
+                )
+                assert out.logits is not None
+                logits = out.logits[:, -1, :].float()
+                if step < int(min_new_tokens):
+                    for eid in eos_set:
+                        logits[:, int(eid)] = float("-inf")
+                nxt = _sample_top_k_top_p(
+                    logits, temperature=temperature, top_p=top_p, top_k=top_k, generator=gen
+                )
+                tid = int(nxt.item())
+                gen_ids.append(tid)
+                if tid in eos_set:
+                    break
+                cur = nxt.view(1, 1)
+            del cache
+            results.append(
+                _ReplayOutput(
+                    list(map(int, p_ids)),
+                    gen_ids,
+                    self.tokenizer.decode(gen_ids, skip_special_tokens=False),
+                )
+            )
+        return results
 
 DEFAULT_SHARED_REPLAY_CACHE_DIR = DEFAULT_SPARSE_CACHE_DIR / "replay_cache"
 DEFAULT_MANIFEST_PATH = Path("configs/self_replay_manifest.json")

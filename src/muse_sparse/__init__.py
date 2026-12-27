@@ -1,9 +1,8 @@
-"""Muse-Glimmer-1.5-30B-NVFP4 sparse attention runtime and P=16 hierarchical paged KV package."""
+"""Muse-Glimmer-1.5-30B ``NoPE-Indexer`` sparse attention runtime, 4-bit index cache, and serving package."""
 
 from .runtime.env import (
     DEFAULT_BF16_CHECKPOINT,
     DEFAULT_BF16_MODEL_PATH,
-    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST,
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
     DEFAULT_NVFP4_CHECKPOINT,
@@ -17,19 +16,26 @@ ensure_runtime_path()
 
 from .kv_cache import (
     HierarchicalPagedKVCache,
+    IndexCacheMode,
     KVCacheMode,
     SparseDecodeResult,
+    normalize_index_cache_mode,
     normalize_kv_mode,
 )
 from .runtime import (
     DEFAULT_FINAL_LOGIT_SOFTCAPPING,
     DEFAULT_OUTPUT_MULTIPLIER,
+    BoundedSlidingWindowDynamicCache,
+    FrozenGGUFQ4Linear,
     FrozenNVFP4Linear,
+    MuseGlimmerBF16CausalLM,
+    MuseGlimmerGGUFQ4CausalLM,
     MuseGlimmerNVFP4CausalLM,
     NVFP4Mode,
     NVFP4ModelMemoryReport,
     NVFP4NormedEmbedding,
     apply_logit_softcap,
+    attach_nope_indexer_to_model,
     chunked_softcapped_kl_loss,
     chunked_softcapped_lm_head,
     dequantize_nvfp4_weight,
@@ -38,24 +44,30 @@ from .runtime import (
     load_single_nvfp4_decoder_layer,
     load_text_config,
     load_tokenizer,
+    release_nope_indexer_caches,
+    set_nope_indexer_runtime_params,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
+    "BoundedSlidingWindowDynamicCache",
     "DEFAULT_BF16_CHECKPOINT",
     "DEFAULT_BF16_MODEL_PATH",
-    "DEFAULT_BUNDLED_HNSAR_SAFETENSORS",
     "DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST",
     "DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS",
     "DEFAULT_FINAL_LOGIT_SOFTCAPPING",
     "DEFAULT_NVFP4_CHECKPOINT",
     "DEFAULT_OUTPUT_MULTIPLIER",
     "DEFAULT_SPARSE_CACHE_DIR",
+    "FrozenGGUFQ4Linear",
     "FrozenNVFP4Linear",
     "GLOBAL_NOPE_LAYER_INDICES",
     "HierarchicalPagedKVCache",
+    "IndexCacheMode",
     "KVCacheMode",
+    "MuseGlimmerBF16CausalLM",
+    "MuseGlimmerGGUFQ4CausalLM",
     "MuseGlimmerNVFP4CausalLM",
     "NVFP4Mode",
     "NVFP4ModelMemoryReport",
@@ -63,6 +75,7 @@ __all__ = [
     "SLIDING_ROPE_LAYER_INDICES",
     "SparseDecodeResult",
     "apply_logit_softcap",
+    "attach_nope_indexer_to_model",
     "chunked_softcapped_kl_loss",
     "chunked_softcapped_lm_head",
     "dequantize_nvfp4_weight",
@@ -72,5 +85,8 @@ __all__ = [
     "load_single_nvfp4_decoder_layer",
     "load_text_config",
     "load_tokenizer",
+    "normalize_index_cache_mode",
     "normalize_kv_mode",
+    "release_nope_indexer_caches",
+    "set_nope_indexer_runtime_params",
 ]

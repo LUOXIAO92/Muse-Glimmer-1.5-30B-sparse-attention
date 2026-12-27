@@ -1,79 +1,47 @@
-"""Deterministic self-replay long-context evaluation, Global NoPE profiling, & final Pareto suite."""
+"""Quantized ``NoPE-Indexer`` prefill latency, RULER, 32k KL, and Model Card evaluation suite."""
 
-from __future__ import annotations
-
-import importlib
-from typing import Any
-
-from .long_context_suite import (
-    DEFAULT_EVAL_BUCKETS,
-    DEFAULT_SHARED_EVAL_CACHE_DIR,
-    EvalCaseResult,
-    EvalSuiteSummary,
-    LongContextEvalSuite,
-    compute_global_kv_bytes_per_decode_step,
-    compute_window_softcapped_kl_metrics,
-    evaluate_needle_exact_match,
-    load_held_out_eval_shard,
+from .benchmarks_common import (
+    PUBLISHED_MODEL_CARD_SCORES,
+    RULER_TASKS,
+    build_ruler_items_with_tokenizer,
+    extract_mcq_letter,
+    parse_muse_glimmer_raw_text,
+    parse_screenspot_click_point,
+    score_ruler_item,
+    score_screenspot_bbox,
 )
-from .profile_global_nope import (
-    THEORETICAL_QKNORM_LOGIT_BOUND,
-    benchmark_sm120_tier1_attention_kernels,
-    evaluate_model_shared_prefix_fast,
-    profile_and_calibrate_global_nope_layers,
-    run_full_task7_profiling_and_pareto,
-    select_stratified_query_positions,
+from .nope_indexer_kl_transfer import (
+    DEFAULT_32K_KL_BUDGETS,
+    DEFAULT_RULER_BUDGETS,
+    DEFAULT_RULER_SEQ_LENS,
+    generate_bounded_swa_greedy,
+    load_heldout_32k_samples,
 )
-
-_PARETO_SUITE_EXPORTS: frozenset[str] = frozenset(
-    {
-        "assemble_final_pareto_table",
-        "benchmark_13layer_cudagraph_and_1m_scaling",
-        "benchmark_52layer_e2e_scaling_32k_to_256k",
-        "build_cudagraph_hnsar_1layer_runner",
-        "build_cudagraph_tier1_1layer_runner",
-        "check_pareto_monotonicity",
-        "evaluate_installed_model_on_panel",
-        "run_direct_bf16_vs_nvfp4_decode_step_probe",
-        "run_full_task10_pareto_suite",
-        "snapshot_readonly_checkpoint",
-        "verify_readonly_checkpoints",
-    }
+from .nope_indexer_quantized_suite import (
+    PREFILL_HORIZONS,
+    RULER_4K_HORIZONS,
+    FrozenBF16VisionEncoder,
+    splice_image_features_into_embeds,
+    verify_multimodal_splice_exactness_cpu,
 )
-
-
-def __getattr__(name: str) -> Any:
-    if name in _PARETO_SUITE_EXPORTS:
-        mod = importlib.import_module(".benchmark_pareto_suite", __name__)
-        return getattr(mod, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 
 __all__ = [
-    "DEFAULT_EVAL_BUCKETS",
-    "DEFAULT_SHARED_EVAL_CACHE_DIR",
-    "EvalCaseResult",
-    "EvalSuiteSummary",
-    "LongContextEvalSuite",
-    "THEORETICAL_QKNORM_LOGIT_BOUND",
-    "assemble_final_pareto_table",
-    "benchmark_13layer_cudagraph_and_1m_scaling",
-    "benchmark_52layer_e2e_scaling_32k_to_256k",
-    "benchmark_sm120_tier1_attention_kernels",
-    "build_cudagraph_hnsar_1layer_runner",
-    "build_cudagraph_tier1_1layer_runner",
-    "check_pareto_monotonicity",
-    "compute_global_kv_bytes_per_decode_step",
-    "compute_window_softcapped_kl_metrics",
-    "evaluate_installed_model_on_panel",
-    "evaluate_model_shared_prefix_fast",
-    "evaluate_needle_exact_match",
-    "load_held_out_eval_shard",
-    "profile_and_calibrate_global_nope_layers",
-    "run_direct_bf16_vs_nvfp4_decode_step_probe",
-    "run_full_task7_profiling_and_pareto",
-    "run_full_task10_pareto_suite",
-    "select_stratified_query_positions",
-    "snapshot_readonly_checkpoint",
-    "verify_readonly_checkpoints",
+    "DEFAULT_32K_KL_BUDGETS",
+    "DEFAULT_RULER_BUDGETS",
+    "DEFAULT_RULER_SEQ_LENS",
+    "FrozenBF16VisionEncoder",
+    "PREFILL_HORIZONS",
+    "PUBLISHED_MODEL_CARD_SCORES",
+    "RULER_4K_HORIZONS",
+    "RULER_TASKS",
+    "build_ruler_items_with_tokenizer",
+    "extract_mcq_letter",
+    "generate_bounded_swa_greedy",
+    "load_heldout_32k_samples",
+    "parse_muse_glimmer_raw_text",
+    "parse_screenspot_click_point",
+    "score_ruler_item",
+    "score_screenspot_bbox",
+    "splice_image_features_into_embeds",
+    "verify_multimodal_splice_exactness_cpu",
 ]

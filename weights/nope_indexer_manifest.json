@@ -1,7 +1,7 @@
 {
   "schema_version": "3.0",
-  "variant": "phase3_nope_4x4_p16_hq2_d128_frozen96",
-  "description": "Winning Phase-3 (H-NSAR v3) Decoupled Pure-NoPE 4x4-Token -> P=16 Page Indexer + Stage-2 Adaptive Online-LSE cmp across the 13 Global NoPE layers [3, 7, ..., 51]. Leaves 100% of the 30.5B text backbone and 1.8B ViT-G/14 perception encoder strictly frozen (zero LoRA required). Supports same-checkpoint cmp=ON vs cmp=OFF toggling and BF16 / FP8_E4M3 / unit-scale NVFP4 summary caches.",
+  "variant": "nope_indexer_4x4_p16_hq2_d128_frozen96",
+  "description": "Bundled NoPE-Indexer (Decoupled Pure-NoPE 4x4-Token -> P=16 Page Indexer + optional Adaptive Online-LSE Background Summary) across the 13 Global NoPE layers [3, 7, ..., 51]. Leaves 100% of the 30.5B text backbone and 1.8B ViT-G/14 vision encoder strictly frozen (zero LoRA required). Supports same-checkpoint Background Summary ON/OFF toggling and 4-Bit FP4 / INT4, FP8, or BF16 Index Caches.",
   "global_layer_indices": [
     3,
     7,
@@ -76,8 +76,8 @@
     "stage2_peak_layer_cos_sim": 0.9992
   },
   "artifacts": {
-    "hnsar_v3_indexer_and_cmp": {
-      "file": "hnsar_v3_nope_indexer_fp8.safetensors",
+    "nope_indexer_fp8": {
+      "file": "nope_indexer_fp8.safetensors",
       "size_bytes": 71705024,
       "size_mib": 68.383,
       "num_tensors": 221,

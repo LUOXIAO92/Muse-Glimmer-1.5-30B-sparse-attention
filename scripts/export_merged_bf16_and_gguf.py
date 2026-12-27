@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""One-click CLI for Full BF16 LoRA+Indexer Fusion & `llama.cpp`-Compatible GGUF v3 Export.
+"""One-click CLI for Frozen BF16 `NoPE-Indexer` Packaging & `llama.cpp`-Compatible GGUF v3 Export.
 
 Subcommands:
-  * ``merge-bf16``: Algebraically fuses optional GlobalNoPELoRA into BF16 shards (strictly
-    leaving base model directories read-only!), embeds 13-layer Phase-3 ``self_attn.indexer.*``
-    tensors into ``model-sparse-indexer.safetensors``, updates ``model.safetensors.index.json``,
-    and writes ``sparse_indexer_config`` into ``config.json``.
-  * ``export-gguf``: Streams a merged BF16 HF directory into a standards-compliant GGUF v3 binary
+  * ``merge-bf16``: Zero-copy links frozen BF16 base shards (strictly read-only!), embeds the
+    13-layer ``NoPE-Indexer`` ``self_attn.indexer.*`` tensors into ``model-sparse-indexer.safetensors``,
+    updates ``model.safetensors.index.json``, and writes ``sparse_indexer_config`` into ``config.json``.
+  * ``export-gguf``: Streams a packaged BF16 HF directory into a standards-compliant GGUF v3 binary
     with ``{arch}.attention.indexer.*`` metadata and high-precision ``blk.{bid}.indexer.*`` tensors.
-  * ``export-standalone-gguf``: Packs a compact standalone Indexer (+ optional LoRA) GGUF v3 file.
+  * ``export-standalone-gguf``: Packs a compact standalone ``NoPE-Indexer`` companion GGUF v3 file.
   * ``verify-gguf``: Parses and verifies GGUF v3 header, metadata keys, and tensor specs.
 """
 
@@ -31,24 +30,35 @@ from muse_sparse.export.merge_bf16_and_gguf import (  # noqa: E402
     merge_bf16_checkpoint,
     read_gguf_v3,
 )
-from muse_sparse.runtime.env import DEFAULT_BF16_MODEL_PATH  # noqa: E402
+from muse_sparse.runtime.env import (  # noqa: E402
+    DEFAULT_BF16_MODEL_PATH,
+    DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="One-click BF16 LoRA+Indexer fusion and GGUF v3 exporter."
+        description="One-click BF16 NoPE-Indexer packaging and GGUF v3 exporter."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_merge = sub.add_parser("merge-bf16", help="Fuse LoRA & embed Phase-3 indexer into BF16 HF dir.")
+    p_merge = sub.add_parser(
+        "merge-bf16",
+        help="Bundle frozen BF16 base shards with the 13-layer NoPE-Indexer companion shard.",
+    )
     p_merge.add_argument("--base-model-dir", type=str, default=DEFAULT_BF16_MODEL_PATH)
     p_merge.add_argument("--output-dir", type=str, required=True)
-    p_merge.add_argument("--lora-path", type=str, default="")
-    p_merge.add_argument("--indexer-path", type=str, default="")
-    p_merge.add_argument("--include-cmp", action="store_true")
+    p_merge.add_argument(
+        "--indexer-path", type=str, default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+    )
+    p_merge.add_argument(
+        "--include-background-summary",
+        action="store_true",
+        help="Include optional Background Summary branch tensors in the companion shard.",
+    )
     p_merge.add_argument("--copy-all-shards", action="store_true")
 
-    p_gguf = sub.add_parser("export-gguf", help="Export merged BF16 HF dir to GGUF v3.")
+    p_gguf = sub.add_parser("export-gguf", help="Export packaged BF16 HF dir to GGUF v3.")
     p_gguf.add_argument("--merged-model-dir", type=str, required=True)
     p_gguf.add_argument("--output-gguf", type=str, required=True)
     p_gguf.add_argument("--arch", type=str, default="muse_glimmer")
@@ -59,15 +69,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--indexer-type", type=str, default="f16", choices=("f16", "f32", "bf16", "q8_0")
     )
     p_gguf.add_argument("--top-k", type=int, default=4096)
-    p_gguf.add_argument("--model-name", type=str, default="Muse-Glimmer-1.5-30B-HNSAR-v3")
+    p_gguf.add_argument("--model-name", type=str, default="Muse-Glimmer-1.5-30B-NoPE-Indexer")
 
     p_comp = sub.add_parser(
         "export-standalone-gguf",
-        help="Export compact standalone Indexer (+ optional LoRA) companion GGUF v3.",
+        help="Export compact standalone NoPE-Indexer companion GGUF v3.",
     )
-    p_comp.add_argument("--indexer-path", type=str, required=True)
+    p_comp.add_argument(
+        "--indexer-path", type=str, default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+    )
     p_comp.add_argument("--output-gguf", type=str, required=True)
-    p_comp.add_argument("--lora-path", type=str, default="")
     p_comp.add_argument("--arch", type=str, default="muse_glimmer")
     p_comp.add_argument(
         "--indexer-type", type=str, default="f16", choices=("f16", "f32", "bf16", "q8_0")
@@ -85,9 +96,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = merge_bf16_checkpoint(
             base_model_dir=args.base_model_dir,
             output_dir=args.output_dir,
-            lora_path=args.lora_path or None,
             indexer_path=args.indexer_path or None,
-            include_cmp=bool(args.include_cmp),
+            include_background_summary=bool(args.include_background_summary),
             copy_all_shards=bool(args.copy_all_shards),
         )
         print(json.dumps(res, indent=2))
@@ -110,7 +120,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = export_standalone_indexer_gguf(
             indexer_path=args.indexer_path,
             output_gguf_path=args.output_gguf,
-            lora_path=args.lora_path or None,
             arch=args.arch,
             indexer_type=args.indexer_type,
             default_top_k=int(args.top_k),

@@ -1,18 +1,17 @@
-"""CPU-only read-only unit tests for multilingual READMEs (README.md, README_zh.md, README_ja.md).
+"""CPU-only read-only unit tests for multilingual ``NoPE-Indexer`` READMEs (EN / ZH / JA).
 
 Operational invariants:
 1. Strictly CPU-only (zero PyTorch / CUDA / GPU imports) and strictly read-only.
 2. Verifies cross-language switcher navigation across English, Simplified Chinese, and Japanese.
 3. Verifies shared English visual chart embeds, relative link integrity, MITNC-1.0 licensing,
-   H-NSAR design-lineage attribution, zero Markdown data tables, zero internal research jargon,
-   and zero personal/workstation leaks.
+   zero Markdown tables, zero banned internal/legacy codewords, and zero personal leaks.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import unittest
-from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,21 +27,26 @@ README_SWITCHERS: dict[str, str] = {
 }
 
 REQUIRED_CHARTS: tuple[str, ...] = (
-    "assets/architecture_overview.png",
-    "assets/head_to_head_benchmarks.png",
-    "assets/pareto_quality_vs_budget.png",
-    "assets/scaling_speed_and_vram.png",
+    "assets/nope_indexer_architecture.png",
+    "assets/nope_indexer_quantized_hero.png",
 )
 
+# Banned legacy & internal research shorthand that MUST NOT appear in README.md / README_zh.md / README_ja.md:
 FORBIDDEN_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Tier-1/2", re.compile(r"\bTier-[12]\b", re.IGNORECASE)),
-    ("legacy_tier1_prefix", re.compile(r"\btier1_[a-z0-9_]*\b", re.IGNORECASE)),
-    ("Stage-3", re.compile(r"\bStage-3\b", re.IGNORECASE)),
-    ("Two-Tier", re.compile(r"\bTwo-Tier\b", re.IGNORECASE)),
-    ("Fine16", re.compile(r"\bFine16\b", re.IGNORECASE)),
+    ("Phase-2", re.compile(r"Phase-2", re.IGNORECASE)),
+    ("Phase-3", re.compile(r"Phase-3", re.IGNORECASE)),
+    ("Landmark-", re.compile(r"Landmark-", re.IGNORECASE)),
+    ("H-NSAR", re.compile(r"H-NSAR", re.IGNORECASE)),
+    ("Quest-", re.compile(r"Quest-", re.IGNORECASE)),
+    ("Tier-", re.compile(r"Tier-", re.IGNORECASE)),
+    ("Stage-3", re.compile(r"Stage-3", re.IGNORECASE)),
+    ("Fine16", re.compile(r"Fine16", re.IGNORECASE)),
+    ("cmp=ON", re.compile(r"cmp=ON", re.IGNORECASE)),
+    ("cmp=OFF", re.compile(r"cmp=OFF", re.IGNORECASE)),
+    ("Unit-Scale NVFP4", re.compile(r"Unit-Scale\s+NVFP4", re.IGNORECASE)),
 )
 
-# Hex-encoded workstation / personal tokens (zero raw literals in test source):
+# Hex-encoded workstation / personal / forbidden external tokens (zero raw literals in test source):
 FORBIDDEN_HEX_LEAKS: tuple[tuple[str, str], ...] = (
     ("owner_username", "6c756f7869616f"),
     ("home_dir_prefix", "2f686f6d652f"),
@@ -53,13 +57,15 @@ FORBIDDEN_HEX_LEAKS: tuple[tuple[str, str], ...] = (
     ("agent_cli_name", "616e746967726176697479"),
     ("harness_worktree_dir", "2e67726170687472616a"),
     ("wsl_uppercase", "57534c"),
+    ("forbidden_external_handle", "74616d616e656b6f6b6f726f"),
+    ("forbidden_internal_indexer_tag", "7173615f696e6465786572"),
 )
 
 MARKDOWN_LINK_RX = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 
 
 class TestMultilingualReadmes(unittest.TestCase):
-    """Validates README.md, README_zh.md, and README_ja.md without touching the GPU."""
+    """Validates ``README.md``, ``README_zh.md``, and ``README_ja.md`` on CPU."""
 
     def _read_readme(self, filename: str) -> str:
         path = REPO_ROOT / filename
@@ -69,18 +75,16 @@ class TestMultilingualReadmes(unittest.TestCase):
     def test_01_all_three_readmes_exist_with_native_scripts_and_section_parity(self) -> None:
         texts = {name: self._read_readme(name) for name in README_SWITCHERS}
 
-        # Verify native Chinese & Japanese scripts are substantively present:
         zh_han_chars = re.findall(r"[\u4e00-\u9fff]", texts["README_zh.md"])
         ja_kana_chars = re.findall(r"[\u3040-\u30ff]", texts["README_ja.md"])
         self.assertGreater(len(zh_han_chars), 500, "README_zh.md lacks sufficient Chinese prose")
         self.assertGreater(len(ja_kana_chars), 500, "README_ja.md lacks sufficient Japanese kana prose")
 
-        # Verify matching top-level `## ` section count across all 3 editions:
         h2_counts = {
             name: len([ln for ln in txt.splitlines() if ln.startswith("## ")])
             for name, txt in texts.items()
         }
-        self.assertEqual(h2_counts["README.md"], 9)
+        self.assertEqual(h2_counts["README.md"], 7)
         self.assertEqual(h2_counts["README_zh.md"], h2_counts["README.md"])
         self.assertEqual(h2_counts["README_ja.md"], h2_counts["README.md"])
 
@@ -92,15 +96,8 @@ class TestMultilingualReadmes(unittest.TestCase):
             non_empty_after_badge = [
                 ln.strip() for ln in lines[badge_idx + 1 : badge_idx + 5] if ln.strip()
             ]
-            self.assertTrue(
-                non_empty_after_badge,
-                f"No content found after MITNC-1.0 badge in {filename}",
-            )
-            self.assertEqual(
-                non_empty_after_badge[0],
-                expected_switcher,
-                f"Incorrect language switcher right below badge in {filename}",
-            )
+            self.assertTrue(non_empty_after_badge)
+            self.assertEqual(non_empty_after_badge[0], expected_switcher)
 
     def test_03_shared_english_charts_and_local_links_resolve(self) -> None:
         png_magic = b"\x89PNG\r\n\x1a\n"
@@ -120,8 +117,6 @@ class TestMultilingualReadmes(unittest.TestCase):
                     re.compile(r"!\[[^\]]+\]\(" + re.escape(chart_rel) + r"\)"),
                     f"{filename} does not embed chart {chart_rel}",
                 )
-
-            # Verify every local relative Markdown link resolves to an existing repo file:
             for raw_target in MARKDOWN_LINK_RX.findall(txt):
                 target = raw_target.strip()
                 if target.startswith(("http://", "https://", "mailto:", "#")):
@@ -134,41 +129,43 @@ class TestMultilingualReadmes(unittest.TestCase):
                     f"Broken relative link in {filename}: {target}",
                 )
 
-    def test_04_required_license_attribution_reports_and_serving_tokens(self) -> None:
+    def test_04_required_nope_indexer_fairness_serving_export_and_license_tokens(self) -> None:
         required_tokens = (
+            "NoPE-Indexer",
             "MIT + NO CLAUDE License (MITNC-1.0)",
             "LicenseRef-MITNC-1.0",
             "https://github.com/LUOXIAO92/mitnc",
             "(LICENSE)",
-            "reports/head_to_head_benchmarks.md",
-            "results/head_to_head_benchmarks.json",
-            "reports/benchmarks_and_configuration.md",
-            "reports/benchmarks_and_configuration.md#3-complete-vllm-docker-serving-environment-variable-reference",
-            "reports/final_sparse_attention_report.md",
-            "results/t10_final_pareto_metrics.json",
-            "weights/hnsar_stage3_routers_bf16.safetensors",
-            "configs/calibrated_qhead_weights.json",
-            ".env.example",
-            "Hybrid NoPE Sparse Attention Retrofit",
-            "Quest / LServe",
-            "XAttention",
-            "SeerAttention-R",
-            "NSA / InfLLM-v2",
-            "Online-LSE",
-            "output_gate_proj",
-            "docker compose up -d",
+            "weights/nope_indexer_fp8.safetensors",
+            "weights/nope_indexer_manifest.json",
+            "reports/nope_indexer_benchmarks_and_prefill.md",
+            "reports/configuration_and_gguf_export.md",
+            "results/nope_indexer_quantized_benchmarks.json",
+            "archive/README.md",
+            "NVFP4",
+            "GGUF Q4_K_M",
+            "BF16 Full Attention",
+            "4-Bit Index Cache",
+            "72 B/vec",
+            "58.5 MiB",
+            "1,664 MiB",
+            "78 MiB",
+            "68.38 MiB",
+            "±1σ",
+            "0.0556",
+            "0.1724",
+            "3.10×",
+            "W4A16 + Q6_K",
+            "W4A4",
+            "MUSE_SPARSE_MODE=nope_indexer",
+            "MUSE_SPARSE_BUDGET=4096",
+            "MUSE_SPARSE_BACKGROUND_SUMMARY",
+            "MUSE_SPARSE_INDEX_CACHE",
             "LANGUAGE_MODEL_ONLY=0",
-            "LIMIT_MM_PER_PROMPT",
-            "MUSE_SPARSE_MODE",
-            "MUSE_SPARSE_BUDGET",
-            "MUSE_SPARSE_ENABLE",
-            "quest_calibrated",
-            "quest_free",
-            "8,192",
-            "4,096",
-            "2,048",
-            "19.97 GiB",
-            "/v1/chat/completions",
+            "docker compose up -d",
+            "scripts/export_merged_bf16_and_gguf.py",
+            "src/muse_sparse/runtime/q4_gguf_model.py",
+            "llama.cpp",
         )
         for filename in README_SWITCHERS:
             txt = self._read_readme(filename)
@@ -189,12 +186,11 @@ class TestMultilingualReadmes(unittest.TestCase):
                     f"Unexpected Markdown table syntax in {filename}:{line_no}: {line}",
                 )
 
-    def test_06_zero_internal_jargon_and_zero_personal_leaks(self) -> None:
+    def test_06_zero_banned_jargon_and_zero_personal_leaks(self) -> None:
         forbidden_leaks = [
             (label, bytes.fromhex(hx).decode("utf-8"))
             for label, hx in FORBIDDEN_HEX_LEAKS
         ]
-
         for filename in README_SWITCHERS:
             txt = self._read_readme(filename)
             for line_no, line in enumerate(txt.splitlines(), 1):
@@ -202,14 +198,15 @@ class TestMultilingualReadmes(unittest.TestCase):
                     m = rx.search(line)
                     self.assertIsNone(
                         m,
-                        f"Internal jargon [{label}] found in {filename}:{line_no}: "
+                        f"Banned jargon [{label}] found in {filename}:{line_no}: "
                         f"{m.group(0) if m else ''!r}",
                     )
                 for label, token in forbidden_leaks:
+                    hay = line.lower() if label.startswith("forbidden_") else line
                     self.assertNotIn(
                         token,
-                        line,
-                        f"Personal/workstation token [{label}] leaked in {filename}:{line_no}",
+                        hay,
+                        f"Forbidden leak [{label}] found in {filename}:{line_no}",
                     )
 
 

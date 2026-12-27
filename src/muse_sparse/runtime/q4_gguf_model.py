@@ -32,7 +32,7 @@ from typing import Any, Literal
 
 from .env import (
     DEFAULT_BF16_CHECKPOINT,
-    DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS,
+    DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     ensure_runtime_path,
@@ -63,7 +63,7 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextRotaryEmbedding,
 )
 
-from ..attention.hnsar_v3_nope_indexer import (
+from ..attention.nope_indexer import (
     HNSARv3Core,
     HNSARv3GlobalAttention,
     load_hnsar_v3_checkpoint,
@@ -1519,7 +1519,7 @@ class MuseGlimmerGGUFQ4CausalLM(nn.Module):
 
 def attach_phase3_indexer_to_model(
     model: Any,
-    checkpoint_path: str | Path = DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS,
+    checkpoint_path: str | Path = DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
     *,
     enable_cmp: bool = True,
     summary_kv_mode: str = "nvfp4",

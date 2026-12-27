@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "muse-sparse"
-version = "0.1.0"
-description = "Blackwell sm_120 NVFP4 PyTorch runtime, chunked autograd, and P=16 BF16/NVFP4 hierarchical paged KV engine for Muse-Glimmer-1.5-30B sparse attention."
+version = "0.2.0"
+description = "NoPE-Indexer decoupled 4x4->P=16 sparse attention, 4-bit FP4/INT4 index cache, vLLM plugin, and GGUF v3 exporter for Muse-Glimmer-1.5-30B."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "LicenseRef-MITNC-1.0"

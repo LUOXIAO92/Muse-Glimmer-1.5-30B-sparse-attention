@@ -74,7 +74,7 @@ from ..kv_cache.summary_quantization import (
     quantize_dequantize_summary,
     quantize_fp8_e4m3_per_vector,
 )
-from .hnsar_attention import (
+from .background_summary import (
     FusionMode,
     HNSARBranchFusion,
     HNSARCoarseCompressionBranch,

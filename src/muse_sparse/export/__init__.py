@@ -1,4 +1,4 @@
-"""One-click BF16 LoRA+Indexer fusion and standards-compliant GGUF v3 binary exporter."""
+"""One-click frozen BF16 ``NoPE-Indexer`` packaging and standards-compliant GGUF v3 exporter."""
 
 from .merge_bf16_and_gguf import (
     GGMLType,

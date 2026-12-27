@@ -6,7 +6,7 @@ Runs sequentially within single-GPU 32.6 GiB RTX 5090 VRAM (`<= 21.5 GiB` peak) 
    extraction for `MMMU Pro` (`n = 60`, all 30/30 subjects) and `ScreenSpot-Pro` (`n = 48`),
    verified with `max_abs_diff == 0.0` against live `MuseGlimmerModel` placeholder splice logic.
 2. Round 1 (`NVFP4` + `FP4 Index Cache`) and Round 2 (`GGUF Q4_K_M` + `INT4 Index Cache`),
-   both loading the identical bundled `68.38 MiB` `weights/hnsar_v3_nope_indexer_fp8.safetensors`
+   both loading the identical bundled `68.38 MiB` `weights/nope_indexer_fp8.safetensors`
    (`0` retraining steps, identical unpacked FP32 indexer compute) with strict
    `BoundedSlidingWindowDynamicCache(window=2048)` (`<= 78 MiB` across all 39 SWA layers):
    - **Experiment 1**: End-to-End 52-layer Prefill TTFT (`1k -> 128k`, 8 horizons), 13-Global-layer
@@ -61,7 +61,7 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerVisionModel,
 )
 
-from ..attention.hnsar_v3_nope_indexer import HNSARv3GlobalAttention
+from ..attention.nope_indexer import NoPEIndexerGlobalAttention as HNSARv3GlobalAttention
 from ..kv_cache.summary_quantization import (
     bytes_per_summary_vector,
     estimate_indexer_cache_bytes,
@@ -86,7 +86,7 @@ from ..runtime.q4_gguf_model import (
     release_nope_indexer_caches,
     set_nope_indexer_runtime_params,
 )
-from .phase2b_ruler_and_modelcard_eval import (
+from .benchmarks_common import (
     PUBLISHED_MODEL_CARD_SCORES,
     RULER_TASKS,
     _AA_LCR_JUDGE_SYSTEM,
@@ -100,6 +100,7 @@ from .phase2b_ruler_and_modelcard_eval import (
     _load_mmmu_pro_items,
     _load_screenspot_pro_items,
     _stop_ids_for_tokenizer,
+    _summarize_ruler_cell,
     build_ruler_items_with_tokenizer,
     extract_mcq_letter,
     parse_muse_glimmer_raw_text,
@@ -107,8 +108,7 @@ from .phase2b_ruler_and_modelcard_eval import (
     score_ruler_item,
     score_screenspot_bbox,
 )
-from .phase3_eval_suite import _summarize_ruler_cell
-from .phase3_quant_transfer_eval import (
+from .nope_indexer_kl_transfer import (
     _atomic_torch_save,
     _compute_four_horizon_averages,
     generate_bounded_swa_greedy,
@@ -2121,7 +2121,7 @@ def assemble_nope_indexer_quantized_benchmarks(
         "architecture_name": "NoPE-Indexer",
         "zero_shot_transfer": True,
         "retraining_steps": 0,
-        "bundled_indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+        "bundled_indexer_checkpoint": "weights/nope_indexer_fp8.safetensors",
         "indexer_fairness_and_provenance": {
             **t32["indexer_fairness_and_provenance"],
             "indexer_size_bytes": idx_bytes,

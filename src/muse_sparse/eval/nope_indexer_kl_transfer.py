@@ -1,7 +1,7 @@
 """Zero-shot cross-quantization transfer evaluation of Phase-3 (`H-NSAR v3`) Pure-NoPE Indexer.
 
 Evaluates the bundled BF16-trained Phase-3 Pure-NoPE `4x4 -> P=16` Page Indexer
-(`weights/hnsar_v3_nope_indexer_fp8.safetensors`, ZERO retraining / 100% zero-shot transfer)
+(`weights/nope_indexer_fp8.safetensors`, ZERO retraining / 100% zero-shot transfer)
 on two quantized 30.5B backbones within `<= 21 GiB` peak VRAM on a single 32.6 GiB GPU:
 
 1. **Native `Muse-Glimmer-1.5-30B-NVFP4`** (`W4A4_NVFP4` MLP + `W4A16_NVFP4` Attn & LM-Head,
@@ -38,7 +38,7 @@ from typing import Any, Mapping, Sequence
 
 from ..runtime.env import (
     DEFAULT_BF16_CHECKPOINT,
-    DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS,
+    DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
     DEFAULT_NVFP4_CHECKPOINT,
     DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
@@ -85,7 +85,7 @@ from ..runtime.q4_gguf_model import (
     release_phase3_indexer_caches,
     set_phase3_indexer_runtime_params,
 )
-from .phase2b_ruler_and_modelcard_eval import (
+from .benchmarks_common import (
     RULER_TASKS,
     _append_jsonl_record,
     _atomic_write_json,
@@ -93,11 +93,11 @@ from .phase2b_ruler_and_modelcard_eval import (
     _format_chat_prompt_ids,
     _load_completed_jsonl,
     _stop_ids_for_tokenizer,
+    _summarize_ruler_cell,
     build_ruler_items_with_tokenizer,
     parse_muse_glimmer_raw_text,
     score_ruler_item,
 )
-from .phase3_eval_suite import _summarize_ruler_cell
 
 DEFAULT_32K_KL_BUDGETS: tuple[int, ...] = (16384, 8192, 4096, 2048, 1024)
 DEFAULT_RULER_SEQ_LENS: tuple[int, ...] = (16384, 32768, 65536, 131072)
@@ -1082,7 +1082,7 @@ def run_nvfp4_suite(
         "cuda_allocated_gib": round(mem.cuda_allocated_gib, 3),
         "mlp_mode": "w4a4_nvfp4",
         "attn_and_lm_head_mode": "w4a16_nvfp4",
-        "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+        "indexer_checkpoint": "weights/nope_indexer_fp8.safetensors",
         "indexer_precision": "fp32_from_bundled_fp8_pack",
         "summary_kv_mode": "nvfp4",
         "summary_bytes_per_vec": bytes_per_summary_vector("nvfp4", 128),
@@ -1218,7 +1218,7 @@ def run_gguf_q4_suite(
         "q6_k_tensors": mem.q6_k_tensors,
         "q4_0_tensors": mem.q4_0_tensors,
         "norms_precision": "fp32",
-        "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+        "indexer_checkpoint": "weights/nope_indexer_fp8.safetensors",
         "indexer_precision": "fp32_from_bundled_fp8_pack",
         "summary_kv_mode": "q4_0",
         "summary_bytes_per_vec": bytes_per_summary_vector("q4_0", 128),
@@ -1324,7 +1324,7 @@ def assemble_consolidated_results(
         "Official Meta Muse-Glimmer-1.5-30B-NVFP4 checkpoint (strictly read-only)",
     )
     nv_backbone_meta.setdefault(
-        "indexer_checkpoint", "weights/hnsar_v3_nope_indexer_fp8.safetensors"
+        "indexer_checkpoint", "weights/nope_indexer_fp8.safetensors"
     )
     nv_backbone_meta.setdefault("indexer_precision", "fp32_from_bundled_fp8_pack")
 
@@ -1338,7 +1338,7 @@ def assemble_consolidated_results(
         ),
     )
     q4_backbone_meta.setdefault(
-        "indexer_checkpoint", "weights/hnsar_v3_nope_indexer_fp8.safetensors"
+        "indexer_checkpoint", "weights/nope_indexer_fp8.safetensors"
     )
     q4_backbone_meta.setdefault("indexer_precision", "fp32_from_bundled_fp8_pack")
 
@@ -1347,10 +1347,10 @@ def assemble_consolidated_results(
         "task_id": "32",
         "zero_shot_transfer": True,
         "retraining_steps": 0,
-        "bundled_indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+        "bundled_indexer_checkpoint": "weights/nope_indexer_fp8.safetensors",
         "indexer_fairness_and_provenance": {
             "identical_indexer_across_nvfp4_and_gguf_q4": True,
-            "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+            "indexer_checkpoint": "weights/nope_indexer_fp8.safetensors",
             "indexer_size_bytes": idx_bytes,
             "indexer_size_mib": round(idx_bytes / float(1024**2), 3),
             "indexer_sha256": idx_sha256,
@@ -1359,7 +1359,7 @@ def assemble_consolidated_results(
             "retraining_steps": 0,
             "fairness_statement": (
                 "Both Native NVFP4 and GGUF Q4 loaded the 100% identical 68.38 MiB FP8-packed "
-                "Phase-3 Indexer file (weights/hnsar_v3_nope_indexer_fp8.safetensors) with "
+                "Phase-3 Indexer file (weights/nope_indexer_fp8.safetensors) with "
                 "identical unpacked FP32 runtime compute precision and zero retraining steps."
             ),
             "nvfp4_backbone_provenance": (

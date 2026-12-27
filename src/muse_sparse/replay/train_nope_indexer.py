@@ -35,8 +35,6 @@ from typing import Any
 
 from ..runtime.env import (
     DEFAULT_BF16_MODEL_PATH,
-    DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON,
-    DEFAULT_BUNDLED_HNSAR_SAFETENSORS,
     DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
@@ -50,7 +48,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..attention.hnsar_v3_nope_indexer import (
+from ..attention.nope_indexer import (
     DecoupledNoPEPageIndexer,
     HNSARv3Config,
     HNSARv3Core,
@@ -62,12 +60,8 @@ from ..kv_cache.summary_quantization import (
     SummaryKVMode,
     normalize_summary_kv_mode,
 )
-from ..runtime.bf16_lora_model import (
-    GlobalNoPELoRAConfig,
-    GlobalNoPELoRALinear,
-    MuseGlimmerBF16LoRACausalLM,
-)
-from .train_bf16_lora_hnsar_joint import (
+from ..runtime.bf16_model import MuseGlimmerBF16CausalLM
+from .dataset import (
     JointSelfReplayDataset,
     _atomic_write_text,
 )
@@ -165,18 +159,13 @@ def _extract_sample_fields(
 
 
 def _effective_linear_weight(mod: nn.Module) -> torch.Tensor:
-    """Return effective FP32 linear weight, fusing active ``GlobalNoPELoRALinear`` delta if enabled."""
-    if isinstance(mod, GlobalNoPELoRALinear):
-        w = mod.base_linear.weight.detach().float()
-        if mod.lora_enabled and mod.scaling != 0.0:
-            w = w + float(mod.scaling) * (mod.lora_B.detach().float() @ mod.lora_A.detach().float())
-        return w
+    """Return FP32 linear weight of a frozen base projection."""
     return mod.weight.detach().float()
 
 
 @torch.no_grad()
 def warm_start_hnsar_v3_from_base_model(
-    model: MuseGlimmerBF16LoRACausalLM,
+    model: MuseGlimmerBF16CausalLM,
     cores: nn.ModuleDict,
     *,
     calibrated_qhead_json: str | Path | None = None,
@@ -698,7 +687,7 @@ def _project_base_attn_qkv_gate_dense(
 
 
 def run_phase3_stage1_parallel_step(
-    model: MuseGlimmerBF16LoRACausalLM,
+    model: MuseGlimmerBF16CausalLM,
     cores: nn.ModuleDict,
     input_ids: torch.Tensor,
     *,
@@ -863,7 +852,7 @@ def run_phase3_stage1_parallel_step(
 
 
 def run_phase3_stage2_cmp_step(
-    model: MuseGlimmerBF16LoRACausalLM,
+    model: MuseGlimmerBF16CausalLM,
     cores: nn.ModuleDict,
     input_ids: torch.Tensor,
     *,
@@ -964,7 +953,7 @@ def run_phase3_stage2_cmp_step(
 
 @torch.no_grad()
 def evaluate_phase3_ablation(
-    model: MuseGlimmerBF16LoRACausalLM,
+    model: MuseGlimmerBF16CausalLM,
     cores: nn.ModuleDict,
     input_ids_list: Sequence[torch.Tensor],
     *,
@@ -1072,7 +1061,7 @@ class Phase3NoPEIndexerTrainer:
 
     def __init__(
         self,
-        model: MuseGlimmerBF16LoRACausalLM,
+        model: MuseGlimmerBF16CausalLM,
         cores: nn.ModuleDict,
         config: Phase3TrainConfig | None = None,
     ) -> None:
@@ -1419,7 +1408,6 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         p.add_argument("--model-path", type=str, default=DEFAULT_BF16_MODEL_PATH)
         p.add_argument("--replay-manifest", type=str, required=True)
         p.add_argument("--output-dir", type=str, default=str(DEFAULT_PHASE3_EXPORT_DIR))
-        p.add_argument("--lora-path", type=str, default="")
         p.add_argument("--init-v3-path", type=str, default="")
         p.add_argument("--num-indexer-q-heads-per-kv", type=int, default=4)
         p.add_argument("--indexer-head-dim", type=int, default=128)
@@ -1448,8 +1436,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
             p.add_argument("--margin-value", type=float, default=1.0)
             p.add_argument("--init-anchor-wd", type=float, default=1.0e-3)
             p.add_argument("--warm-start-base", action="store_true")
-            p.add_argument("--calibrated-qhead-json", type=str, default=str(DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON))
-            p.add_argument("--init-cmp-from", type=str, default=str(DEFAULT_BUNDLED_HNSAR_SAFETENSORS))
+            p.add_argument("--calibrated-qhead-json", type=str, default="")
+            p.add_argument("--init-cmp-from", type=str, default="")
             p.add_argument("--val-manifest", type=str, default="")
             p.add_argument("--qat-summary-ste", action="store_true")
             p.add_argument("--no-cmp-modules", action="store_true")
@@ -1479,21 +1467,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         vds = JointSelfReplayDataset.from_manifest(args.val_manifest)
         val_samples = [vds[i] for i in range(len(vds))]
 
-    lora_cfg = (
-        GlobalNoPELoRAConfig.from_safetensors(args.lora_path)
-        if getattr(args, "lora_path", "").strip()
-        else None
-    )
-    model = MuseGlimmerBF16LoRACausalLM.from_pretrained(
+    model = MuseGlimmerBF16CausalLM.from_pretrained(
         args.model_path,
         device=device,
         attn_implementation=args.attn_impl,
-        lora_config=lora_cfg,
     )
-    if lora_cfg is not None and model.lora_manager is not None:
-        model.lora_manager.load_safetensors(args.lora_path, strict=True)
-        model.set_lora_enabled(True)
-        model.lora_manager.set_trainable(False)
 
     if getattr(args, "init_v3_path", "").strip():
         cores, _ = load_hnsar_v3_checkpoint(

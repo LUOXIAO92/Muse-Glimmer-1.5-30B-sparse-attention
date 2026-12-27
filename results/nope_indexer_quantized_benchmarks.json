@@ -4,17 +4,17 @@
   "architecture_name": "NoPE-Indexer",
   "zero_shot_transfer": true,
   "retraining_steps": 0,
-  "bundled_indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+  "bundled_indexer_checkpoint": "weights/nope_indexer_fp8.safetensors",
   "indexer_fairness_and_provenance": {
     "identical_indexer_across_nvfp4_and_gguf_q4": true,
-    "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+    "indexer_checkpoint": "weights/nope_indexer_fp8.safetensors",
     "indexer_size_bytes": 71705024,
     "indexer_size_mib": 68.383,
     "indexer_sha256": "e7792effd0041e990de420de96ba2e60d091ab90416db7ce114ea9731a001645",
     "indexer_storage_dtype": "float8_e4m3fn",
     "indexer_runtime_compute_dtype": "float32",
     "retraining_steps": 0,
-    "fairness_statement": "Both Native NVFP4 and GGUF Q4 loaded the 100% identical 68.38 MiB FP8-packed Phase-3 Indexer file (weights/hnsar_v3_nope_indexer_fp8.safetensors) with identical unpacked FP32 runtime compute precision and zero retraining steps.",
+    "fairness_statement": "Both Native NVFP4 and GGUF Q4 loaded the 100% identical 68.38 MiB FP8-packed Phase-3 Indexer file (weights/nope_indexer_fp8.safetensors) with identical unpacked FP32 runtime compute precision and zero retraining steps.",
     "nvfp4_backbone_provenance": "Official Meta Muse-Glimmer-1.5-30B-NVFP4 checkpoint (W4A4_NVFP4 MLP + W4A16_NVFP4 Attention & LM-Head, strictly read-only).",
     "gguf_q4_backbone_provenance": "Our own llama.cpp-spec Q4_K_M quantization (340 GGML_TYPE_Q4_K + 78 GGML_TYPE_Q6_K tensors, FP32 1D RMSNorms) constructed in-memory from the strictly read-only official Meta Muse-Glimmer-1.5-30B BF16 checkpoint, since Meta published only BF16 and NVFP4.",
     "multimodal_vision_encoder": "Official frozen 1.8B ViT-G/14 (BF16 shard 12 of Muse-Glimmer-1.5-30B, strictly read-only)",
@@ -36,7 +36,7 @@
       "summary_kv_mode": "nvfp4",
       "summary_bytes_per_vec": 72,
       "provenance": "Official Meta Muse-Glimmer-1.5-30B-NVFP4 checkpoint (strictly read-only)",
-      "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors",
+      "indexer_checkpoint": "weights/nope_indexer_fp8.safetensors",
       "indexer_precision": "fp32_from_bundled_fp8_pack"
     },
     "gguf_q4_backbone": {
@@ -51,7 +51,7 @@
       "summary_kv_mode": "q4_0",
       "summary_bytes_per_vec": 72,
       "provenance": "Our llama.cpp-spec Q4_K_M quantization constructed in-memory from the strictly read-only official Meta Muse-Glimmer-1.5-30B BF16 checkpoint (Meta published only BF16 and NVFP4)",
-      "indexer_checkpoint": "weights/hnsar_v3_nope_indexer_fp8.safetensors"
+      "indexer_checkpoint": "weights/nope_indexer_fp8.safetensors"
     },
     "index_cache_footprint_128k": {
       "bfloat16": {

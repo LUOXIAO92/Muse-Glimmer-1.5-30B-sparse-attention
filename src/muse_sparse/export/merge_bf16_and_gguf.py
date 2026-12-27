@@ -1,28 +1,25 @@
-"""One-click Full BF16 Weight Fusion & `llama.cpp`-Compatible GGUF v3 Binary Exporter.
+"""One-click Frozen BF16 `NoPE-Indexer` Packaging & `llama.cpp`-Compatible GGUF v3 Binary Exporter.
 
 Provides two strictly read-only-safe export stages (base checkpoints are NEVER modified):
 
 1. ``merge_bf16_checkpoint(...)`` (`merge-bf16` mode):
    - Opens the base BF16 HF checkpoint read-only (sharded ``model.safetensors.index.json`` or
      single ``model.safetensors``).
-   - Algebraically fuses optional ``GlobalNoPELoRA`` deltas in FP32 and rounds to BF16:
-     ``W_merged = (W_base.float() + (alpha / r) * (B.float() @ A.float())).to(torch.bfloat16)``.
    - Zero-copy hardlinks (falling back to symlinks across filesystems, or full copy with
-     ``copy_all_shards=True``) all untouched base shards (including the 1.8B ViT-G/14 vision tower).
-   - Writes the 13-layer Phase-3 Pure-NoPE ``self_attn.indexer.*`` tensors (and optional ``cmp``
-     tensors if ``include_cmp=True``) into a clean companion shard ``model-sparse-indexer.safetensors``,
-     registers every tensor inside ``model.safetensors.index.json``, and writes
-     ``sparse_indexer_config`` into ``config.json``.
+     ``copy_all_shards=True``) all 100%-frozen base shards (including the 1.8B ViT-G/14 vision tower).
+   - Writes the 13-layer ``NoPE-Indexer`` ``self_attn.indexer.*`` tensors (and optional Background
+     Summary tensors if ``include_background_summary=True`` / ``include_cmp=True``) into a clean
+     companion shard ``model-sparse-indexer.safetensors``, registers every tensor inside
+     ``model.safetensors.index.json``, and writes ``sparse_indexer_config`` into ``config.json``.
 
 2. ``export_merged_model_to_gguf(...)`` & ``export_standalone_indexer_gguf(...)`` (`export-gguf` mode):
    - Pure-Python standards-compliant **GGUF v3** binary writer (`magic = b"GGUF"`, `version = 3`,
      `32`-byte alignment, reversed GGML dimension order, zero external repository patches).
    - Supports ``BF16 (30)``, ``F16 (1)``, ``F32 (0)``, and block-32 ``Q8_0 (8)`` tensor encoding.
-   - Emits standard ``llama.cpp`` metadata keys (including
-     ``{arch}.attention.indexer.{head_count,head_count_kv,key_length,top_k}``) and high-precision
-     ``blk.{bid}.indexer.{attn_q_b,attn_k,q_norm,k_norm,proj}.weight`` tensors (1D norms always
-     ``F32`` with folded ``(1 + w)`` effective scale; indexer projections kept in ``F16 / F32 / BF16 / Q8_0``
-     so downstream ``llama-quantize --leave-output-tensor`` ``Q4_K_M / Q5_K_M`` never degrades recall).
+   - Emits standard ``{arch}.attention.indexer.{head_count,head_count_kv,key_length,top_k}``
+     metadata keys and high-precision ``blk.{bid}.indexer.{attn_q_b,attn_k,q_norm,k_norm,proj}.weight``
+     tensors (1D norms always ``F32`` with folded ``(1 + w)`` effective scale; indexer projections
+     kept in ``F16 / F32 / BF16 / Q8_0``).
    - Includes pure-Python ``read_gguf_v3(...)`` parser & tensor decoder for exact binary roundtrip verification.
 """
 
@@ -623,52 +620,6 @@ def _detect_layer_prefix(weight_map: Mapping[str, str]) -> str:
     return "model.language_model"
 
 
-def _load_lora_deltas_spec(
-    lora_path: Path,
-    layer_prefix: str,
-) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor, float]], dict[str, Any]]:
-    """Load LoRA ``(lora_A, lora_B, scaling)`` mapped to exact base checkpoint tensor keys."""
-    raw: dict[str, torch.Tensor] = {}
-    meta: dict[str, str] = {}
-    with safe_open(str(lora_path), framework="pt", device="cpu") as sf:
-        if sf.metadata() is not None:
-            meta = dict(sf.metadata())
-        for k in sf.keys():
-            raw[k] = sf.get_tensor(k)
-
-    rank = int(meta.get("rank", 16))
-    alpha = float(meta.get("alpha", float(2 * rank)))
-    default_scaling = float(meta.get("scaling", alpha / float(max(1, rank))))
-    scaling_by_proj: dict[str, float] = {}
-    if "scaling_by_projection" in meta:
-        scaling_by_proj = {
-            str(k): float(v)
-            for k, v in json.loads(meta["scaling_by_projection"]).items()
-        }
-
-    grouped: dict[tuple[int, str], dict[str, torch.Tensor]] = {}
-    for key, t in raw.items():
-        parts = key.split(".")
-        if len(parts) == 5 and parts[0] == "layers" and parts[2] == "self_attn":
-            grouped.setdefault((int(parts[1]), parts[3]), {})[parts[4]] = t
-
-    mapped: dict[str, tuple[torch.Tensor, torch.Tensor, float]] = {}
-    for (l_idx, proj_name), ab in sorted(grouped.items()):
-        if "lora_A" not in ab or "lora_B" not in ab:
-            continue
-        sc = float(scaling_by_proj.get(proj_name, default_scaling))
-        base_key = f"{layer_prefix}.layers.{l_idx}.self_attn.{proj_name}.weight"
-        mapped[base_key] = (ab["lora_A"], ab["lora_B"], sc)
-
-    return mapped, {
-        "rank": rank,
-        "alpha": alpha,
-        "scaling": default_scaling,
-        "scaling_by_projection": scaling_by_proj,
-        "num_fused_projections": len(mapped),
-    }
-
-
 def _link_or_copy_file(src: Path, dst: Path, *, copy_all_shards: bool) -> str:
     if dst.exists() or dst.is_symlink():
         dst.unlink()
@@ -687,18 +638,16 @@ def merge_bf16_checkpoint(
     base_model_dir: str | Path,
     output_dir: str | Path,
     *,
-    lora_path: str | Path | None = None,
     indexer_path: str | Path | None = None,
     include_cmp: bool = False,
+    include_background_summary: bool | None = None,
     copy_all_shards: bool = False,
 ) -> dict[str, Any]:
-    """Fuse optional ``GlobalNoPELoRA`` into BF16 shards & embed 13-layer ``self_attn.indexer.*`` cleanly.
+    """Package frozen BF16 base shards + 13-layer ``NoPE-Indexer`` companion shard cleanly.
 
     * Base checkpoint directory is strictly read-only and NEVER mutated.
-    * Untouched shards (including the 1.8B ViT-G/14 vision tower) are zero-copy hardlinked/symlinked
-      (or copied when ``copy_all_shards=True``).
-    * Modified shards fuse LoRA in FP32 and round to BF16:
-      ``W_merged = (W_base.float() + scaling * (B.float() @ A.float())).to(torch.bfloat16)``.
+    * All untouched 100%-frozen base shards (including the 1.8B ViT-G/14 vision tower) are
+      zero-copy hardlinked/symlinked (or copied when ``copy_all_shards=True``).
     * Indexer weights are written to ``model-sparse-indexer.safetensors`` and registered in
       ``model.safetensors.index.json`` + ``config.json["sparse_indexer_config"]``.
     """
@@ -709,91 +658,42 @@ def merge_bf16_checkpoint(
             f"output_dir ({out_dir}) must be strictly outside base_model_dir ({base_dir})."
         )
     out_dir.mkdir(parents=True, exist_ok=True)
+    include_bg = bool(include_cmp if include_background_summary is None else include_background_summary)
 
     base_weight_map, _ = _detect_hf_weight_map(base_dir)
     layer_prefix = _detect_layer_prefix(base_weight_map)
 
-    lora_map: dict[str, tuple[torch.Tensor, torch.Tensor, float]] = {}
-    lora_info: dict[str, Any] = {"merged": False}
-    if lora_path is not None and str(lora_path).strip():
-        lp = Path(lora_path)
-        if not lp.is_file():
-            raise FileNotFoundError(f"LoRA safetensors not found: {lp}")
-        lora_map, l_meta = _load_lora_deltas_spec(lp, layer_prefix=layer_prefix)
-        lora_info = {"merged": True, "source_file": lp.name, **l_meta}
-
-    # Group base tensors by shard file:
     shard_to_keys: dict[str, list[str]] = {}
     for k, shard_name in base_weight_map.items():
         shard_to_keys.setdefault(shard_name, []).append(k)
 
     new_weight_map: dict[str, str] = dict(base_weight_map)
     total_size_bytes = 0
-    fused_tensor_count = 0
-    max_abs_delta = 0.0
     shard_actions: dict[str, str] = {}
 
-    for shard_name, keys in sorted(shard_to_keys.items()):
+    for shard_name, _keys in sorted(shard_to_keys.items()):
         src_shard = base_dir / shard_name
         dst_shard = out_dir / shard_name
-        modified_keys = [k for k in keys if k in lora_map]
-
-        if not modified_keys:
-            action = _link_or_copy_file(
-                src_shard, dst_shard, copy_all_shards=copy_all_shards
-            )
-            shard_actions[shard_name] = action
-            with safe_open(str(src_shard), framework="pt", device="cpu") as sf:
-                for k in sf.keys():
-                    sl = sf.get_slice(k)
-                    numel = 1
-                    for d in sl.get_shape():
-                        numel *= int(d)
-                    # Estimate bytes via tensor dtype (only metadata read, zero payload load!):
-                    dt_str = str(sl.get_dtype())
-                    bpe = 4 if "32" in dt_str else (1 if "8" in dt_str else 2)
-                    total_size_bytes += numel * bpe
-            continue
-
-        # Stream-load this shard, fuse LoRA deltas in FP32 -> BF16, write atomically:
-        out_tensors: dict[str, torch.Tensor] = {}
-        shard_meta: dict[str, str] = {}
+        action = _link_or_copy_file(
+            src_shard, dst_shard, copy_all_shards=copy_all_shards
+        )
+        shard_actions[shard_name] = action
         with safe_open(str(src_shard), framework="pt", device="cpu") as sf:
-            if sf.metadata() is not None:
-                shard_meta = dict(sf.metadata())
             for k in sf.keys():
-                w = sf.get_tensor(k)
-                if k in lora_map:
-                    a_t, b_t, sc = lora_map[k]
-                    delta_f32 = (b_t.float() @ a_t.float()) * float(sc)
-                    if tuple(delta_f32.shape) != tuple(w.shape):
-                        raise ValueError(
-                            f"LoRA merge shape mismatch on {k}: base {tuple(w.shape)} vs delta {tuple(delta_f32.shape)}"
-                        )
-                    max_abs_delta = max(
-                        max_abs_delta, float(delta_f32.abs().max().item())
-                    )
-                    w = (w.float() + delta_f32).to(torch.bfloat16).contiguous()
-                    fused_tensor_count += 1
-                out_tensors[k] = w
-                total_size_bytes += int(w.numel() * w.element_size())
+                sl = sf.get_slice(k)
+                numel = 1
+                for d in sl.get_shape():
+                    numel *= int(d)
+                dt_str = str(sl.get_dtype())
+                bpe = 4 if "32" in dt_str else (1 if "8" in dt_str else 2)
+                total_size_bytes += numel * bpe
 
-        shard_meta["muse_sparse_lora_merged"] = "1"
-        tmp_shard = dst_shard.with_suffix(dst_shard.suffix + ".tmp")
-        save_safetensors_file(out_tensors, str(tmp_shard), metadata=shard_meta)
-        with open(tmp_shard, "rb") as fs:
-            os.fsync(fs.fileno())
-        os.replace(tmp_shard, dst_shard)
-        shard_actions[shard_name] = f"fused_bf16({len(modified_keys)} tensors)"
-        del out_tensors
-
-    # Embed Phase-3 Pure-NoPE 4x4->P=16 Indexer companion shard if provided:
     indexer_config_dict: dict[str, Any] | None = None
     indexer_shard_info: dict[str, Any] | None = None
     if indexer_path is not None and str(indexer_path).strip():
         ip = Path(indexer_path)
         if not ip.is_file():
-            raise FileNotFoundError(f"Phase-3 indexer safetensors not found: {ip}")
+            raise FileNotFoundError(f"NoPE-Indexer safetensors not found: {ip}")
         idx_out_tensors: dict[str, torch.Tensor] = {}
         idx_meta: dict[str, str] = {}
         with safe_open(str(ip), framework="pt", device="cpu") as sf:
@@ -804,7 +704,7 @@ def merge_bf16_checkpoint(
             for k in all_keys:
                 if k.endswith(".weight_scale"):
                     continue
-                if (not include_cmp) and (".cmp_branch." in k or ".fusion." in k):
+                if (not include_bg) and (".cmp_branch." in k or ".fusion." in k):
                     continue
                 t = sf.get_tensor(k)
                 scale_k = f"{k}_scale"
@@ -813,21 +713,17 @@ def merge_bf16_checkpoint(
                         t, sf.get_tensor(scale_k), out_dtype=torch.bfloat16
                     )
                 t = t.contiguous()
-                # Normalize prefix `layers.{l}.self_attn...` -> `{layer_prefix}.layers.{l}.self_attn...`:
-                if k.startswith("layers."):
-                    hf_k = f"{layer_prefix}.{k}"
-                else:
-                    hf_k = k
+                hf_k = f"{layer_prefix}.{k}" if k.startswith("layers.") else k
                 idx_out_tensors[hf_k] = t
                 new_weight_map[hf_k] = INDEXER_COMPANION_SHARD_NAME
                 total_size_bytes += int(t.numel() * t.element_size())
 
         comp_path = out_dir / INDEXER_COMPANION_SHARD_NAME
         comp_meta = {
-            "format": "muse_sparse_hnsar_v3_companion",
+            "format": "muse_sparse_nope_indexer_companion",
             "schema_version": idx_meta.get("schema_version", "3.0"),
             "use_rope": "0",
-            "include_cmp": "1" if include_cmp else "0",
+            "include_background_summary": "1" if include_bg else "0",
         }
         tmp_comp = comp_path.with_suffix(comp_path.suffix + ".tmp")
         save_safetensors_file(idx_out_tensors, str(tmp_comp), metadata=comp_meta)
@@ -842,9 +738,9 @@ def merge_bf16_checkpoint(
             idx_meta.get("global_layer_indices", json.dumps(list(GLOBAL_NOPE_LAYER_INDICES)))
         )
         h_kv = int(idx_meta.get("num_kv_heads", 2))
-        h_q_per_kv = int(idx_meta.get("num_indexer_q_heads_per_kv", 4))
+        h_q_per_kv = int(idx_meta.get("num_indexer_q_heads_per_kv", 2))
         indexer_config_dict = {
-            "architecture": "hnsar_v3_decoupled_nope_4x4_p16",
+            "architecture": "nope_indexer_4x4_p16",
             "schema_version": idx_meta.get("schema_version", "3.0"),
             "global_nope_layers": [int(x) for x in global_layers],
             "hidden_size": int(idx_meta.get("hidden_size", 6656)),
@@ -858,9 +754,8 @@ def merge_bf16_checkpoint(
             "use_head_proj": idx_meta.get("use_head_proj", "1") == "1",
             "use_rope": False,
             "norm_unit_offset": True,
-            "enable_cmp": bool(include_cmp and idx_meta.get("has_cmp_weights", "0") == "1"),
-            "summary_kv_mode": str(idx_meta.get("summary_kv_mode", "nvfp4")),
-            "lora_merged": bool(lora_info.get("merged", False)),
+            "background_summary": bool(include_bg and idx_meta.get("has_cmp_weights", "0") == "1"),
+            "index_cache_mode": str(idx_meta.get("summary_kv_mode", "nvfp4")),
             "companion_shard": INDEXER_COMPANION_SHARD_NAME,
         }
         indexer_shard_info = {
@@ -870,7 +765,6 @@ def merge_bf16_checkpoint(
             "sha256": _compute_file_sha256(comp_path),
         }
 
-    # Copy tokenizer / jinja / generation / processor files (excluding config & index rewritten below):
     skip_copy = {
         "config.json",
         "model.safetensors.index.json",
@@ -883,18 +777,14 @@ def merge_bf16_checkpoint(
             continue
         shutil.copy2(item, out_dir / item.name)
 
-    # Write updated config.json with `sparse_indexer_config`:
     cfg_path = base_dir / "config.json"
     cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
     if indexer_config_dict is not None:
         cfg_obj["sparse_indexer_config"] = indexer_config_dict
-    if lora_info.get("merged", False):
-        cfg_obj["muse_sparse_lora_merged"] = True
     (out_dir / "config.json").write_text(
         json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8"
     )
 
-    # Always write clean model.safetensors.index.json registering all base + companion tensors:
     index_obj = {
         "metadata": {"total_size": int(total_size_bytes)},
         "weight_map": dict(sorted(new_weight_map.items())),
@@ -904,13 +794,10 @@ def merge_bf16_checkpoint(
     )
 
     manifest = {
-        "format": "muse_sparse_merged_bf16_hf",
+        "format": "muse_sparse_nope_indexer_bf16_hf",
         "layer_prefix": layer_prefix,
         "total_tensors": len(new_weight_map),
         "total_size_bytes": int(total_size_bytes),
-        "fused_lora_tensors": fused_tensor_count,
-        "max_abs_lora_delta": round(max_abs_delta, 8),
-        "lora": lora_info,
         "indexer_shard": indexer_shard_info,
         "sparse_indexer_config": indexer_config_dict,
         "shard_actions": shard_actions,
@@ -1050,11 +937,11 @@ def _write_indexer_metadata(
     )
     writer.add_bool(
         f"{arch}.attention.indexer.enable_cmp",
-        bool(idx_cfg.get("enable_cmp", False)),
+        bool(idx_cfg.get("background_summary", idx_cfg.get("enable_cmp", False))),
     )
     writer.add_string(
         f"{arch}.attention.indexer.summary_kv_mode",
-        str(idx_cfg.get("summary_kv_mode", "nvfp4")),
+        str(idx_cfg.get("index_cache_mode", idx_cfg.get("summary_kv_mode", "nvfp4"))),
     )
     # Effective `(1 + w)` scale is folded into F32 `blk.{bid}.indexer.{q_norm,k_norm}.weight`:
     writer.add_bool(f"{arch}.attention.indexer.norm_unit_offset", False)
@@ -1081,7 +968,7 @@ def export_merged_model_to_gguf(
     out_type: str | GGMLType = GGMLType.BF16,
     indexer_type: str | GGMLType = GGMLType.F16,
     default_top_k: int = 4096,
-    model_name: str = "Muse-Glimmer-1.5-30B-HNSAR-v3",
+    model_name: str = "Muse-Glimmer-1.5-30B-NoPE-Indexer",
     alignment: int = GGUF_DEFAULT_ALIGNMENT,
 ) -> dict[str, Any]:
     """Export a merged BF16 HF directory (base + embedded `self_attn.indexer.*`) to GGUF v3.
@@ -1225,13 +1112,12 @@ def export_standalone_indexer_gguf(
     indexer_path: str | Path,
     output_gguf_path: str | Path,
     *,
-    lora_path: str | Path | None = None,
     arch: str = "muse_glimmer",
     indexer_type: str | GGMLType = GGMLType.F16,
     default_top_k: int = 4096,
     alignment: int = GGUF_DEFAULT_ALIGNMENT,
 ) -> dict[str, Any]:
-    """Export a compact standalone Indexer (+ optional LoRA) companion GGUF v3 file."""
+    """Export a compact standalone ``NoPE-Indexer`` companion GGUF v3 file."""
     ip = Path(indexer_path)
     if not ip.is_file():
         raise FileNotFoundError(f"Indexer safetensors not found: {ip}")
@@ -1258,7 +1144,7 @@ def export_standalone_indexer_gguf(
                 idx_tensors[k] = t
 
     h_kv = int(idx_meta.get("num_kv_heads", 2))
-    h_q_per_kv = int(idx_meta.get("num_indexer_q_heads_per_kv", 4))
+    h_q_per_kv = int(idx_meta.get("num_indexer_q_heads_per_kv", 2))
     idx_cfg = {
         "num_indexer_kv_heads": h_kv,
         "num_indexer_q_heads": h_kv * h_q_per_kv,
@@ -1267,8 +1153,8 @@ def export_standalone_indexer_gguf(
         "subblock_size": int(idx_meta.get("subblock_size", 4)),
         "q_tile_size": int(idx_meta.get("q_tile_size", 16)),
         "use_rope": False,
-        "enable_cmp": False,
-        "summary_kv_mode": str(idx_meta.get("summary_kv_mode", "nvfp4")),
+        "background_summary": False,
+        "index_cache_mode": str(idx_meta.get("summary_kv_mode", "nvfp4")),
         "global_nope_layers": json.loads(
             idx_meta.get("global_layer_indices", json.dumps(list(GLOBAL_NOPE_LAYER_INDICES)))
         ),
@@ -1278,7 +1164,7 @@ def export_standalone_indexer_gguf(
     writer.add_string("general.architecture", arch)
     writer.add_string("general.type", "adapter")
     writer.add_string("adapter.type", "sparse_indexer")
-    writer.add_string("general.name", "Muse-Glimmer-1.5-30B-Phase3-NoPE-Indexer")
+    writer.add_string("general.name", "Muse-Glimmer-1.5-30B-NoPE-Indexer")
     writer.add_uint32("general.file_type", _GENERAL_FILE_TYPE_BY_GGML[resolved_idx_type])
     _write_indexer_metadata(
         writer,
@@ -1302,36 +1188,11 @@ def export_standalone_indexer_gguf(
         t_final = (1.0 + t.float()).contiguous() if is_unit_offset_norm else t
         writer.add_tensor(gguf_name, t_final.shape, gt, lambda x=t_final: x)
 
-    lora_tensors_count = 0
-    if lora_path is not None and str(lora_path).strip():
-        lp = Path(lora_path)
-        if not lp.is_file():
-            raise FileNotFoundError(f"LoRA safetensors not found: {lp}")
-        with safe_open(str(lp), framework="pt", device="cpu") as sf:
-            lmeta = sf.metadata() or {}
-            writer.add_float32("adapter.lora.alpha", float(lmeta.get("alpha", 32.0)))
-            writer.add_uint32("adapter.lora.rank", int(lmeta.get("rank", 16)))
-            for lk in sorted(sf.keys()):
-                parts = lk.split(".")
-                if len(parts) == 5 and parts[0] == "layers" and parts[2] == "self_attn":
-                    bid = int(parts[1])
-                    base_g = _BASE_LAYER_SUFFIX_TO_GGUF.get(f"self_attn.{parts[3]}.weight")
-                    if base_g is None:
-                        continue
-                    ab = "lora_a" if parts[4] == "lora_A" else "lora_b"
-                    t_l = sf.get_tensor(lk)
-                    g_l_name = f"blk.{bid}.{base_g}.{ab}"
-                    writer.add_tensor(
-                        g_l_name, t_l.shape, GGMLType.F16, lambda x=t_l: x
-                    )
-                    lora_tensors_count += 1
-
     stats = writer.write(out_gguf)
     stats.update(
         {
             "arch": arch,
             "indexer_type": resolved_idx_type.name.lower(),
-            "lora_tensors_included": lora_tensors_count,
         }
     )
     return stats
