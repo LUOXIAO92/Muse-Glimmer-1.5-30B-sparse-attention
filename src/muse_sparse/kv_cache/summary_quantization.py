@@ -36,6 +36,7 @@ except ImportError:
 import torch
 
 SummaryKVMode = Literal["bfloat16", "fp8_e4m3", "nvfp4", "q4_0"]
+IndexCacheMode = SummaryKVMode
 SUPPORTED_SUMMARY_KV_MODES: tuple[SummaryKVMode, ...] = (
     "bfloat16",
     "fp8_e4m3",
@@ -59,13 +60,17 @@ def normalize_summary_kv_mode(mode: str | None) -> SummaryKVMode:
         return "bfloat16"
     if m in ("fp8", "fp8_e4m3", "fp8_e4m3fn", "e4m3"):
         return "fp8_e4m3"
-    if m in ("nvfp4", "fp4", "fp4_e2m1", "nvfp4_unit_scale"):
+    if m in ("nvfp4", "fp4", "fp4_e2m1", "nvfp4_unit_scale", "fp4_index_cache"):
         return "nvfp4"
-    if m in ("q4_0", "q4", "ggml_q4_0", "gguf_q4_0"):
+    if m in ("q4_0", "q4", "int4", "int4_q4_0", "int4_index_cache", "ggml_q4_0", "gguf_q4_0"):
         return "q4_0"
     raise ValueError(
-        f"Unsupported summary_kv_mode={mode!r}; expected one of {SUPPORTED_SUMMARY_KV_MODES}."
+        f"Unsupported summary_kv_mode={mode!r}; expected one of {SUPPORTED_SUMMARY_KV_MODES} "
+        "or public aliases ('fp4', 'int4', 'fp8', 'bf16')."
     )
+
+
+normalize_index_cache_mode = normalize_summary_kv_mode
 
 
 def bytes_per_summary_vector(mode: SummaryKVMode, dim: int = 128) -> int:

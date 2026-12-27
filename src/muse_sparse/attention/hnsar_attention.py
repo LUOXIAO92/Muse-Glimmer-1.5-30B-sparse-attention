@@ -1098,15 +1098,18 @@ class HNSARCoarseCompressionBranch(nn.Module):
         ek = self.e_intra_k.float().unsqueeze(0).unsqueeze(2)  # [1, 2, 1, 64, 128]
         ev = self.e_intra_v.float().unsqueeze(0).unsqueeze(2)
 
-        k_hidden = F.silu(
-            torch.einsum("god,bgnid->bgnio", self.w_cmp_k1.float(), k_blk + ek)
+        n_flat = n_blk64 * blk
+        k_in = (k_blk + ek).reshape(bsz, h_kv, n_flat, dim)
+        k_hidden = F.silu(torch.matmul(k_in, self.w_cmp_k1.float().transpose(-1, -2)))
+        k_res = torch.matmul(k_hidden, self.w_cmp_k2.float().transpose(-1, -2)).view(
+            bsz, h_kv, n_blk64, blk, dim
         )
-        k_res = torch.einsum("god,bgnid->bgnio", self.w_cmp_k2.float(), k_hidden)
 
-        v_hidden = F.silu(
-            torch.einsum("god,bgnid->bgnio", self.w_cmp_v1.float(), v_blk + ev)
+        v_in = (v_blk + ev).reshape(bsz, h_kv, n_flat, dim)
+        v_hidden = F.silu(torch.matmul(v_in, self.w_cmp_v1.float().transpose(-1, -2)))
+        v_res = torch.matmul(v_hidden, self.w_cmp_v2.float().transpose(-1, -2)).view(
+            bsz, h_kv, n_blk64, blk, dim
         )
-        v_res = torch.einsum("god,bgnid->bgnio", self.w_cmp_v2.float(), v_hidden)
 
         k_cmp64 = (pi * (k_blk + k_res)).sum(dim=3)  # [B, 2, N_blk64, 128]
         v_cmp64 = (pi * (v_blk + v_res)).sum(dim=3)  # [B, 2, N_blk64, 128]

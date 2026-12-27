@@ -127,19 +127,135 @@ if triton is not None:
         tl.store(sel_cnt_ptr + g * num_tiles + r, tl.minimum(cnt, max_sel_p))
 
     @triton.jit
+    def _triton_score_prefill_tiles_p16_kernel(
+        q_ptr,
+        sq_bg,
+        sq_hr,
+        sq_t,
+        sq_d,
+        k_ptr,
+        sk_bg,
+        sk_u,
+        sk_d,
+        w_ptr,
+        sw_bg,
+        sw_hr,
+        sw_t,
+        out_ptr,
+        so_bg,
+        so_r,
+        so_p,
+        q_len,
+        u_len,
+        num_pages,
+        q_offset,
+        qt_start,
+        p_per_cta,
+        H_R: tl.constexpr,
+        HAS_HEAD_W: tl.constexpr,
+        SM_SCALE: tl.constexpr,
+    ):
+        """Fused Triton `4x4 -> P=16` exact single-token query + tile-max indexer scorer (`q_tile_size=16`).
+
+        Keeps `[16 * H_R, 128]` query tile in SRAM, streams 16-page (`64` sub-block) chunks of `k_sub4`
+        with strict causal completion `(p + 1) * 16 <= t_global` BEFORE tile-max reduction, eliminating
+        multi-GB intermediate score tensors.
+        """
+        bg = tl.program_id(0)
+        r = tl.program_id(1)
+        p_chunk = tl.program_id(2)
+
+        t_tile_start = (qt_start + r) * 16
+        t_tile_last = tl.minimum(q_offset + q_len - 1, t_tile_start + 15)
+        max_completed_p = t_tile_last // 16
+        p_cta_start = p_chunk * p_per_cta
+        if (t_tile_last < q_offset) or (p_cta_start >= max_completed_p) or (p_cta_start >= num_pages):
+            return
+        p_cta_end = tl.minimum(tl.minimum(p_cta_start + p_per_cta, max_completed_p), num_pages)
+
+        BLOCK_M: tl.constexpr = 16 * H_R
+        m_offs = tl.arange(0, BLOCK_M)
+        d_offs = tl.arange(0, 128)
+        tok_in_m = m_offs // H_R
+        hr_in_m = m_offs % H_R
+        t_glob_m = t_tile_start + tok_in_m
+        t_loc_m = t_glob_m - q_offset
+        m_valid = (t_loc_m >= 0) & (t_loc_m < q_len)
+
+        q_tile = tl.load(
+            q_ptr
+            + bg * sq_bg
+            + hr_in_m[:, None] * sq_hr
+            + t_loc_m[:, None] * sq_t
+            + d_offs[None, :] * sq_d,
+            mask=m_valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+
+        if HAS_HEAD_W:
+            w_tile = tl.load(
+                w_ptr + bg * sw_bg + hr_in_m * sw_hr + t_loc_m * sw_t,
+                mask=m_valid,
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            w_tile = tl.where(m_valid, 1.0, 0.0)
+
+        tok_16 = tl.arange(0, 16)
+        t_glob_16 = t_tile_start + tok_16
+        t_valid_16 = (t_glob_16 >= q_offset) & (t_glob_16 < q_offset + q_len)
+        u_local = tl.arange(0, 64)
+        p_local = tl.arange(0, 16)
+
+        out_row_base = out_ptr + bg * so_bg + r * so_r
+        k_bg_base = k_ptr + bg * sk_bg
+
+        for p0 in range(p_cta_start, p_cta_end, 16):
+            u_idx = p0 * 4 + u_local
+            u_valid = u_idx < u_len
+            k_tile = tl.load(
+                k_bg_base + u_idx[:, None] * sk_u + d_offs[None, :] * sk_d,
+                mask=u_valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+
+            dots = tl.dot(q_tile, tl.trans(k_tile), input_precision="tf32") * SM_SCALE
+            act = tl.maximum(dots, 0.0) * w_tile[:, None]
+            s_sub4 = tl.sum(tl.reshape(act, (16, H_R, 64)), axis=1)
+            s_sub4 = tl.where(u_valid[None, :], s_sub4, float("-inf"))
+            s_page = tl.max(tl.reshape(s_sub4, (16, 16, 4)), axis=2)
+
+            p_idx = p0 + p_local
+            causal_ok = (
+                t_valid_16[:, None]
+                & (((p_idx[None, :] + 1) * 16) <= t_glob_16[:, None])
+                & (p_idx[None, :] < p_cta_end)
+            )
+            s_page = tl.where(causal_ok, s_page, float("-inf"))
+            tile_max = tl.max(s_page, axis=0)
+            tl.store(
+                out_row_base + p_idx * so_p,
+                tile_max,
+                mask=p_idx < p_cta_end,
+            )
+
+    @triton.jit
     def _triton_p16_block_sparse_prefill_kernel(
         q_ptr,
         sq_h,
         sq_t,
         sq_d,
         k_ptr,
+        sk_b,
         sk_g,
         sk_t,
         sk_d,
         v_ptr,
+        sv_b,
         sv_g,
         sv_t,
         sv_d,
+        bt_ptr,
         sel_p_ptr,
         sel_cnt_ptr,
         u_out_ptr,
@@ -159,8 +275,15 @@ if triton is not None:
         TOKENS_PER_CTA: tl.constexpr,
         SM_SCALE_LOG2: tl.constexpr,
         LN2: tl.constexpr,
+        IS_PAGED: tl.constexpr,
     ):
-        """Exact GQA-16:1 P=16 block-sparse BF16 TensorCore Flash-Prefill (arbitrary q_offset/q_tile_size)."""
+        """Exact GQA-16:1 `P=16` block-sparse BF16 TensorCore Flash-Prefill (`PAGES_PER_STEP=4`, `BLOCK_N=64`).
+
+        Packs 4 selected `P=16` pages (`64` KV tokens) per TensorCore `tl.dot` iteration for 4x fewer
+        softmax/rescaling passes while preserving exact `P=16` granularity, arbitrary `q_offset >= 0`
+        chunked prefill, partial trailing pages (`k_len % 16 != 0`), and both contiguous (`IS_PAGED=False`)
+        and vLLM scrambled physical block-table (`IS_PAGED=True`) KV layouts.
+        """
         g = tl.program_id(0)
         r = tl.program_id(1)
         sub = tl.program_id(2)
@@ -174,7 +297,9 @@ if triton is not None:
         BLOCK_M: tl.constexpr = TOKENS_PER_CTA * 16
         m_offs = tl.arange(0, BLOCK_M)
         d_offs = tl.arange(0, 128)
-        k_offs = tl.arange(0, 16)
+        k_offs = tl.arange(0, 64)
+        slot_p = k_offs >> 4
+        intra = k_offs & 15
 
         tok_in_sub = m_offs >> 4
         h_in_g = m_offs & 15
@@ -196,27 +321,56 @@ if triton is not None:
         l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
         acc = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
 
-        for idx in range(0, cnt):
-            p = tl.load(sel_p_ptr + sel_base + idx).to(tl.int32)
-            k_glob = p * 16 + k_offs
-            if p * 16 < t1_glob:
-                k_valid = k_glob < k_len
-                k_tile = tl.load(
-                    k_ptr + g * sk_g + k_glob[:, None] * sk_t + d_offs[None, :] * sk_d,
-                    mask=k_valid[:, None],
-                    other=0.0,
-                ).to(tl.bfloat16)
-                v_tile = tl.load(
-                    v_ptr + g * sv_g + k_glob[:, None] * sv_t + d_offs[None, :] * sv_d,
-                    mask=k_valid[:, None],
-                    other=0.0,
-                ).to(tl.bfloat16)
+        for idx in range(0, cnt, 4):
+            p_first = tl.load(sel_p_ptr + sel_base + idx).to(tl.int32)
+            if p_first * 16 < t1_glob:
+                p_pos = idx + slot_p
+                in_cnt = p_pos < cnt
+                p_vals = tl.load(
+                    sel_p_ptr + sel_base + p_pos, mask=in_cnt, other=0
+                ).to(tl.int32)
+                k_glob = p_vals * 16 + intra
+                k_valid = in_cnt & (k_glob < k_len)
+
+                if IS_PAGED:
+                    phys = tl.load(bt_ptr + p_vals, mask=in_cnt, other=0).to(tl.int64)
+                    k_tile = tl.load(
+                        k_ptr
+                        + phys[:, None] * sk_b
+                        + g * sk_g
+                        + intra[:, None] * sk_t
+                        + d_offs[None, :] * sk_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    ).to(tl.bfloat16)
+                    v_tile = tl.load(
+                        v_ptr
+                        + phys[:, None] * sv_b
+                        + g * sv_g
+                        + intra[:, None] * sv_t
+                        + d_offs[None, :] * sv_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    ).to(tl.bfloat16)
+                else:
+                    k_tile = tl.load(
+                        k_ptr + g * sk_g + k_glob[:, None] * sk_t + d_offs[None, :] * sk_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    ).to(tl.bfloat16)
+                    v_tile = tl.load(
+                        v_ptr + g * sv_g + k_glob[:, None] * sv_t + d_offs[None, :] * sv_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    ).to(tl.bfloat16)
 
                 qk = tl.dot(q_tile, tl.trans(k_tile)).to(tl.float32) * SM_SCALE_LOG2
 
-                if ((p + 1) * 16 > t0_glob) or ((p + 1) * 16 > k_len):
+                last_pos = tl.minimum(idx + 3, cnt - 1)
+                p_last = tl.load(sel_p_ptr + sel_base + last_pos).to(tl.int32)
+                if (idx + 4 > cnt) or ((p_last + 1) * 16 > t0_glob) or ((p_last + 1) * 16 > k_len):
                     qk = tl.where(
-                        (k_glob[None, :] <= t_glob[:, None]) & (k_glob[None, :] < k_len),
+                        k_valid[None, :] & (k_glob[None, :] <= t_glob[:, None]),
                         qk,
                         float("-inf"),
                     )
@@ -255,6 +409,387 @@ if triton is not None:
             mask=row_valid,
         )
 
+    @triton.jit
+    def _triton_v3_prefill_cmp_fuse_kernel(
+        q_ptr,
+        sq_h,
+        sq_t,
+        sq_d,
+        g_ptr,
+        sg_h,
+        sg_t,
+        sg_d,
+        u_slc_ptr,
+        sus_h,
+        sus_t,
+        sus_d,
+        lse_slc_ptr,
+        sls_h,
+        sls_t,
+        k_cmp_ptr,
+        skc_g,
+        skc_n,
+        skc_d,
+        v_cmp_ptr,
+        svc_g,
+        svc_n,
+        svc_d,
+        n_rem_ptr,
+        sn_g,
+        sn_r,
+        sn_c,
+        alpha_cmp_ptr,
+        delta_lh_ptr,
+        w_psi_q_ptr,
+        w_psi_g_ptr,
+        u_out_ptr,
+        suo_h,
+        suo_t,
+        suo_d,
+        lse_cmp_out_ptr,
+        slc_h,
+        slc_t,
+        lam_cmp_out_ptr,
+        slam_h,
+        slam_t,
+        q_len,
+        q_offset,
+        qt_start,
+        q_tile_size,
+        n_cmp,
+        slc_cap_f,
+        TOKENS_PER_CTA: tl.constexpr,
+        SM_SCALE: tl.constexpr,
+    ):
+        """Fused BF16 TensorCore `Background Summary` (`cmp`) + Online-LSE merge for arbitrary `q_tile_size`."""
+        g = tl.program_id(0)
+        r = tl.program_id(1)
+        sub = tl.program_id(2)
+
+        qt_g = qt_start + r
+        t0_glob = qt_g * q_tile_size + sub * TOKENS_PER_CTA
+        t1_glob = t0_glob + TOKENS_PER_CTA
+        if (t1_glob <= q_offset) or (t0_glob >= q_offset + q_len):
+            return
+
+        BLOCK_M: tl.constexpr = TOKENS_PER_CTA * 16
+        m_offs = tl.arange(0, BLOCK_M)
+        d_offs = tl.arange(0, 128)
+        c_tile = tl.arange(0, 64)
+
+        tok_in_sub = m_offs >> 4
+        h_in_g = m_offs & 15
+        t_glob = t0_glob + tok_in_sub
+        t_loc = t_glob - q_offset
+        row_valid = (t_loc >= 0) & (t_loc < q_len)
+        hq = g * 16 + h_in_g
+
+        u_slc = tl.load(
+            u_slc_ptr + hq[:, None] * sus_h + t_loc[:, None] * sus_t + d_offs[None, :] * sus_d,
+            mask=row_valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+
+        nrem_base = g * sn_g + r * sn_r
+        q_bf16 = tl.load(
+            q_ptr + hq[:, None] * sq_h + t_loc[:, None] * sq_t + d_offs[None, :] * sq_d,
+            mask=row_valid[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        alpha_row = tl.load(alpha_cmp_ptr + hq).to(tl.float32)
+
+        m_c = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
+        l_c = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc_c = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
+        total_n_rem = 0.0
+
+        for c0 in range(0, n_cmp, 64):
+            c_idx = c0 + c_tile
+            in_c = c_idx < n_cmp
+            n_rem_64 = tl.load(
+                n_rem_ptr + nrem_base + c_idx * sn_c, mask=in_c, other=0
+            ).to(tl.int32)
+            if tl.max(n_rem_64, axis=0) > 0:
+                has_rem_c = n_rem_64 > 0
+                n_rem_f = tl.where(has_rem_c, n_rem_64.to(tl.float32), 0.0)
+                total_n_rem += tl.sum(n_rem_f, axis=0)
+
+                k_c = tl.load(
+                    k_cmp_ptr + g * skc_g + c_idx[:, None] * skc_n + d_offs[None, :] * skc_d,
+                    mask=has_rem_c[:, None],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                v_c = tl.load(
+                    v_cmp_ptr + g * svc_g + c_idx[:, None] * svc_n + d_offs[None, :] * svc_d,
+                    mask=has_rem_c[:, None],
+                    other=0.0,
+                ).to(tl.bfloat16)
+
+                raw_dots = tl.dot(q_bf16, tl.trans(k_c)).to(tl.float32) * SM_SCALE
+                log_nrem = tl.log(tl.maximum(n_rem_f, 1.0))
+                sc = tl.where(
+                    has_rem_c[None, :],
+                    alpha_row[:, None] * raw_dots + log_nrem[None, :],
+                    float("-inf"),
+                )
+
+                m_ij = tl.max(sc, axis=1)
+                m_new = tl.maximum(m_c, m_ij)
+                m_safe = tl.where(m_new > -1.0e30, m_new, 0.0)
+                a_old = tl.where(m_c > -1.0e30, tl.exp(m_c - m_safe), 0.0)
+                p_exp = tl.where(sc > -1.0e30, tl.exp(sc - m_safe[:, None]), 0.0)
+                l_c = l_c * a_old + tl.sum(p_exp, axis=1)
+                acc_c = acc_c * a_old[:, None] + tl.dot(
+                    p_exp.to(tl.bfloat16), v_c
+                ).to(tl.float32)
+                m_c = m_new
+
+        if total_n_rem <= 0.0:
+            tl.store(
+                u_out_ptr + hq[:, None] * suo_h + t_loc[:, None] * suo_t + d_offs[None, :] * suo_d,
+                u_slc.to(tl.bfloat16),
+                mask=row_valid[:, None],
+            )
+            tl.store(
+                lse_cmp_out_ptr + hq * slc_h + t_loc * slc_t,
+                tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32),
+                mask=row_valid,
+            )
+            tl.store(
+                lam_cmp_out_ptr + hq * slam_h + t_loc * slam_t,
+                tl.zeros((BLOCK_M,), dtype=tl.float32),
+                mask=row_valid,
+            )
+            return
+
+        has_rem = (total_n_rem > 0.0) & (l_c > 0.0)
+        lse_cmp = tl.where(
+            has_rem, m_c + tl.log(tl.where(has_rem, l_c, 1.0)), float("-inf")
+        )
+        inv_lc = tl.where(has_rem, 1.0 / tl.where(has_rem, l_c, 1.0), 0.0)
+        u_cmp = acc_c * inv_lc[:, None]
+
+        q_f = q_bf16.to(tl.float32)
+        g_f = tl.load(
+            g_ptr + hq[:, None] * sg_h + t_loc[:, None] * sg_t + d_offs[None, :] * sg_d,
+            mask=row_valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        lse_slc = tl.load(
+            lse_slc_ptr + hq * sls_h + t_loc * sls_t, mask=row_valid, other=0.0
+        ).to(tl.float32)
+
+        scale_rem = tl.minimum(1.0, slc_cap_f / tl.maximum(1.0, total_n_rem))
+        log_scale_rem = tl.log(tl.maximum(scale_rem, 1.0e-12))
+
+        delta_h = tl.load(delta_lh_ptr + hq).to(tl.float32)
+        w_ptrs = hq[:, None] * 128 + d_offs[None, :]
+        w_pq = tl.load(w_psi_q_ptr + w_ptrs).to(tl.float32)
+        w_pg = tl.load(w_psi_g_ptr + w_ptrs).to(tl.float32)
+        psi = delta_h + tl.sum(q_f * w_pq, axis=1) + tl.sum(g_f * w_pg, axis=1)
+        merge_logit = lse_cmp + log_scale_rem + psi - lse_slc
+        lam_cmp = tl.where(has_rem, tl.sigmoid(merge_logit), 0.0)
+        lam_slc = 1.0 - lam_cmp
+
+        u_fused = lam_slc[:, None] * u_slc + lam_cmp[:, None] * u_cmp
+        tl.store(
+            u_out_ptr + hq[:, None] * suo_h + t_loc[:, None] * suo_t + d_offs[None, :] * suo_d,
+            u_fused.to(tl.bfloat16),
+            mask=row_valid[:, None],
+        )
+        tl.store(lse_cmp_out_ptr + hq * slc_h + t_loc * slc_t, lse_cmp, mask=row_valid)
+        tl.store(lam_cmp_out_ptr + hq * slam_h + t_loc * slam_t, lam_cmp, mask=row_valid)
+
+    @triton.jit
+    def _triton_p16_sparse_decode_stage1_kernel(
+        q_ptr,
+        sq_bg,
+        sq_h,
+        sq_d,
+        k_ptr,
+        sk_bg,
+        sk_t,
+        sk_d,
+        v_ptr,
+        sv_bg,
+        sv_t,
+        sv_d,
+        sel_p_ptr,
+        sp_bg,
+        sp_k,
+        m_part_ptr,
+        l_part_ptr,
+        acc_part_ptr,
+        k_cnt,
+        seq_len,
+        pages_per_split,
+        num_splits,
+        SM_SCALE_LOG2: tl.constexpr,
+    ):
+        """Zero-gather split-K BF16 TensorCore `P=16` sparse decode stage 1 (`16Q:1KV`, `head_dim=128`)."""
+        bg = tl.program_id(0)
+        sp = tl.program_id(1)
+        p_start = sp * pages_per_split
+        p_end = tl.minimum(k_cnt, p_start + pages_per_split)
+
+        h_offs = tl.arange(0, 16)
+        d_offs = tl.arange(0, 128)
+        out_idx = bg * num_splits + sp
+        if p_start >= p_end:
+            tl.store(m_part_ptr + out_idx * 16 + h_offs, tl.full((16,), float("-inf"), dtype=tl.float32))
+            tl.store(l_part_ptr + out_idx * 16 + h_offs, tl.zeros((16,), dtype=tl.float32))
+            tl.store(
+                acc_part_ptr + (out_idx * 16 + h_offs[:, None]) * 128 + d_offs[None, :],
+                tl.zeros((16, 128), dtype=tl.float32),
+            )
+            return
+
+        q_tile = tl.load(
+            q_ptr + bg * sq_bg + h_offs[:, None] * sq_h + d_offs[None, :] * sq_d
+        ).to(tl.bfloat16)
+
+        k_offs = tl.arange(0, 64)
+        slot_p = k_offs >> 4
+        intra = k_offs & 15
+
+        m_i = tl.full((16,), float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros((16,), dtype=tl.float32)
+        acc = tl.zeros((16, 128), dtype=tl.float32)
+
+        k_base = k_ptr + bg * sk_bg
+        v_base = v_ptr + bg * sv_bg
+        sp_base = sel_p_ptr + bg * sp_bg
+
+        for idx in range(p_start, p_end, 4):
+            p_pos = idx + slot_p
+            in_end = p_pos < p_end
+            p_vals = tl.load(sp_base + p_pos * sp_k, mask=in_end, other=0).to(tl.int32)
+            k_glob = p_vals * 16 + intra
+            k_valid = in_end & (k_glob < seq_len)
+
+            k_tile = tl.load(
+                k_base + k_glob[:, None] * sk_t + d_offs[None, :] * sk_d,
+                mask=k_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            v_tile = tl.load(
+                v_base + k_glob[:, None] * sv_t + d_offs[None, :] * sv_d,
+                mask=k_valid[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+
+            qk = tl.dot(q_tile, tl.trans(k_tile)).to(tl.float32) * SM_SCALE_LOG2
+            qk = tl.where(k_valid[None, :], qk, float("-inf"))
+
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            m_safe = tl.where(m_new > -1.0e30, m_new, 0.0)
+            alpha = tl.where(m_i > -1.0e30, tl.math.exp2(m_i - m_safe), 0.0)
+            p_exp = tl.where(qk > -1.0e30, tl.math.exp2(qk - m_safe[:, None]), 0.0)
+
+            l_i = l_i * alpha + tl.sum(p_exp, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p_exp.to(tl.bfloat16), v_tile).to(tl.float32)
+            m_i = m_new
+
+        tl.store(m_part_ptr + out_idx * 16 + h_offs, m_i)
+        tl.store(l_part_ptr + out_idx * 16 + h_offs, l_i)
+        tl.store(
+            acc_part_ptr + (out_idx * 16 + h_offs[:, None]) * 128 + d_offs[None, :],
+            acc,
+        )
+
+
+def _run_triton_score_prefill_tiles_p16(
+    q_idx_bgrtd: torch.Tensor,
+    k_sub4_bgud: torch.Tensor,
+    head_w_bgrt: torch.Tensor | None,
+    *,
+    seq_len: int,
+    q_offset: int,
+    q_tile_size: int,
+) -> tuple[torch.Tensor, int]:
+    """Launch fused Triton `4x4 -> P=16` tile-max indexer scorer (`q_tile_size % 16 == 0`)."""
+    assert triton is not None
+    bsz, h_kv, h_r, q_len, dim = q_idx_bgrtd.shape
+    u_len = int(k_sub4_bgud.shape[2])
+    device = q_idx_bgrtd.device
+    tile_sz = int(q_tile_size)
+    q_off = int(q_offset)
+    num_pages = (int(seq_len) + 15) // 16
+
+    qt_start = q_off // tile_sz
+    qt_end = (q_off + q_len + tile_sz - 1) // tile_sz
+    num_tiles = max(1, qt_end - qt_start)
+
+    if q_len == 0 or num_pages == 0 or u_len == 0:
+        return (
+            torch.full(
+                (bsz, h_kv, num_tiles, num_pages),
+                float("-inf"),
+                dtype=torch.float32,
+                device=device,
+            ),
+            qt_start,
+        )
+
+    sub_ratio = tile_sz // 16
+    qt16_start = qt_start * sub_ratio
+    num_tiles16 = num_tiles * sub_ratio
+
+    q_4d = q_idx_bgrtd.float().contiguous().view(bsz * h_kv, h_r, q_len, dim)
+    k_3d = k_sub4_bgud.float().contiguous().view(bsz * h_kv, u_len, dim)
+    has_hw = head_w_bgrt is not None
+    if has_hw:
+        assert head_w_bgrt is not None
+        w_3d = head_w_bgrt.float().contiguous().view(bsz * h_kv, h_r, q_len)
+    else:
+        w_3d = q_4d[:, :, :, 0]
+
+    tile_scores16 = torch.full(
+        (bsz * h_kv, num_tiles16, num_pages),
+        float("-inf"),
+        dtype=torch.float32,
+        device=device,
+    )
+    p_per_cta = 256 if num_tiles16 < 64 else 1024
+    n_p_chunks = triton.cdiv(num_pages, p_per_cta)
+    _triton_score_prefill_tiles_p16_kernel[(bsz * h_kv, num_tiles16, n_p_chunks)](
+        q_4d,
+        q_4d.stride(0),
+        q_4d.stride(1),
+        q_4d.stride(2),
+        q_4d.stride(3),
+        k_3d,
+        k_3d.stride(0),
+        k_3d.stride(1),
+        k_3d.stride(2),
+        w_3d,
+        w_3d.stride(0),
+        w_3d.stride(1),
+        w_3d.stride(2),
+        tile_scores16,
+        tile_scores16.stride(0),
+        tile_scores16.stride(1),
+        tile_scores16.stride(2),
+        q_len,
+        u_len,
+        num_pages,
+        q_off,
+        qt16_start,
+        p_per_cta,
+        H_R=h_r,
+        HAS_HEAD_W=has_hw,
+        SM_SCALE=float(dim**-0.5),
+        num_warps=4,
+        num_stages=2,
+    )
+    if sub_ratio == 1:
+        return tile_scores16.view(bsz, h_kv, num_tiles, num_pages), qt_start
+    return (
+        tile_scores16.view(bsz, h_kv, num_tiles, sub_ratio, num_pages).amax(dim=3),
+        qt_start,
+    )
+
 
 def _run_triton_p16_block_sparse_prefill(
     q_tilde_bhsd: torch.Tensor,
@@ -266,11 +801,24 @@ def _run_triton_p16_block_sparse_prefill(
     qt_start: int,
     q_offset: int,
     sm_scale: float,
+    max_sel_pages: int | None = None,
+    req_blocks: torch.Tensor | None = None,
+    seq_len: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch exact BF16 TensorCore Triton `P=16` block-sparse Flash-Prefill (`GQA 16:1, head_dim=128`)."""
+    """Launch exact BF16 TensorCore Triton `P=16` block-sparse Flash-Prefill (`GQA 16:1, head_dim=128`).
+
+    Supports BOTH contiguous `[B, H_k, k_len, 128]` (`req_blocks=None`) and scrambled vLLM paged
+    `[num_blocks, H_k, 16, 128]` (`req_blocks` provided, `B=1`) layouts with zero host syncs.
+    """
     assert triton is not None
     bsz, h_q, q_len, dim = q_tilde_bhsd.shape
-    _, h_kv, k_len, _ = k_tilde_bhsd.shape
+    is_paged = req_blocks is not None
+    if is_paged:
+        h_kv = int(k_tilde_bhsd.shape[1])
+        k_len = int(seq_len) if seq_len is not None else int(tile_page_mask_2kv.shape[3]) * 16
+    else:
+        h_kv = int(k_tilde_bhsd.shape[1])
+        k_len = int(k_tilde_bhsd.shape[2])
     num_tiles = int(tile_page_mask_2kv.shape[2])
     num_pages = int(tile_page_mask_2kv.shape[3])
     device = q_tilde_bhsd.device
@@ -281,13 +829,21 @@ def _run_triton_p16_block_sparse_prefill(
     u_out = torch.empty((bsz, h_q, q_len, dim), dtype=torch.bfloat16, device=device)
     lse_out = torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
 
-    tokens_per_cta = 4
+    tokens_per_cta = 8 if int(q_tile_size) >= 8 else 4
     n_sub = max(1, (int(q_tile_size) + tokens_per_cta - 1) // tokens_per_cta)
     sm_scale_log2 = float(sm_scale) * _LOG2E
+    bt_arg = (
+        req_blocks.contiguous()
+        if req_blocks is not None
+        else torch.empty((1,), dtype=torch.int32, device=device)
+    )
 
     for b in range(bsz):
         mask_b = tile_page_mask_2kv[b].to(torch.uint8).contiguous()  # [H_k, num_tiles, num_pages]
-        max_sel_p = max(1, int(mask_b.sum(dim=-1).max().item()))
+        if max_sel_pages is not None and int(max_sel_pages) > 0:
+            max_sel_p = max(1, min(num_pages, int(max_sel_pages)))
+        else:
+            max_sel_p = max(1, int(mask_b.sum(dim=-1).max().item()))
         sel_p = torch.empty((h_kv, num_tiles, max_sel_p), dtype=torch.int32, device=device)
         sel_cnt = torch.empty((h_kv, num_tiles), dtype=torch.int32, device=device)
         _triton_compact_p16_mask_kernel[(h_kv, num_tiles)](
@@ -301,25 +857,38 @@ def _run_triton_p16_block_sparse_prefill(
             num_pages,
             max_sel_p,
             BLOCK_P=256,
+            num_warps=4,
         )
         qb = q_bf16[b]
-        kb = k_bf16[b]
-        vb = v_bf16[b]
         ub = u_out[b]
         lb = lse_out[b]
+        if is_paged:
+            kb = k_bf16
+            vb = v_bf16
+            sk_b, sk_g, sk_t, sk_d = kb.stride(0), kb.stride(1), kb.stride(2), kb.stride(3)
+            sv_b, sv_g, sv_t, sv_d = vb.stride(0), vb.stride(1), vb.stride(2), vb.stride(3)
+        else:
+            kb = k_bf16[b]
+            vb = v_bf16[b]
+            sk_b, sk_g, sk_t, sk_d = 0, kb.stride(0), kb.stride(1), kb.stride(2)
+            sv_b, sv_g, sv_t, sv_d = 0, vb.stride(0), vb.stride(1), vb.stride(2)
+
         _triton_p16_block_sparse_prefill_kernel[(h_kv, num_tiles, n_sub)](
             qb,
             qb.stride(0),
             qb.stride(1),
             qb.stride(2),
             kb,
-            kb.stride(0),
-            kb.stride(1),
-            kb.stride(2),
+            sk_b,
+            sk_g,
+            sk_t,
+            sk_d,
             vb,
-            vb.stride(0),
-            vb.stride(1),
-            vb.stride(2),
+            sv_b,
+            sv_g,
+            sv_t,
+            sv_d,
+            bt_arg,
             sel_p,
             sel_cnt,
             ub,
@@ -339,11 +908,155 @@ def _run_triton_p16_block_sparse_prefill(
             TOKENS_PER_CTA=tokens_per_cta,
             SM_SCALE_LOG2=sm_scale_log2,
             LN2=_LN2,
-            num_warps=4,
+            IS_PAGED=is_paged,
+            num_warps=8 if tokens_per_cta == 8 else 4,
             num_stages=2,
         )
 
     return u_out.to(q_tilde_bhsd.dtype), lse_out
+
+
+def _run_triton_v3_prefill_cmp_fuse(
+    *,
+    q_tilde_bhsd: torch.Tensor,
+    gate_bhsd: torch.Tensor,
+    u_slc_bhsd: torch.Tensor,
+    lse_slc_bhs: torch.Tensor,
+    k_cmp_bgnd: torch.Tensor,
+    v_cmp_bgnd: torch.Tensor,
+    n_rem_tile_bgmn: torch.Tensor,
+    fusion: HNSARBranchFusion,
+    q_tile_size: int,
+    qt_start: int,
+    q_offset: int,
+    slc_budget_tokens: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Launch fused Triton `Background Summary` (`cmp`) + Online-LSE merge for `HNSARv3Core`."""
+    assert triton is not None
+    bsz, h_q, q_len, dim = q_tilde_bhsd.shape
+    h_kv = int(k_cmp_bgnd.shape[1])
+    n_cmp = int(k_cmp_bgnd.shape[2])
+    num_tiles = int(n_rem_tile_bgmn.shape[2])
+    device = q_tilde_bhsd.device
+
+    q_bf16 = q_tilde_bhsd.to(torch.bfloat16).contiguous()
+    g_bf16 = gate_bhsd.to(torch.bfloat16).contiguous()
+    u_bf16 = u_slc_bhsd.to(torch.bfloat16).contiguous()
+    lse_f32 = lse_slc_bhs.float().contiguous()
+    kc_bf16 = k_cmp_bgnd.to(torch.bfloat16).contiguous()
+    vc_bf16 = v_cmp_bgnd.to(torch.bfloat16).contiguous()
+    nrem_i32 = n_rem_tile_bgmn.to(torch.int32).contiguous()
+
+    alpha_f = fusion.alpha_cmp.float().contiguous()
+    delta_f = fusion.delta_lh.float().contiguous()
+    w_psi_f = fusion.w_psi.float()
+    w_psi_q = w_psi_f[:, :dim].contiguous()
+    w_psi_g = w_psi_f[:, dim:].contiguous()
+
+    u_out = torch.empty((bsz, h_q, q_len, dim), dtype=torch.bfloat16, device=device)
+    lse_cmp_out = torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
+    lam_cmp_out = torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
+
+    tokens_per_cta = 8 if int(q_tile_size) >= 8 else 4
+    n_sub = max(1, (int(q_tile_size) + tokens_per_cta - 1) // tokens_per_cta)
+    sm_scale = float(dim**-0.5)
+
+    for b in range(bsz):
+        qb, gb, ub, lb = q_bf16[b], g_bf16[b], u_bf16[b], lse_f32[b]
+        kcb, vcb, nrb = kc_bf16[b], vc_bf16[b], nrem_i32[b]
+        uob, lcb, lmb = u_out[b], lse_cmp_out[b], lam_cmp_out[b]
+        _triton_v3_prefill_cmp_fuse_kernel[(h_kv, num_tiles, n_sub)](
+            qb, qb.stride(0), qb.stride(1), qb.stride(2),
+            gb, gb.stride(0), gb.stride(1), gb.stride(2),
+            ub, ub.stride(0), ub.stride(1), ub.stride(2),
+            lb, lb.stride(0), lb.stride(1),
+            kcb, kcb.stride(0), kcb.stride(1), kcb.stride(2),
+            vcb, vcb.stride(0), vcb.stride(1), vcb.stride(2),
+            nrb, nrb.stride(0), nrb.stride(1), nrb.stride(2),
+            alpha_f,
+            delta_f,
+            w_psi_q,
+            w_psi_g,
+            uob, uob.stride(0), uob.stride(1), uob.stride(2),
+            lcb, lcb.stride(0), lcb.stride(1),
+            lmb, lmb.stride(0), lmb.stride(1),
+            q_len,
+            int(q_offset),
+            int(qt_start),
+            int(q_tile_size),
+            n_cmp,
+            float(slc_budget_tokens),
+            TOKENS_PER_CTA=tokens_per_cta,
+            SM_SCALE=sm_scale,
+            num_warps=4,
+            num_stages=2,
+        )
+
+    lam_slc_out = 1.0 - lam_cmp_out
+    return u_out.to(q_tilde_bhsd.dtype), lse_cmp_out, lam_cmp_out, lam_slc_out
+
+
+def _run_triton_p16_sparse_decode(
+    q_tilde_bhd: torch.Tensor,
+    k_full_bhsd: torch.Tensor,
+    v_full_bhsd: torch.Tensor,
+    sel_pages_bgk: torch.Tensor,
+    *,
+    seq_len: int,
+    sm_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch zero-gather split-K Triton `P=16` sparse decode (`16Q:1KV`, `head_dim=128`)."""
+    assert triton is not None
+    bsz, h_q, dim = q_tilde_bhd.shape
+    h_kv = int(k_full_bhsd.shape[1])
+    k_cnt = int(sel_pages_bgk.shape[-1])
+    device = q_tilde_bhd.device
+
+    q_bg = q_tilde_bhd.to(torch.bfloat16).contiguous().view(bsz * h_kv, 16, dim)
+    k_bg = k_full_bhsd.to(torch.bfloat16).contiguous().view(bsz * h_kv, k_full_bhsd.shape[2], dim)
+    v_bg = v_full_bhsd.to(torch.bfloat16).contiguous().view(bsz * h_kv, v_full_bhsd.shape[2], dim)
+    sp_bg = sel_pages_bgk.to(torch.int32).contiguous().view(bsz * h_kv, k_cnt)
+
+    target_splits = 32 if k_cnt >= 128 else (16 if k_cnt >= 64 else (4 if k_cnt >= 16 else 1))
+    pages_per_split = max(4, ((k_cnt + target_splits - 1) // target_splits + 3) // 4 * 4)
+    num_splits = max(1, (k_cnt + pages_per_split - 1) // pages_per_split)
+
+    m_part = torch.empty((bsz * h_kv, num_splits, 16), dtype=torch.float32, device=device)
+    l_part = torch.empty((bsz * h_kv, num_splits, 16), dtype=torch.float32, device=device)
+    acc_part = torch.empty((bsz * h_kv, num_splits, 16, dim), dtype=torch.float32, device=device)
+
+    _triton_p16_sparse_decode_stage1_kernel[(bsz * h_kv, num_splits)](
+        q_bg, q_bg.stride(0), q_bg.stride(1), q_bg.stride(2),
+        k_bg, k_bg.stride(0), k_bg.stride(1), k_bg.stride(2),
+        v_bg, v_bg.stride(0), v_bg.stride(1), v_bg.stride(2),
+        sp_bg, sp_bg.stride(0), sp_bg.stride(1),
+        m_part,
+        l_part,
+        acc_part,
+        k_cnt,
+        int(seq_len),
+        pages_per_split,
+        num_splits,
+        SM_SCALE_LOG2=float(sm_scale) * _LOG2E,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    m_max = m_part.amax(dim=1, keepdim=True)  # [B*H_k, 1, 16]
+    m_safe = torch.where(m_max > -1.0e30, m_max, torch.zeros_like(m_max))
+    valid_sp = l_part > 0.0
+    w = torch.where(valid_sp, torch.exp2(m_part - m_safe), torch.zeros_like(l_part))
+    l_tot = (l_part * w).sum(dim=1)  # [B*H_k, 16]
+    has_val = l_tot > 0.0
+    inv_l = torch.where(has_val, 1.0 / torch.where(has_val, l_tot, torch.ones_like(l_tot)), torch.zeros_like(l_tot))
+    acc_safe = torch.where(valid_sp.unsqueeze(-1), acc_part, torch.zeros_like(acc_part))
+    u_out = ((acc_safe * w.unsqueeze(-1)).sum(dim=1) * inv_l.unsqueeze(-1)).view(bsz, h_q, dim)
+    lse_nat = torch.where(
+        has_val,
+        (m_max.squeeze(1) + torch.log2(torch.where(has_val, l_tot, torch.ones_like(l_tot)))) * _LN2,
+        torch.full_like(l_tot, float("-inf")),
+    ).view(bsz, h_q)
+    return u_out.to(q_tilde_bhd.dtype), lse_nat
 
 
 def _compute_file_sha256(path: Path) -> str:
@@ -470,6 +1183,24 @@ class HNSARv3Config:
     @property
     def indexer_sm_scale(self) -> float:
         return self.indexer_head_dim**-0.5
+
+    @property
+    def background_summary(self) -> bool:
+        """Public alias for ``enable_cmp`` (Background Summary ON/OFF)."""
+        return self.enable_cmp
+
+    @background_summary.setter
+    def background_summary(self, value: bool) -> None:
+        self.enable_cmp = bool(value)
+
+    @property
+    def index_cache_mode(self) -> SummaryKVMode:
+        """Public alias for ``summary_kv_mode`` (4-Bit Index Cache precision)."""
+        return self.summary_kv_mode
+
+    @index_cache_mode.setter
+    def index_cache_mode(self, value: str) -> None:
+        self.summary_kv_mode = normalize_summary_kv_mode(value)
 
 
 def expected_indexer_params_per_layer(
@@ -996,6 +1727,24 @@ class DecoupledNoPEPageIndexer(nn.Module):
         if q_len == 0 or num_pages == 0:
             return tile_scores, qt_start
 
+        if (
+            triton is not None
+            and device.type == "cuda"
+            and not torch.is_grad_enabled()
+            and self.head_dim == 128
+            and (tile_sz % 16 == 0)
+            and self.num_q_heads_per_kv in (2, 4)
+        ):
+            q_idx, head_w = self.project_queries(h_q)
+            return _run_triton_score_prefill_tiles_p16(
+                q_idx_bgrtd=q_idx,
+                k_sub4_bgud=k_sub4_bgud,
+                head_w_bgrt=head_w,
+                seq_len=seq_len,
+                q_offset=q_off,
+                q_tile_size=tile_sz,
+            )
+
         page_end_tok = (
             torch.arange(1, num_pages + 1, device=device, dtype=torch.long) * 16
         ).view(1, 1, 1, num_pages)
@@ -1114,9 +1863,14 @@ def build_prefill_tile_page16_mask(
     dense_rows: list[int] = []
     take_all_rows: list[int] = []
     rows_by_k: dict[int, list[int]] = {}
+    q_end_tok = int(q_offset) + int(q_len) - 1
+    tile_sz_i = int(q_tile_size)
 
+    # Pure CPU integer loop — ZERO GPU-CPU `.item()` synchronizations!
     for r in range(num_tiles):
-        t_last = min(seq_len - 1, int(tile_last_tok[r].item()))
+        qt_g = int(qt_start) + r
+        t_first = max(int(q_offset), qt_g * tile_sz_i)
+        t_last = min(int(seq_len) - 1, q_end_tok, (qt_g + 1) * tile_sz_i - 1)
         prefix_len = t_last + 1
         row_plan = compute_hnsar_v3_budget_plan(
             seq_len=prefix_len,
@@ -1129,8 +1883,8 @@ def build_prefill_tile_page16_mask(
         if row_plan.is_dense_passthrough:
             dense_rows.append(r)
             continue
-        t_first_p = int(tile_first_page[r, 0].item())
-        t_last_p = int(tile_last_page[r, 0].item())
+        t_first_p = t_first // 16
+        t_last_p = t_last // 16
         t_tail_start = min(t_first_p, max(0, t_last_p + 1 - tail_p))
         max_completed_p = t_last // 16  # page p completed iff (p+1)*16 <= t_last -> p < t_last // 16
         avail_upper = min(num_pages, t_tail_start, max_completed_p)
@@ -1146,19 +1900,32 @@ def build_prefill_tile_page16_mask(
             rows_by_k.setdefault(k_take, []).append(r)
 
     if dense_rows:
-        d_t = torch.tensor(dense_rows, device=device, dtype=torch.long)
-        mask_out[:, :, d_t, :] = causal_2d[d_t].view(1, 1, -1, num_pages)
+        if dense_rows[-1] - dense_rows[0] + 1 == len(dense_rows):
+            r0, r1 = dense_rows[0], dense_rows[-1] + 1
+            mask_out[:, :, r0:r1, :] = causal_2d[r0:r1].view(1, 1, -1, num_pages)
+        else:
+            d_t = torch.tensor(dense_rows, device=device, dtype=torch.long)
+            mask_out[:, :, d_t, :] = causal_2d[d_t].view(1, 1, -1, num_pages)
     if take_all_rows:
-        ta_t = torch.tensor(take_all_rows, device=device, dtype=torch.long)
-        mask_out[:, :, ta_t, :] = mask_out[:, :, ta_t, :] | cand_2d[ta_t].view(
-            1, 1, -1, num_pages
-        )
+        if take_all_rows[-1] - take_all_rows[0] + 1 == len(take_all_rows):
+            r0, r1 = take_all_rows[0], take_all_rows[-1] + 1
+            mask_out[:, :, r0:r1, :] |= cand_2d[r0:r1].view(1, 1, -1, num_pages)
+        else:
+            ta_t = torch.tensor(take_all_rows, device=device, dtype=torch.long)
+            mask_out[:, :, ta_t, :] = mask_out[:, :, ta_t, :] | cand_2d[ta_t].view(
+                1, 1, -1, num_pages
+            )
     for k_take, r_list in rows_by_k.items():
-        r_t = torch.tensor(r_list, device=device, dtype=torch.long)
-        topk_idx = torch.topk(masked_scores[:, :, r_t, :], k=k_take, dim=-1).indices
-        sub = mask_out[:, :, r_t, :]
-        sub.scatter_(-1, topk_idx, True)
-        mask_out[:, :, r_t, :] = sub
+        if r_list[-1] - r_list[0] + 1 == len(r_list):
+            r0, r1 = r_list[0], r_list[-1] + 1
+            topk_idx = torch.topk(masked_scores[:, :, r0:r1, :], k=k_take, dim=-1).indices
+            mask_out[:, :, r0:r1, :].scatter_(-1, topk_idx, True)
+        else:
+            r_t = torch.tensor(r_list, device=device, dtype=torch.long)
+            topk_idx = torch.topk(masked_scores[:, :, r_t, :], k=k_take, dim=-1).indices
+            sub = mask_out[:, :, r_t, :]
+            sub.scatter_(-1, topk_idx, True)
+            mask_out[:, :, r_t, :] = sub
 
     return mask_out
 
@@ -1804,8 +2571,11 @@ class HNSARv3Core(nn.Module):
         self.config.enable_cmp = flag
 
     def set_summary_kv_mode(self, mode: SummaryKVMode) -> None:
-        """Toggle ``summary_kv_mode`` (`bfloat16 | fp8_e4m3 | nvfp4`) in-place."""
+        """Toggle ``summary_kv_mode`` (`bfloat16 | fp8_e4m3 | nvfp4 | q4_0`, or `bf16 | fp8 | fp4 | int4`)."""
         self.config.summary_kv_mode = normalize_summary_kv_mode(mode)
+
+    set_background_summary = set_enable_cmp
+    set_index_cache_mode = set_summary_kv_mode
 
     def _execute_prefill_slc_p16(
         self,
@@ -1818,6 +2588,7 @@ class HNSARv3Core(nn.Module):
         qt_start: int,
         q_offset: int,
         backend: HNSARv3PrefillBackend,
+        max_sel_pages: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Execute causal tile-coalesced ``P=16`` block-sparse ``slc`` attention."""
         bsz, h_q, q_len, dim = q_tilde_bhsd.shape
@@ -1845,6 +2616,7 @@ class HNSARv3Core(nn.Module):
                 qt_start=int(qt_start),
                 q_offset=int(q_offset),
                 sm_scale=self.config.sm_scale,
+                max_sel_pages=max_sel_pages,
             )
 
         use_flex = (
@@ -2109,6 +2881,18 @@ class HNSARv3Core(nn.Module):
         )
 
         # 3. Execute causal tile-coalesced P=16 block-sparse `slc` attention:
+        # Early tiles inside a chunk have smaller seq_len (and thus smaller `cmp` reservation or
+        # dense passthrough up to `effective_budget`), so bound `max_sel_pages` by `effective_budget`!
+        max_sel_bound = (
+            None
+            if plan.is_dense_passthrough
+            else min(
+                int(tile_page_mask.shape[-1]),
+                max(plan.total_slc_pages16, (plan.effective_budget + 15) // 16)
+                + ((tile_sz + 15) // 16)
+                + 2,
+            )
+        )
         u_slc, lse_slc = self._execute_prefill_slc_p16(
             q_tilde_bhsd=q_tilde_bhsd,
             k_tilde_bhsd=k_tilde_bhsd,
@@ -2118,6 +2902,7 @@ class HNSARv3Core(nn.Module):
             qt_start=qt_start,
             q_offset=q_off,
             backend=active_backend,
+            max_sel_pages=max_sel_bound,
         )
 
         num_pages = int(tile_page_mask.shape[-1])
@@ -2187,6 +2972,48 @@ class HNSARv3Core(nn.Module):
             base_cmp_block_size=self.config.base_cmp_block_size,
         )
         slc_cap_prefill = float(max(1, plan.anchor_tokens + plan.slc_dyn_tokens))
+        use_triton_cmp = (
+            active_backend in ("triton", "auto")
+            and triton is not None
+            and device.type == "cuda"
+            and not torch.is_grad_enabled()
+            and self.config.head_dim == 128
+            and self.config.gqa_group_size == 16
+            and self.fusion.fusion_mode == "online_lse"
+        )
+        cmp_active_last = (n_rem_tile[:, :, -1, :] > 0).sum(dim=-1, dtype=torch.int32)
+        total_active_last = slc_tok_last + cmp_active_last
+        if use_triton_cmp:
+            u_fused, lse_cmp, lam_cmp, lam_slc = _run_triton_v3_prefill_cmp_fuse(
+                q_tilde_bhsd=q_tilde_bhsd,
+                gate_bhsd=gate_bhsd,
+                u_slc_bhsd=u_slc,
+                lse_slc_bhs=lse_slc,
+                k_cmp_bgnd=k_cmp,
+                v_cmp_bgnd=v_cmp,
+                n_rem_tile_bgmn=n_rem_tile,
+                fusion=self.fusion,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                q_offset=q_off,
+                slc_budget_tokens=slc_cap_prefill,
+            )
+            return HNSARv3ForwardResult(
+                u_fused=u_fused,
+                u_slc=u_slc,
+                u_cmp=torch.empty((0,), dtype=u_fused.dtype, device=device),
+                lse_slc=lse_slc,
+                lse_cmp=lse_cmp,
+                lambda_cmp=lam_cmp,
+                lambda_slc=lam_slc,
+                n_rem=n_rem_tile,
+                budget_plan=plan,
+                selected_pages_mask=tile_page_mask,
+                slc_active_tokens_per_kv=slc_tok_last,
+                cmp_active_blocks_per_kv=cmp_active_last,
+                total_active_tokens_per_kv=total_active_last,
+            )
+
         fusion_res = self.fusion.forward_prefill(
             q_tilde_bhsd=q_tilde_bhsd,
             gate_bhsd=gate_bhsd,
@@ -2203,8 +3030,6 @@ class HNSARv3Core(nn.Module):
             qb_start=qt_start,
             slc_budget_tokens=slc_cap_prefill,
         )
-        cmp_active_last = (n_rem_tile[:, :, -1, :] > 0).sum(dim=-1, dtype=torch.int32)
-        total_active_last = slc_tok_last + cmp_active_last
         return HNSARv3ForwardResult(
             u_fused=fusion_res.u_fused,
             u_slc=u_slc,
@@ -2328,19 +3153,47 @@ class HNSARv3Core(nn.Module):
 
         # Attend strictly over selected P=16 pages (handling partial final page cleanly):
         if plan.is_dense_passthrough and k_full_bhsd is not None and v_full_bhsd is not None:
-            q_grp = q_tilde_bhd.float().view(bsz, h_kv, grp, self.config.head_dim)
-            logits = (
-                torch.einsum("bghd,bgkd->bghk", q_grp, k_full_bhsd.float())
-                * self.config.sm_scale
+            if device.type == "cuda" and self.config.prefill_backend != "reference":
+                u_bshd = compat_flash_attn_func(
+                    q_tilde_bhd.unsqueeze(1).to(torch.bfloat16),
+                    k_full_bhsd.transpose(1, 2).to(torch.bfloat16),
+                    v_full_bhsd.transpose(1, 2).to(torch.bfloat16),
+                    causal=False,
+                    softmax_scale=self.config.sm_scale,
+                )
+                u_slc = u_bshd.squeeze(1).to(q_tilde_bhd.dtype)
+                lse_slc = torch.zeros((bsz, self.config.num_qo_heads), dtype=torch.float32, device=device)
+            else:
+                q_grp = q_tilde_bhd.float().view(bsz, h_kv, grp, self.config.head_dim)
+                logits = (
+                    torch.einsum("bghd,bgkd->bghk", q_grp, k_full_bhsd.float())
+                    * self.config.sm_scale
+                )
+                lse_grp = torch.logsumexp(logits, dim=-1)
+                probs = torch.exp(logits - lse_grp.unsqueeze(-1))
+                u_slc = (
+                    torch.einsum("bghk,bgkd->bghd", probs, v_full_bhsd.float())
+                    .reshape(bsz, self.config.num_qo_heads, self.config.head_dim)
+                    .to(q_tilde_bhd.dtype)
+                )
+                lse_slc = lse_grp.reshape(bsz, self.config.num_qo_heads)
+        elif (
+            k_full_bhsd is not None
+            and v_full_bhsd is not None
+            and triton is not None
+            and device.type == "cuda"
+            and self.config.prefill_backend in ("triton", "auto")
+            and self.config.head_dim == 128
+            and grp == 16
+        ):
+            u_slc, lse_slc = _run_triton_p16_sparse_decode(
+                q_tilde_bhd=q_tilde_bhd,
+                k_full_bhsd=k_full_bhsd,
+                v_full_bhsd=v_full_bhsd,
+                sel_pages_bgk=sel_pages,
+                seq_len=seq_len,
+                sm_scale=self.config.sm_scale,
             )
-            lse_grp = torch.logsumexp(logits, dim=-1)
-            probs = torch.exp(logits - lse_grp.unsqueeze(-1))
-            u_slc = (
-                torch.einsum("bghk,bgkd->bghd", probs, v_full_bhsd.float())
-                .reshape(bsz, self.config.num_qo_heads, self.config.head_dim)
-                .to(q_tilde_bhd.dtype)
-            )
-            lse_slc = lse_grp.reshape(bsz, self.config.num_qo_heads)
         else:
             k_sel, v_sel = kv_session.gather_selected_pages_kv(
                 sel_pages,
@@ -2520,18 +3373,19 @@ class HNSARv3GlobalAttention(nn.Module):
             and self._kv_session.batch_size == batch_size
             and self._kv_session.device == device
             and self._kv_session.summary_kv_mode == summary_kv_mode
-            and (not enable_cmp or self._kv_session.enable_cmp)
+            and self._kv_session.enable_cmp == bool(enable_cmp)
         ):
             if self._kv_session.max_seq_len < required_seq_len:
                 self._kv_session.grow_to(target_max)
             return self._kv_session
 
+        self._active_session_token = -1
         self._kv_session = HNSARv3KVSession(
             batch_size=batch_size,
             max_seq_len=target_max,
             kv_mode=self.config.kv_mode,
             summary_kv_mode=summary_kv_mode,
-            enable_cmp=bool(enable_cmp or self.config.include_cmp_modules),
+            enable_cmp=bool(enable_cmp),
             store_kv=False,  # DynamicCache owns contiguous K/V — zero duplicate KV HBM!
             num_qo_heads=self.config.num_qo_heads,
             num_kv_heads=self.config.num_kv_heads,
@@ -3015,3 +3869,21 @@ def load_hnsar_v3_checkpoint(
         "num_parameters": sum(int(t.numel()) for t in raw_tensors.values()),
     }
     return cores, payload
+
+
+# ==============================================================================
+# Clean Public `NoPE-Indexer` Aliases (100% Backward-Compatible with HNSARv3*)
+# ==============================================================================
+
+NoPEIndexerPrefillBackend = HNSARv3PrefillBackend
+NoPEIndexerConfig = HNSARv3Config
+NoPEIndexerBudgetPlan = HNSARv3BudgetPlan
+NoPEIndexerCore = HNSARv3Core
+NoPEIndexerForwardResult = HNSARv3ForwardResult
+NoPEIndexerGlobalAttention = HNSARv3GlobalAttention
+NoPEIndexerKVSession = HNSARv3KVSession
+NoPEPageIndexer = DecoupledNoPEPageIndexer
+build_13_layer_nope_indexer_cores = build_13_layer_hnsar_v3_cores
+compute_nope_indexer_budget_plan = compute_hnsar_v3_budget_plan
+load_nope_indexer_checkpoint = load_hnsar_v3_checkpoint
+save_nope_indexer_checkpoint = save_hnsar_v3_checkpoint

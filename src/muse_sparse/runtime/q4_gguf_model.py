@@ -1526,11 +1526,16 @@ def attach_phase3_indexer_to_model(
     budget_cap: int = 8192,
     q_tile_size: int = 16,
     prefill_backend: str | None = None,
+    background_summary: bool | None = None,
+    index_cache_mode: str | None = None,
 ) -> tuple[dict[int, HNSARv3GlobalAttention], dict[str, Any]]:
-    """Attach the 13-layer Phase-3 Pure-NoPE Indexer cleanly onto NVFP4, GGUF Q4, or BF16 models."""
+    """Attach the 13-layer NoPE-Indexer cleanly onto NVFP4, GGUF Q4, or BF16 models."""
     model.restore_global_nope_attention()
     dev = model.device
-    sm = normalize_summary_kv_mode(summary_kv_mode)
+    eff_cmp = bool(enable_cmp) if background_summary is None else bool(background_summary)
+    sm = normalize_summary_kv_mode(
+        summary_kv_mode if index_cache_mode is None else index_cache_mode
+    )
     backend = (
         ("auto" if dev.type == "cuda" else "reference")
         if prefill_backend is None
@@ -1540,7 +1545,7 @@ def attach_phase3_indexer_to_model(
         checkpoint_path,
         config_overrides={
             "budget_cap": int(budget_cap),
-            "enable_cmp": bool(enable_cmp),
+            "enable_cmp": eff_cmp,
             "summary_kv_mode": sm,
             "q_tile_size": int(q_tile_size),
             "prefill_backend": backend,
@@ -1573,17 +1578,21 @@ def set_phase3_indexer_runtime_params(
     budget_cap: int | None = None,
     enable_cmp: bool | None = None,
     summary_kv_mode: str | None = None,
+    background_summary: bool | None = None,
+    index_cache_mode: str | None = None,
 ) -> None:
-    """Toggle budget, ``cmp=ON/OFF``, and ``summary_kv_mode`` in-place with zero weight reload."""
+    """Toggle budget, Background Summary ON/OFF, and 4-Bit Index Cache mode in-place."""
+    eff_cmp = enable_cmp if background_summary is None else bool(background_summary)
+    eff_sm = summary_kv_mode if index_cache_mode is None else index_cache_mode
     for mod in installed.values():
         if budget_cap is not None:
             mod.config.budget_cap = int(budget_cap)
             mod.hnsar_v3.config.budget_cap = int(budget_cap)
-        if enable_cmp is not None:
-            mod.hnsar_v3.set_enable_cmp(bool(enable_cmp))
-            mod.config.enable_cmp = bool(enable_cmp)
-        if summary_kv_mode is not None:
-            sm = normalize_summary_kv_mode(summary_kv_mode)
+        if eff_cmp is not None:
+            mod.hnsar_v3.set_enable_cmp(bool(eff_cmp))
+            mod.config.enable_cmp = bool(eff_cmp)
+        if eff_sm is not None:
+            sm = normalize_summary_kv_mode(eff_sm)
             mod.hnsar_v3.set_summary_kv_mode(sm)
             mod.config.summary_kv_mode = sm
 
@@ -1597,3 +1606,9 @@ def release_phase3_indexer_caches(model: Any) -> None:
             attn.release_dynamic_cache_session()
         if hasattr(attn, "hnsar") and hasattr(attn.hnsar, "release_workspaces"):
             attn.hnsar.release_workspaces()
+
+
+# Clean public NoPE-Indexer aliases (100% backward compatible):
+attach_nope_indexer_to_model = attach_phase3_indexer_to_model
+set_nope_indexer_runtime_params = set_phase3_indexer_runtime_params
+release_nope_indexer_caches = release_phase3_indexer_caches

@@ -1468,6 +1468,218 @@ class TestPhase3NoPEPageIndexer(unittest.TestCase):
             f"Bounded SWA-2048 cache diverged from unbounded DynamicCache on L={seq_len}: {max_diff}",
         )
 
+    def test_14_nope_indexer_public_aliases_and_backward_compat(self) -> None:
+        """Public NoPE-Indexer / Background Summary / 4-Bit Index Cache aliases work without breaking legacy symbols."""
+        from muse_sparse.attention import (
+            DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST,
+            DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+            DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS,
+            DEFAULT_BUNDLED_PHASE3_MANIFEST,
+            NoPEIndexerBudgetPlan,
+            NoPEIndexerConfig,
+            NoPEIndexerCore,
+            NoPEIndexerForwardResult,
+            NoPEIndexerGlobalAttention,
+            NoPEIndexerKVSession,
+            NoPEPageIndexer,
+            build_13_layer_nope_indexer_cores,
+            compute_nope_indexer_budget_plan,
+            load_nope_indexer_checkpoint,
+            save_nope_indexer_checkpoint,
+        )
+        from muse_sparse.kv_cache import normalize_index_cache_mode
+        from muse_sparse.runtime import (
+            attach_nope_indexer_to_model,
+            release_nope_indexer_caches,
+            set_nope_indexer_runtime_params,
+        )
+
+        # Class & function identity aliases:
+        self.assertIs(NoPEIndexerConfig, HNSARv3Config)
+        self.assertIs(NoPEIndexerCore, HNSARv3Core)
+        self.assertIs(NoPEIndexerGlobalAttention, HNSARv3GlobalAttention)
+        self.assertIs(NoPEIndexerKVSession, HNSARv3KVSession)
+        self.assertIs(NoPEPageIndexer, DecoupledNoPEPageIndexer)
+        self.assertIs(build_13_layer_nope_indexer_cores, build_13_layer_hnsar_v3_cores)
+        self.assertIs(compute_nope_indexer_budget_plan, compute_hnsar_v3_budget_plan)
+        self.assertIs(load_nope_indexer_checkpoint, load_hnsar_v3_checkpoint)
+        self.assertIs(save_nope_indexer_checkpoint, save_hnsar_v3_checkpoint)
+        self.assertIs(attach_nope_indexer_to_model, attach_phase3_indexer_to_model)
+        self.assertIs(set_nope_indexer_runtime_params, set_phase3_indexer_runtime_params)
+        self.assertIsNotNone(NoPEIndexerBudgetPlan)
+        self.assertIsNotNone(NoPEIndexerForwardResult)
+        self.assertIsNotNone(release_nope_indexer_caches)
+        self.assertEqual(
+            DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+            DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS,
+        )
+        self.assertEqual(
+            DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST,
+            DEFAULT_BUNDLED_PHASE3_MANIFEST,
+        )
+
+        # 4-Bit Index Cache normalization aliases ("fp4" -> "nvfp4", "int4" -> "q4_0"):
+        self.assertEqual(normalize_summary_kv_mode("fp4"), "nvfp4")
+        self.assertEqual(normalize_summary_kv_mode("int4"), "q4_0")
+        self.assertEqual(normalize_index_cache_mode("fp4"), "nvfp4")
+        self.assertEqual(normalize_index_cache_mode("int4"), "q4_0")
+        self.assertEqual(normalize_index_cache_mode("fp8"), "fp8_e4m3")
+        self.assertEqual(normalize_index_cache_mode("bf16"), "bfloat16")
+
+        # Config property aliases:
+        cfg = NoPEIndexerConfig(
+            hidden_size=128,
+            num_qo_heads=8,
+            num_kv_heads=2,
+            head_dim=32,
+            indexer_head_dim=32,
+            enable_cmp=False,
+            summary_kv_mode="int4",  # type: ignore[arg-type]
+        )
+        self.assertFalse(cfg.background_summary)
+        self.assertEqual(cfg.index_cache_mode, "q4_0")
+        cfg.background_summary = True
+        cfg.index_cache_mode = "fp4"
+        self.assertTrue(cfg.enable_cmp)
+        self.assertEqual(cfg.summary_kv_mode, "nvfp4")
+
+        # Clean public env aliases in SparseServingConfig.from_env:
+        cfg_fp4 = SparseServingConfig.from_env(
+            {
+                "MUSE_SPARSE_MODE": "nope_indexer",
+                "MUSE_SPARSE_BUDGET": "4096",
+                "MUSE_SPARSE_BACKGROUND_SUMMARY": "1",
+                "MUSE_SPARSE_INDEX_CACHE": "fp4",
+            }
+        )
+        self.assertEqual(cfg_fp4.mode, "hnsar_v3")
+        self.assertEqual(cfg_fp4.budget_cap, 4096)
+        self.assertTrue(cfg_fp4.enable_cmp)
+        self.assertTrue(cfg_fp4.background_summary)
+        self.assertEqual(cfg_fp4.summary_kv_mode, "nvfp4")
+        self.assertEqual(cfg_fp4.index_cache_mode, "nvfp4")
+        self.assertEqual(cfg_fp4.weights_path, DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+
+        cfg_int4_off = SparseServingConfig.from_env(
+            {
+                "MUSE_SPARSE_MODE": "nope_indexer",
+                "MUSE_SPARSE_BUDGET": "1024",
+                "MUSE_SPARSE_BACKGROUND_SUMMARY": "0",
+                "MUSE_SPARSE_INDEX_CACHE": "int4",
+            }
+        )
+        self.assertEqual(cfg_int4_off.mode, "hnsar_v3")
+        self.assertEqual(cfg_int4_off.budget_cap, 1024)
+        self.assertFalse(cfg_int4_off.enable_cmp)
+        self.assertFalse(cfg_int4_off.background_summary)
+        self.assertEqual(cfg_int4_off.summary_kv_mode, "q4_0")
+        self.assertEqual(cfg_int4_off.index_cache_mode, "q4_0")
+
+        # Verify zero-sync build_prefill_tile_page16_mask invariants on unaligned chunked prefill:
+        torch.manual_seed(202644)
+        sc = torch.randn(1, 2, 16, 40)
+        mask = build_prefill_tile_page16_mask(
+            sc,
+            seq_len=633,
+            q_offset=389,
+            q_len=244,
+            q_tile_size=16,
+            qt_start=389 // 16,
+            config=cfg,
+            budget_cap=256,
+            enable_cmp=False,
+        )
+        self.assertEqual(tuple(mask.shape), (1, 2, 16, 40))
+        # Every tile must respect strict causal upper bound:
+        for r in range(16):
+            t_last = min(632, (389 // 16 + r + 1) * 16 - 1)
+            last_p = t_last // 16
+            if last_p + 1 < 40:
+                self.assertFalse(bool(mask[:, :, r, last_p + 1 :].any().item()))
+
+    def test_15_triton_p16_prefill_and_cmp_parity_on_cuda(self) -> None:
+        """When CUDA is available, verify fused Triton P=16 prefill + Background Summary parity."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available under CPU test run")
+        dev = torch.device("cuda")
+        torch.manual_seed(202645)
+        cfg = HNSARv3Config(
+            hidden_size=256,
+            num_qo_heads=32,
+            num_kv_heads=2,
+            head_dim=128,
+            num_indexer_q_heads_per_kv=2,
+            indexer_head_dim=128,
+            q_tile_size=16,
+            budget_cap=512,
+            enable_cmp=True,
+            include_cmp_modules=True,
+            summary_kv_mode="nvfp4",
+            prefill_backend="triton",
+        )
+        core = HNSARv3Core(config=cfg, layer_idx=3, device=dev).eval()
+        k_len = 1045
+        h_all = torch.randn(1, k_len, 256, dtype=torch.bfloat16, device=dev) * 0.5
+        k = F.normalize(torch.randn(1, 2, k_len, 128, device=dev), dim=-1).to(torch.bfloat16)
+        v = (torch.randn(1, 2, k_len, 128, device=dev) * 0.5).to(torch.bfloat16)
+        with torch.no_grad():
+            for q_off in (0, 517):
+                q_len = k_len - q_off
+                q = (F.normalize(torch.randn(1, 32, q_len, 128, device=dev), dim=-1) * 3.87).to(torch.bfloat16)
+                g = torch.sigmoid(torch.randn(1, 32, q_len, 128, dtype=torch.bfloat16, device=dev))
+                h_q = h_all[:, q_off:k_len, :]
+                for en_cmp in (False, True):
+                    r_tri = core.forward_prefill(
+                        h_q, h_all, q, k, v, g, budget_cap=512, enable_cmp=en_cmp, backend="triton", q_offset=q_off
+                    )
+                    r_ref = core.forward_prefill(
+                        h_q, h_all, q, k, v, g, budget_cap=512, enable_cmp=en_cmp, backend="reference", q_offset=q_off
+                    )
+                    cos_u = float(
+                        F.cosine_similarity(
+                            r_tri.u_fused.float().reshape(1, -1),
+                            r_ref.u_fused.float().reshape(1, -1),
+                        ).item()
+                    )
+                    max_u = float((r_tri.u_fused.float() - r_ref.u_fused.float()).abs().max().item())
+                    self.assertGreater(cos_u, 0.9999)
+                    self.assertLess(max_u, 1e-2)
+
+            # Verify split-K Triton P=16 decode immunity to uninitialized/NaN allocator reuse:
+            from muse_sparse.attention.hnsar_v3_nope_indexer import _run_triton_p16_sparse_decode
+
+            poison = [
+                torch.full((2, 32, 16, 128), float("nan"), dtype=torch.float32, device=dev)
+                for _ in range(8)
+            ]
+            del poison
+            q_dec = (F.normalize(torch.randn(1, 32, 128, device=dev), dim=-1) * 3.87).to(torch.bfloat16)
+            k_long = F.normalize(torch.randn(1, 2, 4096, 128, device=dev), dim=-1).to(torch.bfloat16)
+            v_long = (torch.randn(1, 2, 4096, 128, device=dev) * 0.5).to(torch.bfloat16)
+            for k_cnt in (1, 7, 15, 60, 64, 224, 240, 256):
+                sel = (
+                    torch.arange(k_cnt, device=dev, dtype=torch.long)
+                    .view(1, 1, k_cnt)
+                    .expand(1, 2, k_cnt)
+                    .contiguous()
+                )
+                u_d, lse_d = _run_triton_p16_sparse_decode(
+                    q_dec, k_long, v_long, sel, seq_len=4096, sm_scale=128**-0.5
+                )
+                self.assertTrue(bool(torch.isfinite(u_d).all().item()))
+                self.assertTrue(bool(torch.isfinite(lse_d).all().item()))
+
+    def test_16_multimodal_splice_exactness_cpu(self) -> None:
+        """Verify quantized multimodal image-feature splice matches live MuseGlimmerModel bit-for-bit."""
+        from muse_sparse.eval.nope_indexer_quantized_suite import (
+            verify_multimodal_splice_exactness_cpu,
+        )
+
+        res = verify_multimodal_splice_exactness_cpu()
+        self.assertTrue(bool(res["verified"]))
+        self.assertTrue(bool(res["exact_bit_match"]))
+        self.assertEqual(float(res["max_abs_diff"]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

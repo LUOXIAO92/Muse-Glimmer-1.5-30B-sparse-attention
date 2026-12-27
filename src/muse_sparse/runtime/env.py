@@ -65,6 +65,8 @@ DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS: Path = _resolve_bundled_asset(
 DEFAULT_BUNDLED_PHASE3_MANIFEST: Path = _resolve_bundled_asset(
     "weights/phase3_nope_indexer_manifest.json"
 )
+DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS: Path = DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS
+DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST: Path = DEFAULT_BUNDLED_PHASE3_MANIFEST
 DEFAULT_BUNDLED_CALIBRATED_QHEAD_JSON: Path = _resolve_bundled_asset(
     "configs/calibrated_qhead_weights.json"
 )

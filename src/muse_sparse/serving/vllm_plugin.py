@@ -70,6 +70,7 @@ from ..attention.hnsar_attention import (
 from ..attention.hnsar_v3_nope_indexer import (
     HNSARv3Config,
     HNSARv3Core,
+    _run_triton_p16_block_sparse_prefill,
     build_prefill_tile_page16_mask,
     compute_hnsar_v3_budget_plan,
     load_hnsar_v3_checkpoint,
@@ -128,6 +129,10 @@ _MODE_ALIASES: dict[str, SparseServingMode] = {
     "stage3_hnsar": "hnsar",
     "tier2_hnsar": "hnsar",
     "hnsar_v3": "hnsar_v3",
+    "nope_indexer": "hnsar_v3",
+    "nope-indexer": "hnsar_v3",
+    "nope_page_indexer": "hnsar_v3",
+    "nope": "hnsar_v3",
     "phase3": "hnsar_v3",
     "phase3_nope": "hnsar_v3",
     "hnsar_v3_lora": "hnsar_v3",
@@ -421,6 +426,16 @@ class SparseServingConfig:
             raise ValueError(f"q_tile_size must be positive, got {self.q_tile_size}")
         object.__setattr__(self, "q_tile_size", int(self.q_tile_size))
 
+    @property
+    def background_summary(self) -> bool:
+        """Public alias for ``enable_cmp`` (Background Summary ON/OFF)."""
+        return self.enable_cmp
+
+    @property
+    def index_cache_mode(self) -> SummaryKVMode:
+        """Public alias for ``summary_kv_mode`` (4-Bit Index Cache precision)."""
+        return self.summary_kv_mode
+
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "SparseServingConfig":
         src = os.environ if env is None else env
@@ -430,7 +445,7 @@ class SparseServingConfig:
         if raw_mode not in _MODE_ALIASES:
             raise ValueError(
                 f"Unsupported MUSE_SPARSE_MODE={raw_mode!r}; expected one of "
-                f"{SUPPORTED_SPARSE_MODES}."
+                f"{SUPPORTED_SPARSE_MODES} or 'nope_indexer'."
             )
         mode: SparseServingMode = _MODE_ALIASES[raw_mode]
         use_bundled_phase2b = raw_mode in _PHASE2B_LORA_MODE_ALIASES
@@ -447,22 +462,34 @@ class SparseServingConfig:
         )
         pca_raw = src.get("MUSE_SPARSE_PAGE_CONTINUITY_ALPHA", "").strip()
         page_cont_alpha = float(pca_raw) if pca_raw else 0.0
+
+        bg_summary_raw = src.get("MUSE_SPARSE_BACKGROUND_SUMMARY", "").strip()
         enable_cmp_raw = src.get("MUSE_SPARSE_ENABLE_CMP", "").strip()
-        enable_cmp = (
-            _parse_bool_flag(enable_cmp_raw, "MUSE_SPARSE_ENABLE_CMP")
-            if enable_cmp_raw
-            else True
-        )
+        if bg_summary_raw:
+            enable_cmp = _parse_bool_flag(
+                bg_summary_raw, "MUSE_SPARSE_BACKGROUND_SUMMARY"
+            )
+            has_cmp_env = True
+        elif enable_cmp_raw:
+            enable_cmp = _parse_bool_flag(enable_cmp_raw, "MUSE_SPARSE_ENABLE_CMP")
+            has_cmp_env = True
+        else:
+            enable_cmp = True
+            has_cmp_env = False
+
+        index_cache_raw = src.get("MUSE_SPARSE_INDEX_CACHE", "").strip()
         summary_kv_raw = src.get("MUSE_SPARSE_SUMMARY_KV_MODE", "").strip()
+        effective_cache_raw = index_cache_raw or summary_kv_raw
         summary_kv_mode = normalize_summary_kv_mode(
-            summary_kv_raw if summary_kv_raw else "bfloat16"
+            effective_cache_raw if effective_cache_raw else "bfloat16"
         )
         q_tile_raw = src.get("MUSE_SPARSE_Q_TILE_SIZE", "").strip()
         q_tile_size = int(q_tile_raw) if q_tile_raw else 16
 
         if mode == "hnsar_v3":
             w_override = (
-                src.get("MUSE_SPARSE_V3_WEIGHTS_PATH", "").strip()
+                src.get("MUSE_SPARSE_INDEXER_WEIGHTS_PATH", "").strip()
+                or src.get("MUSE_SPARSE_V3_WEIGHTS_PATH", "").strip()
                 or src.get("MUSE_SPARSE_WEIGHTS_PATH", "").strip()
             )
         else:
@@ -494,9 +521,9 @@ class SparseServingConfig:
                 ):
                     fine16_thresh = int(_st_meta["fine16_budget_threshold"])
                 if mode == "hnsar_v3":
-                    if not enable_cmp_raw and "enable_cmp" in _st_meta:
+                    if not has_cmp_env and "enable_cmp" in _st_meta:
                         enable_cmp = _st_meta["enable_cmp"] == "1"
-                    if not summary_kv_raw and "summary_kv_mode" in _st_meta:
+                    if not effective_cache_raw and "summary_kv_mode" in _st_meta:
                         summary_kv_mode = normalize_summary_kv_mode(_st_meta["summary_kv_mode"])
                     if not q_tile_raw and "q_tile_size" in _st_meta:
                         q_tile_size = int(_st_meta["q_tile_size"])
@@ -3669,6 +3696,25 @@ class VLLMPagedGlobalSparseRunner:
         """Exact causal tile-coalesced ``P=16`` sparse prefill directly over scrambled vLLM paged KV."""
         q_len, h_q, dim = q_thd.shape
         device = q_thd.device
+        if (
+            device.type == "cuda"
+            and dim == 128
+            and self.gqa_group_size == 16
+        ):
+            u_bhsd, lse_bhs = _run_triton_p16_block_sparse_prefill(
+                q_tilde_bhsd=q_thd.transpose(0, 1).unsqueeze(0),
+                k_tilde_bhsd=k_pages,
+                v_bhsd=v_pages,
+                tile_page_mask_2kv=tile_page_mask_2kv,
+                q_tile_size=int(q_tile_size),
+                qt_start=int(qt_start),
+                q_offset=int(q_offset),
+                sm_scale=self.sm_scale,
+                req_blocks=req_blocks,
+                seq_len=int(seq_len),
+            )
+            return u_bhsd[0].transpose(0, 1).contiguous(), lse_bhs[0].transpose(0, 1).contiguous()
+
         num_tiles = int(tile_page_mask_2kv.shape[2])
         u_out = torch.empty((q_len, h_q, dim), dtype=q_thd.dtype, device=device)
         lse_out = torch.empty((q_len, h_q), dtype=torch.float32, device=device)
