@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import unicodedata
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +64,148 @@ FORBIDDEN_HEX_LEAKS: tuple[tuple[str, str], ...] = (
 )
 
 MARKDOWN_LINK_RX = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_ASCII_PUNCT: frozenset[str] = frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
+
+
+def _is_cm_whitespace(ch: str | None) -> bool:
+    if ch is None:
+        return True
+    return ch in (" ", "\t", "\n", "\r", "\f") or unicodedata.category(ch) == "Zs"
+
+
+def _is_cm_punct_or_symbol(ch: str | None) -> bool:
+    if ch is None:
+        return False
+    return ch in _ASCII_PUNCT or unicodedata.category(ch)[0] in ("P", "S")
+
+
+def _is_cm_strict_punct(ch: str | None) -> bool:
+    if ch is None:
+        return False
+    return ch in _ASCII_PUNCT or unicodedata.category(ch)[0] == "P"
+
+
+def _is_strict_left_flanking(prev_ch: str | None, next_ch: str | None) -> bool:
+    """CommonMark/cmark-gfm left-flanking check (conservative across 0.29 & 0.31.2)."""
+    if _is_cm_whitespace(next_ch):
+        return False
+    if _is_cm_punct_or_symbol(next_ch):
+        return _is_cm_whitespace(prev_ch) or _is_cm_strict_punct(prev_ch)
+    return True
+
+
+def _is_strict_right_flanking(prev_ch: str | None, next_ch: str | None) -> bool:
+    """CommonMark/cmark-gfm right-flanking check (conservative across 0.29 & 0.31.2)."""
+    if _is_cm_whitespace(prev_ch):
+        return False
+    if _is_cm_punct_or_symbol(prev_ch):
+        return _is_cm_whitespace(next_ch) or _is_cm_strict_punct(next_ch)
+    return True
+
+
+def _find_commonmark_bold_flanking_violations(text: str, source_name: str) -> list[str]:
+    """Return all CommonMark ``**...**`` flanking-delimiter violations outside code blocks/spans."""
+    violations: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line_no, line in enumerate(text.splitlines(), 1):
+        stripped = line.lstrip()
+        m_fence = re.match(r"^(`{3,}|~{3,})", stripped)
+        if m_fence:
+            tok = m_fence.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = tok[0]
+                fence_len = len(tok)
+            elif (
+                tok[0] == fence_char
+                and len(tok) >= fence_len
+                and stripped[len(tok) :].strip() == ""
+            ):
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+
+        # Mask inline code spans (supporting arbitrary N-backtick spans) so ``**``
+        # inside inline code is ignored while ``**`` adjacent to backticks sees '`'.
+        n = len(line)
+        inside_code = [False] * n
+        i = 0
+        while i < n:
+            if line[i] == "`":
+                j = i
+                while j < n and line[j] == "`":
+                    j += 1
+                tick_len = j - i
+                k = j
+                found = -1
+                while k < n:
+                    if line[k] == "`":
+                        k2 = k
+                        while k2 < n and line[k2] == "`":
+                            k2 += 1
+                        if k2 - k == tick_len:
+                            found = k
+                            break
+                        k = k2
+                    else:
+                        k += 1
+                if found != -1:
+                    for p in range(i, found + tick_len):
+                        inside_code[p] = True
+                    i = found + tick_len
+                    continue
+                i = j
+            else:
+                i += 1
+
+        runs: list[tuple[int, int]] = []
+        i = 0
+        while i < n:
+            if not inside_code[i] and line[i] == "*":
+                if i > 0 and line[i - 1] == "\\":
+                    i += 1
+                    continue
+                j = i
+                while j < n and not inside_code[j] and line[j] == "*":
+                    j += 1
+                if j - i >= 2:
+                    runs.append((i, j))
+                i = j
+            else:
+                i += 1
+
+        if len(runs) % 2 != 0:
+            violations.append(
+                f"{source_name}:{line_no}: unbalanced '**' runs (count={len(runs)}): {line}"
+            )
+            continue
+
+        for idx in range(0, len(runs), 2):
+            open_s, open_e = runs[idx]
+            close_s, close_e = runs[idx + 1]
+            open_prev = line[open_s - 1] if open_s > 0 else None
+            open_next = line[open_e] if open_e < n else None
+            close_prev = line[close_s - 1] if close_s > 0 else None
+            close_next = line[close_e] if close_e < n else None
+
+            if not _is_strict_left_flanking(open_prev, open_next):
+                ctx = line[max(0, open_s - 12) : min(n, open_e + 16)]
+                violations.append(
+                    f"{source_name}:{line_no}: non-left-flanking opening '**' "
+                    f"(prev={open_prev!r}, next={open_next!r}): {ctx!r}"
+                )
+            if not _is_strict_right_flanking(close_prev, close_next):
+                ctx = line[max(0, close_s - 16) : min(n, close_e + 12)]
+                violations.append(
+                    f"{source_name}:{line_no}: non-right-flanking closing '**' "
+                    f"(prev={close_prev!r}, next={close_next!r}): {ctx!r}"
+                )
+
+    return violations
 
 
 class TestMultilingualReadmes(unittest.TestCase):
@@ -219,6 +362,55 @@ class TestMultilingualReadmes(unittest.TestCase):
                         hay,
                         f"Forbidden leak [{label}] found in {filename}:{line_no}",
                     )
+
+    def test_07_commonmark_bold_flanking_delimiters_across_all_active_docs(self) -> None:
+        # Sanity self-checks so the detector cannot silently become vacuous:
+        self.assertTrue(
+            _find_commonmark_bold_flanking_violations(
+                "保持全部 **39 个局部滑动窗口层（`SWA-2048`，固定 `78 MiB` KV）**与",
+                "<self-check-close>",
+            )
+        )
+        self.assertTrue(
+            _find_commonmark_bold_flanking_violations(
+                "针对**`4,096`**预算",
+                "<self-check-open>",
+            )
+        )
+        self.assertEqual(
+            _find_commonmark_bold_flanking_violations(
+                "保持全部 **39 个局部滑动窗口层**（`SWA-2048`，固定 `78 MiB` KV）与 **`4,096` 默认预算**（`128k`）下",
+                "<self-check-clean>",
+            ),
+            [],
+        )
+
+        active_docs: list[Path] = [
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "README_zh.md",
+            REPO_ROOT / "README_ja.md",
+            REPO_ROOT / "archive" / "README.md",
+            *sorted((REPO_ROOT / "reports").glob("*.md")),
+        ]
+        self.assertGreaterEqual(len(active_docs), 6)
+
+        all_violations: list[str] = []
+        for doc_path in active_docs:
+            self.assertTrue(doc_path.is_file(), f"Missing active doc: {doc_path}")
+            rel_name = str(doc_path.relative_to(REPO_ROOT))
+            all_violations.extend(
+                _find_commonmark_bold_flanking_violations(
+                    doc_path.read_text(encoding="utf-8"),
+                    rel_name,
+                )
+            )
+
+        self.assertEqual(
+            all_violations,
+            [],
+            "CommonMark/GitHub bold '**' flanking-delimiter violations detected:\n"
+            + "\n".join(all_violations),
+        )
 
 
 if __name__ == "__main__":
