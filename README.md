@@ -20,6 +20,7 @@
   - **Production `vLLM V1 + FULL CUDAGraph` (`NVFP4`, `1k–256k`)**: Cuts `256k` E2E TTFT from `65.9 s` to **`33.8 s` (`4k` default, `1.95×`) / `30.9 s` (`4k BG OFF`, `2.13×`) / `29.9 s` (`1k BG OFF`, `2.20×`)**, turns `Full Attention`'s `-64.6%` prefill collapse (`11.2k → 3.98k tok/s`) into a flat **`7.77k–8.76k tok/s`** plateau, and raises `256k` Decode TPS from `58.3` to **`63.8–64.8 tok/s` (`+9.4%..+11.1%`)** (`+5.5%` concurrent `64k c=4` at `247.4 vs 234.4 tok/s`; `+6.5%` at `128k c=2` `125.8 vs 118.1 tok/s`).
   - **`GGUF Q4_K_M` Static-KV + 52-Layer `CUDAGraph` (`1k–256k`, Peak `21.66 GiB`)**: Cuts `256k` E2E TTFT from `107.2 s` to **`79.5 s` (`4k` default, `1.35×`) / `78.9 s` (`4k BG OFF`, `1.36×`) / `77.8 s` (`1k BG OFF`, `1.38×`)**, holds prefill flat at **`3.30k–3.37k tok/s`** (vs `Full`'s `-31.5%` drop to `2.44k tok/s`), and boosts `256k` CUDAGraph Decode TPS from `49.1` to **`51.8–52.2 tok/s` (`+5.5%..+6.3%`)**.
 - **3-Way `39-SWA` vs `13-Global` vs `52-MLP` Proof**: All **39 `SWA-2048` layers** scale strictly linearly (`86.7 ms → 5.68 s`), while just **13 Global Full-Attention layers** tie all 39 SWA layers at `64k` (`2.83 s` each, `26.8%`) and become the `#1` bottleneck at `128k` (`9.95 s`, **`39.2%`** on `NVFP4`). `NoPE-Indexer` shrinks those 13 Global layers by **`2.63×–3.63×` (`NVFP4`) / `2.69×–3.57×` (`GGUF Q4_K_M`)**, pulling them right back below `39-SWA` (`2.74–3.79 s`).
+- **One-Click Fusion into Pre-Quantized Community GGUFs (`inject-gguf`, Zero `BF16` Required)**: Because `NoPE-Indexer` keeps 100% of the `30.5B` backbone frozen, `inject-gguf` streams the 13-layer indexer directly into any pre-quantized single or split (`*-00001-of-0000N.gguf`) community GGUF v3 checkpoint (e.g., `GSQ-RCO-IQ3_S`, Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`, `Q4_K_M`) **without the `61 GB` `BF16` checkpoint and with zero dequantization or re-quantization** (`100%` bit-for-bit identical base quantized blocks; `+127.4 MiB` in `f16` or `+67.7 MiB` with `--indexer-type q8_0`).
 - **Statistical Parity with `BF16 Full Attention` & Same-Checkpoint `Background Summary` Toggle**: At the recommended **`4,096` default budget (`32×` compression @ `128k`)**, both `NVFP4` and `GGUF Q4_K_M` achieve **`98.5%–99.4%` 4-horizon `RULER` (`16k–128k`, `n=52`)** and sit within `±1–1.5σ` of `BF16 Full Attention` across `MLCR 94.4k` (`n=28`), `MMMU Pro` (`n=60`), and `ScreenSpot-Pro` (`n=48`). Toggle `MUSE_SPARSE_BACKGROUND_SUMMARY=1|0` on the same checkpoint to trade diffuse-document smoothness (`ON`) against peak speed and exact localized grounding (`OFF`) at extreme **`1,024` (`1k`)** budgets.
 
 ---
@@ -31,6 +32,32 @@
 - **Decoupled From `k_proj`, Direct From Full `6,656`-Dim Hidden States**: `Muse-Glimmer-1.5-30B`'s 13 Global NoPE layers use aggressive `16:1` GQA (`32 Q : 2 KV`, `head_dim = 128`), compressing base keys down to `256` dimensions. `NoPE-Indexer` bypasses that bottleneck by projecting directly from the post-norm `6,656`-dim hidden state into dedicated Pure-NoPE (`rope_theta = 0`) indexer heads (`2 Q : 1 KV` per KV group, `d = 128`).
 - **Exact-Q `4×4 → P=16` Scoring (Zero Query Averaging, Zero Bounding-Box False Positives)**: Every token scores its own exact single-token query `q_t` against `4`-token linear-mean, unit-RMS normalized key summaries (`4` sub-blocks per `16`-token physical KV page). Page importance is the maximum across its `4` sub-blocks, and prefill coalesces `16`-token query tiles strictly *after* dot-product scoring via causal **tile-max** — eliminating query dilution and phantom distractor collisions.
 - **4-Bit Index Cache (`FP4` / `INT4`) + Optional `Background Summary` Online-LSE Merge**: Storing `4`-token sub-block keys in `4.5-bit` (`72 B/vec`) takes `58.5 MiB` total across all 13 Global layers at `128k` while main attention attends to unmodified `BF16` KV pages. When `MUSE_SPARSE_BACKGROUND_SUMMARY=1`, unselected pages are folded into dyadic `64 × 2^m` coarse summaries and merged via zero-double-counting `Online-LSE`; setting `0` allocates `100%` of the budget to exact `16`-token pages.
+
+### Adaptive Background Summary & Zero-Double-Counting Online-LSE Merge
+
+![Adaptive Background Summary & Zero-Double-Counting Online-LSE Merge](assets/nope_indexer_background_summary.svg)
+
+Across each of the 13 Global NoPE layers $\ell \in \{3, 7, 11, \dots, 51\}$ ($32\text{ Q} : 2\text{ KV}$, GQA group $g = \lfloor h/16 \rfloor \in \{0, 1\}$, $d = 128$, $\text{rope\_theta} = 0$), the frozen backbone maps post-norm hidden states $h_t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries/keys, values, and pre-output sigmoid gates $\tilde{q}_{t,h} = 3.87\,\text{qk\_norm}(W_Q^{(h)} h_t)$, $\tilde{k}_{j,g} = \text{qk\_norm}(W_K^{(g)} h_j)$, $v_{j,g} = W_V^{(g)} h_j$, and $g_{t,h} = \sigma(W_{\text{gate}}^{(h)} h_t)$. Whenever $N > B_{\text{eff}}$ and `MUSE_SPARSE_BACKGROUND_SUMMARY=1`, unselected tokens outside the exact `P = 16` pages $\mathcal{S}_{t,g} = \mathcal{S}_{\text{anc}} \cup \mathcal{S}_{\text{topk},t,g}$ are compressed and merged in four stages:
+
+1. **Stage 1 — `64`-Token Value-Salience & Intra-Block Slot-Residual Pooling**: Every $B_0 = 64$ contiguous KV tokens ($4 \times (P{=}16)$ physical pages, valid count $c_n = \min(64, N - 64n) \in [1, 64]$) are pooled per KV head $g$ via value-salience weights $\pi_{n,i}^{(g)} = \text{softmax}_{0 \le i < c_n}(\langle w_{\text{dma}}^{(g)}, V_{n,i}^{(g)} \rangle)$ (masked to $-\infty$ for $i \ge c_n$) and zero-initialized `SiLU` slot-residual MLPs $\phi_{\{K,V\}}^{(g)}(z) = W_{\text{cmp},\{K,V\}2}^{(g)}\,\text{SiLU}(W_{\text{cmp},\{K,V\}1}^{(g)} z)$ with intra-block slot embeddings $E_{\text{intra},\{K,V\}}^{(g)} \in \mathbb{R}^{64 \times 128}$:
+
+$$\bar{K}_n^{(0),(g)} = \sum_{i=0}^{63} \pi_{n,i}^{(g)} \!\left(\tilde{K}_{n,i}^{(g)} + \phi_K^{(g)}\!\left(\tilde{K}_{n,i}^{(g)} + E_{\text{intra},K,i}^{(g)}\right)\right), \qquad \bar{V}_n^{(0),(g)} = \sum_{i=0}^{63} \pi_{n,i}^{(g)} \!\left(V_{n,i}^{(g)} + \phi_V^{(g)}\!\left(V_{n,i}^{(g)} + E_{\text{intra},V,i}^{(g)}\right)\right)$$
+
+2. **Stage 2 — Parameter-Free Dyadic $2^m$ Pyramid & Active-Budget Conservation**: Bounded by the adaptive slot cap $C_{\max}(B_{\text{eff}}) \in \{64, 128, 512, 1024\}$ with $C_{\text{eff}} = \min(\lceil N/64 \rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}})$, base summaries merge with **zero extra learned parameters** into dyadic super-blocks of span $B_{\text{bg}} = 64 \cdot 2^m$ where $m = \max(0, \lceil \log_2(N / (64 \cdot C_{\text{eff}})) \rceil)$ and $N_{\text{bg}} = \lceil N / B_{\text{bg}} \rceil \le C_{\text{eff}}$, preventing summary slots from ever starving exact `P = 16` pages:
+
+$$\bar{K}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u\,\bar{K}_u^{(0),(g)}}{\max\!\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad \bar{V}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u\,\bar{V}_u^{(0),(g)}}{\max\!\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad B_{\text{anc}} + B_{\text{slc,dyn}} + N_{\text{bg}} \le B_{\text{eff}}$$
+
+3. **Stage 3 — Disjoint Remainder Count $n_{\text{rem}}$ & $+\ln(n_{\text{rem}})$ Zero-Double-Counting Mass Bias**: Over the physical pages $\mathcal{P}_b$ inside super-block $b$, pages already selected in $\mathcal{S}_{t,g}$ are excluded from $n_{\text{rem},t,b}^{(g)}$ (zero double-counting) and any block overlapping or succeeding the active prefill query tile start $t_{\text{start}}$ is masked out (zero future leakage), scoring only $n_{\text{rem},t,b}^{(g)} > 0$ blocks with exact log-mass bias $+\ln(n_{\text{rem},t,b}^{(g)})$:
+
+$$n_{\text{rem},t,b}^{(g)} = \mathbb{I}\!\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} \text{valid\_tok}(p), \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\!\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}$$
+
+$$L_{\text{bg},t}^{(h)} = \ln \sum_{b=0}^{N_{\text{bg}}-1} \exp\!\left(s_{t,h,b}^{\text{bg}}\right), \qquad u_{\text{bg},t}^{(h)} = \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\!\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t}^{(h)}\right) \bar{V}_b^{(m),(g)}$$
+
+4. **Stage 4 — Calibrated Pre-Gate `Online-LSE` Partition Merge & Runtime `1|0` Switch**: Combining exact selected-page attention $(u_{\text{slc},t}^{(h)}, L_{\text{slc},t}^{(h)})$ with horizon-remainder scaling $\gamma_{\text{rem},t}^{(g)} = \min(1, B_{\text{slc}} / \max(1, N_{\text{rem},t}^{(g)}))$ and per-head query-gate calibration $\psi_{t,h} = \delta_h + \langle w_{\psi,h}, [\tilde{q}_{t,h}; g_{t,h}] \rangle$ fuses both partitions in $O(1)$ register space **strictly before** frozen multiplicative gating $g_{t,h} = \sigma(\text{gate\_proj}(h_t))$ and $o_{\text{proj}}$:
+
+$$\lambda_{\text{bg},t}^{(h)} = \sigma\!\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right), \qquad u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)}\, u_{\text{bg},t}^{(h)}, \qquad y_t = W_O\,\text{concat}_{h=0}^{31}\!\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)$$
+
+Setting `MUSE_SPARSE_BACKGROUND_SUMMARY=0` on the identical `68.38 MiB` checkpoint forces $N_{\text{bg}} = 0$ and $\lambda_{\text{bg},t}^{(h)} \equiv 0$ ($u_{\text{fused},t}^{(h)} \equiv u_{\text{slc},t}^{(h)}$), routing `100%` of $B_{\text{eff}}$ to exact `P = 16` pages.
 
 ---
 
@@ -87,9 +114,32 @@ Full 19-variable Docker & serving reference: [`reports/configuration_and_gguf_ex
 
 ---
 
-## 4. One-Click BF16 Packaging & GGUF v3 Export
+## 4. One-Click Community Quantized GGUF Fusion, BF16 Packaging & GGUF v3 Export
 
-Package a HuggingFace `BF16` directory with the 13-layer `NoPE-Indexer` companion shard (`model-sparse-indexer.safetensors`, zero base checkpoint modification) and export standards-compliant **`GGUF v3`** binaries (`blk.{bid}.indexer.*` + `{arch}.attention.indexer.*` metadata) via [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py):
+### Option A: One-Click Fusion with Pre-Quantized Community GGUFs (`inject-gguf` — Zero `BF16` Required, Zero Re-Quantization)
+
+Because `NoPE-Indexer` keeps **100% of the `30.5B` language backbone strictly frozen**, you do **not** need the `61 GB` `BF16` checkpoint—and never need to dequantize or re-quantize—to pair `NoPE-Indexer` with high-craft community quantizations (`GSQ-RCO-IQ3_S`, Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`, `Q4_K_M`, `MXFP4`, single `.gguf` or multi-shard split `*-00001-of-0000N.gguf`). The `inject-gguf` subcommand in [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) streams every base quantized tensor **100% bit-for-bit identically** (`< 128 MiB` host RAM, preserving all official `0..39` and custom `ggml_type` blocks, `imatrix` / tokenizer metadata, and auto-detected `general.architecture`) while appending the 13-layer `NoPE-Indexer` tensors (`+127.4 MiB` in default `f16`, `+67.7 MiB` with `--indexer-type q8_0`, plus optional `+4.3 MiB` `--include-background-summary`):
+
+```bash
+# 1. Fuse NoPE-Indexer directly into any single-file community quantized GGUF (zero BF16, zero re-quant):
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
+
+# 2. Fuse into a multi-shard split community GGUF (auto-discovers shards 1..N; optional Q8_0 + Background Summary):
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
+  --indexer-type q8_0 --include-background-summary
+
+# 3. Inspect backbone quantization histogram + injected NoPE-Indexer metadata & tensors:
+python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
+  --gguf-path ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
+```
+
+### Option B: Frozen BF16 Packaging & Direct GGUF v3 Export (`merge-bf16` / `export-gguf`)
+
+When starting from a HuggingFace `BF16` directory, zero-copy link the strictly read-only base shards alongside the 13-layer `NoPE-Indexer` companion shard (`model-sparse-indexer.safetensors`) and stream standards-compliant **`GGUF v3`** binaries (`blk.{bid}.indexer.*` + `{arch}.attention.indexer.*` metadata):
 
 ```bash
 # 1. Zero-copy package frozen BF16 base shards + NoPE-Indexer companion shard:

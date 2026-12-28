@@ -20,6 +20,7 @@
   - **生产级 `vLLM V1 + FULL CUDAGraph`（`NVFP4`，`1k–256k`）**：将 `256k` 端到端 TTFT 从 `65.9 s` 降至 **`33.8 s`（`4k` 默认，`1.95×`）/ `30.9 s`（`4k BG OFF`，`2.13×`）/ `29.9 s`（`1k BG OFF`，`2.20×`）**，彻底消除 Full Attention 预填充吞吐 `-64.6%` 的塌陷（`11.2k → 3.98k tok/s`），稳守 **`7.77k–8.76k tok/s`** 平稳平台，并将 `256k` 解码 TPS 从 `58.3` 提升至 **`63.8–64.8 tok/s`（`+9.4%..+11.1%`）**（并发 `64k c=4` 达 `247.4 vs 234.4 tok/s`，`+5.5%`；`128k c=2` 达 `125.8 vs 118.1 tok/s`，`+6.5%`）。
   - **`GGUF Q4_K_M` 静态 KV + 52 层 `CUDAGraph`（`1k–256k`，峰值 `21.66 GiB`）**：将 `256k` 端到端 TTFT 从 `107.2 s` 降至 **`79.5 s`（`4k` 默认，`1.35×`）/ `78.9 s`（`4k BG OFF`，`1.36×`）/ `77.8 s`（`1k BG OFF`，`1.38×`）**，预填充保持 **`3.30k–3.37k tok/s`** 线性平台（对比 Full 下降 `-31.5%` 至 `2.44k tok/s`），并将 `256k` CUDAGraph 解码 TPS 从 `49.1` 提升至 **`51.8–52.2 tok/s`（`+5.5%..+6.3%`）**。
 - **`39` 层 `SWA-2048` vs `13` 层全局注意力 vs `52` 层稠密 MLP 三路拆解实证**：全部 **39 个局部 `SWA-2048` 层**严格按线性 `O(N)` 增长（`86.7 ms → 5.68 s`），而仅 **13 个全局 Full Attention 层**就在 `64k` 追平全部 39 个 SWA 层（各 `2.83 s`，占比 `26.8%`），并在 `128k` 反超为全模型第一大瓶颈（`9.95 s`，占 `NVFP4` 总 TTFT 的 **`39.2%`**）。`NoPE-Indexer` 将这 13 个全局层压缩 **`2.63×–3.63×`（`NVFP4`）/ `2.69×–3.57×`（`GGUF Q4_K_M`）**，重新拉回 `39-SWA` 之下（`2.74–3.79 s`）。
+- **一键零反量化融合任意社区预量化 GGUF**（`inject-gguf`，无需 `61 GB` `BF16`）：由于 `NoPE-Indexer` 保持 `30.5B` 骨干 100% 冻结，`inject-gguf` 可将 13 层索引器直接按字节流式注入任意社区量化单文件或分片 `*-00001-of-0000N.gguf` 模型（如 `GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`）——**100% 按位无损保留原始量化块**（零反量化、零重算量化，默认 `f16` 仅增 `+127.4 MiB`，`--indexer-type q8_0` 仅增 `+67.7 MiB`）。
 - **与 `BF16 Full Attention` 统计齐平 + 同权重 `Background Summary` 一键开关**：在推荐 **`4,096` 默认预算**（`128k` 下 `32×` 压缩）下，`NVFP4` 与 `GGUF Q4_K_M` 在 4 长度 `RULER`（`16k–128k`，`n=52`）均达 **`98.5%–99.4%`**，并在 `MLCR 94.4k`（`n=28`）、`MMMU Pro`（`n=60`）与 `ScreenSpot-Pro`（`n=48`）全部落在 `BF16 Full Attention` 的 `±1–1.5σ` 区间内。通过 `MUSE_SPARSE_BACKGROUND_SUMMARY=1|0` 可在同一权重下灵活权衡全局摘要平滑性（`ON`）与极限 **`1,024`（`1k`）** 预算下的极致速度及精准局部定位（`OFF`）。
 
 ---
@@ -31,6 +32,32 @@
 - **彻底脱离 `k_proj` 瓶颈，直连完整 `6,656` 维隐状态**：`Muse-Glimmer-1.5-30B` 的 13 个全局 NoPE 层采用 `16:1` GQA（`32 Q : 2 KV`，`head_dim = 128`），原版 `k_proj` 仅保留 `256` 维。`NoPE-Indexer` 直接从层归一化后的完整 `6,656` 维隐状态投影出独立的纯 NoPE（`rope_theta = 0`）索引头（每组 `2 Q : 1 KV`，`d = 128`），完整保留词法与实体检索特征。
 - **精确单 Token 查询 `Exact-Q 4×4 → P=16`（零查询均值稀释、零边界框假阳性）**：每个查询 Token 都用自身精确的 `q_t` 与 `4`-token 线性均值+单位 RMS 归一化子块键做内积（每个 `16`-token 物理页含 `4` 个子块），取 4 子块最大值作为页分数，并在 Prefill 阶段于打分*之后*按 `16`-token 查询瓦片做因果 **Tile-Max** 聚合，杜绝查询稀释与高熵干扰串假阳性。
 - **`4-Bit Index Cache`（`FP4` / `INT4`）+ 可选 `Background Summary` Online-LSE 融合**：`4`-token 子块索引键以 `4.5-bit`（`72 B/vec`）存储，`128k` 下全模型 13 层仅需 `58.5 MiB`，而主注意力仍读取未压缩的 `BF16` 物理 KV 页。开启 `MUSE_SPARSE_BACKGROUND_SUMMARY=1` 时，未被选中的页面通过二进金字塔 `64 × 2^m` 粗摘要并经零重复计数 `Online-LSE` 融合；设为 `0` 时将 `100%` 预算分配给精确 `16`-token 页。
+
+### 自适应背景摘要与零重复计数 Online-LSE 融合
+
+![Adaptive Background Summary & Zero-Double-Counting Online-LSE Merge](assets/nope_indexer_background_summary.svg)
+
+在全部 13 个全局 NoPE 层 $\ell \in \{3, 7, 11, \dots, 51\}$（$32\text{ Q} : 2\text{ KV}$，GQA 组 $g = \lfloor h/16 \rfloor \in \{0, 1\}$，$d = 128$，$\text{rope\_theta} = 0$）中，冻结骨干将层归一化后的隐状态 $h_t \in \mathbb{R}^{6656}$ 映射为缩放 `qk_norm` 查询/键、值以及输出前 Sigmoid 门控 $\tilde{q}_{t,h} = 3.87\,\text{qk\_norm}(W_Q^{(h)} h_t)$、$\tilde{k}_{j,g} = \text{qk\_norm}(W_K^{(g)} h_j)$、$v_{j,g} = W_V^{(g)} h_j$ 与 $g_{t,h} = \sigma(W_{\text{gate}}^{(h)} h_t)$。当 $N > B_{\text{eff}}$ 且开启 `MUSE_SPARSE_BACKGROUND_SUMMARY=1` 时，未被选入精确 `P = 16` 页集合 $\mathcal{S}_{t,g} = \mathcal{S}_{\text{anc}} \cup \mathcal{S}_{\text{topk},t,g}$ 的历史 Token 通过以下四阶段完成压缩与无偏融合：
+
+1. **阶段 1 —— 64-Token 价值显著性与块内槽位残差池化**：每 $B_0 = 64$ 个连续 KV Token（即 $4 \times (P{=}16)$ 个物理页，有效长度 $c_n = \min(64, N - 64n) \in [1, 64]$）按 KV 头 $g$ 计算价值显著性权重 $\pi_{n,i}^{(g)} = \text{softmax}_{0 \le i < c_n}(\langle w_{\text{dma}}^{(g)}, V_{n,i}^{(g)} \rangle)$（对 $i \ge c_n$ 掩码为 $-\infty$），并叠加零初始化 `SiLU` 槽位残差网络 $\phi_{\{K,V\}}^{(g)}(z) = W_{\text{cmp},\{K,V\}2}^{(g)}\,\text{SiLU}(W_{\text{cmp},\{K,V\}1}^{(g)} z)$（含块内槽位编码 $E_{\text{intra},\{K,V\}}^{(g)} \in \mathbb{R}^{64 \times 128}$）：
+
+$$\bar{K}_n^{(0),(g)} = \sum_{i=0}^{63} \pi_{n,i}^{(g)} \!\left(\tilde{K}_{n,i}^{(g)} + \phi_K^{(g)}\!\left(\tilde{K}_{n,i}^{(g)} + E_{\text{intra},K,i}^{(g)}\right)\right), \qquad \bar{V}_n^{(0),(g)} = \sum_{i=0}^{63} \pi_{n,i}^{(g)} \!\left(V_{n,i}^{(g)} + \phi_V^{(g)}\!\left(V_{n,i}^{(g)} + E_{\text{intra},V,i}^{(g)}\right)\right)$$
+
+2. **阶段 2 —— 零额外参数二进金字塔与活跃预算守恒**：受自适应摘要槽位上限 $C_{\max}(B_{\text{eff}}) \in \{64, 128, 512, 1024\}$ 与 $C_{\text{eff}} = \min(\lceil N/64 \rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}})$ 约束，基础摘要以**零额外可学习参数**按 $m = \max(0, \lceil \log_2(N / (64 \cdot C_{\text{eff}})) \rceil)$ 自动聚合为跨度 $B_{\text{bg}} = 64 \cdot 2^m$ 的二进超块（总数 $N_{\text{bg}} = \lceil N / B_{\text{bg}} \rceil \le C_{\text{eff}}$），确保超长上下文下绝不挤占精确 `P = 16` 页配额：
+
+$$\bar{K}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u\,\bar{K}_u^{(0),(g)}}{\max\!\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad \bar{V}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u\,\bar{V}_u^{(0),(g)}}{\max\!\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad B_{\text{anc}} + B_{\text{slc,dyn}} + N_{\text{bg}} \le B_{\text{eff}}$$
+
+3. **阶段 3 —— 不相交剩余计数与零重复计数对数质量偏置**：记超块 $b$ 内的物理页集合为 $\mathcal{P}_b$，统计未选中 Token 数 $n_{\text{rem},t,b}^{(g)}$ 时严格剔除已选精确页 $\mathcal{S}_{t,g}$（杜绝重复计数），并对与当前 Prefill 查询瓦片起点 $t_{\text{start}}$ 重叠或位于其后的超块清零（杜绝未来信息泄漏），仅对 $n_{\text{rem},t,b}^{(g)} > 0$ 的超块注入精确基数对数质量偏置 $+\ln(n_{\text{rem},t,b}^{(g)})$：
+
+$$n_{\text{rem},t,b}^{(g)} = \mathbb{I}\!\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} \text{valid\_tok}(p), \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\!\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}$$
+
+$$L_{\text{bg},t}^{(h)} = \ln \sum_{b=0}^{N_{\text{bg}}-1} \exp\!\left(s_{t,h,b}^{\text{bg}}\right), \qquad u_{\text{bg},t}^{(h)} = \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\!\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t}^{(h)}\right) \bar{V}_b^{(m),(g)}$$
+
+4. **阶段 4 —— 门控前校准 Online-LSE 分区融合与运行时 `1|0` 开关**：结合精确页注意力分支 $(u_{\text{slc},t}^{(h)}, L_{\text{slc},t}^{(h)})$、长程余量缩放 $\gamma_{\text{rem},t}^{(g)} = \min(1, B_{\text{slc}} / \max(1, N_{\text{rem},t}^{(g)}))$ 与逐头查询-门控校准项 $\psi_{t,h} = \delta_h + \langle w_{\psi,h}, [\tilde{q}_{t,h}; g_{t,h}] \rangle$，在**冻结乘性门控** $g_{t,h} = \sigma(\text{gate\_proj}(h_t))$ 与 $o_{\text{proj}}$ **之前**以 $O(1)$ 寄存器开销完成两分区融合：
+
+$$\lambda_{\text{bg},t}^{(h)} = \sigma\!\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right), \qquad u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)}\, u_{\text{bg},t}^{(h)}, \qquad y_t = W_O\,\text{concat}_{h=0}^{31}\!\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)$$
+
+在同一 `68.38 MiB` 权重上设 `MUSE_SPARSE_BACKGROUND_SUMMARY=0` 即令 $N_{\text{bg}} = 0$ 且 $\lambda_{\text{bg},t}^{(h)} \equiv 0$（$u_{\text{fused},t}^{(h)} \equiv u_{\text{slc},t}^{(h)}$），将 `100%` 的活跃预算 $B_{\text{eff}}$ 分配给精确 `P = 16` 页。
 
 ---
 
@@ -87,9 +114,32 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 
 ---
 
-## 4. 一键 BF16 打包与 GGUF v3 导出
+## 4. 一键社区量化 GGUF 融合、BF16 打包与 GGUF v3 导出
 
-使用 [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) 即可零拷贝打包冻结 `BF16` 模型目录（附带独立 `model-sparse-indexer.safetensors` 分片，严格不修改原始权重目录），并流式导出标准 **`GGUF v3`** 二进制文件（含 `blk.{bid}.indexer.*` 权重与 `{arch}.attention.indexer.*` 元数据）：
+### 方式 A：直接融合任意社区预量化 GGUF（`inject-gguf`，推荐：无需 BF16、零重算量化）
+
+由于 `NoPE-Indexer` 保持 `30.5B` 语言骨干 **100% 冻结**，无需下载 `61 GB` `BF16` 原始权重，也绝无需回退 `BF16` 重新量化，即可通过 [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) 的 `inject-gguf` 子命令，将 13 层索引器直接流式融合进任意社区预量化单文件 `.gguf` 或多卷分片 `*-00001-of-0000N.gguf`（如 `GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`、`MXFP4`）。全部基础量化张量 **100% 按位无损直通拷贝**（主机内存开销 `< 128 MiB`，完整保留官方 `0..39` 与社区自定义 `ggml_type` 量化块、`imatrix` / 分词器元数据并自动识别 `general.architecture`；默认 `f16` 仅增 `+127.4 MiB`，`--indexer-type q8_0` 仅增 `+67.7 MiB`，可选 `--include-background-summary` 仅增 `+4.3 MiB`）：
+
+```bash
+# 1. 一键将 NoPE-Indexer 无损注入任意单文件社区量化 GGUF（无需 BF16、零反量化/重算量化）：
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
+
+# 2. 一键注入多分片社区量化 GGUF（自动发现 1..N 分片；可选 Q8_0 索引器 + 背景摘要权重）：
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
+  --indexer-type q8_0 --include-background-summary
+
+# 3. 校验社区量化块分布直方图以及注入后的 NoPE-Indexer 元数据与张量规格：
+python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
+  --gguf-path ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
+```
+
+### 方式 B：冻结 BF16 打包与 GGUF v3 直接导出（`merge-bf16` / `export-gguf`）
+
+若从 HuggingFace `BF16` 原始目录出发，可零拷贝硬链接只读基础分片与独立 `model-sparse-indexer.safetensors` 伴随分片，并流式导出标准 **`GGUF v3`** 二进制文件（含 `blk.{bid}.indexer.*` 权重与 `{arch}.attention.indexer.*` 元数据）：
 
 ```bash
 # 1. 零拷贝打包冻结 BF16 基础分片 + NoPE-Indexer 伴随分片：

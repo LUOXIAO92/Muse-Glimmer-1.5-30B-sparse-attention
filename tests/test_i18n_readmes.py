@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import unicodedata
 import unittest
+import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +33,7 @@ REQUIRED_CHARTS: tuple[str, ...] = (
     "assets/nope_indexer_quantized_hero.png",
     "assets/nope_indexer_e2e_speed_and_breakdown.png",
 )
+REQUIRED_BACKGROUND_SUMMARY_SVG = "assets/nope_indexer_background_summary.svg"
 COMPANION_LINEAR_X_CHART = "assets/nope_indexer_e2e_speed_linear_x_comparison.png"
 
 # Banned legacy & internal research shorthand that MUST NOT appear in README.md / README_zh.md / README_ja.md:
@@ -263,9 +265,44 @@ class TestMultilingualReadmes(unittest.TestCase):
                 f"Invalid PNG header in {chart_rel}",
             )
 
+        svg_path = REPO_ROOT / REQUIRED_BACKGROUND_SUMMARY_SVG
+        self.assertTrue(svg_path.is_file(), f"Missing SVG asset: {REQUIRED_BACKGROUND_SUMMARY_SVG}")
+        svg_bytes = svg_path.read_bytes()
+        self.assertGreater(
+            len(svg_bytes),
+            5_000,
+            f"SVG asset unexpectedly small: {REQUIRED_BACKGROUND_SUMMARY_SVG}",
+        )
+        svg_text = svg_bytes.decode("utf-8")
+        self.assertIn("<svg", svg_text)
+        self.assertNotIn("<script", svg_text.lower())
+        self.assertNotIn("<foreignobject", svg_text.lower())
+        svg_text_without_ns = svg_text.replace("http://www.w3.org/2000/svg", "")
+        self.assertNotIn("http://", svg_text_without_ns.lower())
+        self.assertNotIn("https://", svg_text_without_ns.lower())
+
+        svg_tree = ET.parse(svg_path)
+        svg_root = svg_tree.getroot()
+        self.assertTrue(svg_root.tag.endswith("svg"), f"Unexpected SVG root tag: {svg_root.tag}")
+        for elem in svg_tree.iter():
+            local_tag = elem.tag.rsplit("}", 1)[-1].lower()
+            self.assertNotIn(local_tag, ("script", "foreignobject"))
+            for attr_name, attr_val in elem.attrib.items():
+                val_lower = attr_val.lower()
+                self.assertNotIn(
+                    "http://",
+                    val_lower,
+                    f"External HTTP reference in SVG {attr_name}={attr_val!r}",
+                )
+                self.assertNotIn(
+                    "https://",
+                    val_lower,
+                    f"External HTTPS reference in SVG {attr_name}={attr_val!r}",
+                )
+
         for filename in README_SWITCHERS:
             txt = self._read_readme(filename)
-            for chart_rel in REQUIRED_CHARTS:
+            for chart_rel in (*REQUIRED_CHARTS, REQUIRED_BACKGROUND_SUMMARY_SVG):
                 self.assertRegex(
                     txt,
                     re.compile(r"!\[[^\]]+\]\(" + re.escape(chart_rel) + r"\)"),
@@ -351,6 +388,8 @@ class TestMultilingualReadmes(unittest.TestCase):
             "LANGUAGE_MODEL_ONLY=0",
             "docker compose up -d",
             "scripts/export_merged_bf16_and_gguf.py",
+            "inject-gguf",
+            "assets/nope_indexer_background_summary.svg",
             "src/muse_sparse/runtime/q4_gguf_model.py",
             "llama.cpp",
         )

@@ -20,6 +20,7 @@
   - **本番 `vLLM V1 + FULL CUDAGraph`（`NVFP4`、`1k–256k`）**：`256k` エンドツーエンド TTFT を `65.9 s` から **`33.8 s`（`4k` 標準、`1.95×`）／`30.9 s`（`4k BG OFF`、`2.13×`）／`29.9 s`（`1k BG OFF`、`2.20×`）** へ短縮し、Full Attention の `-64.6%` プリフィル崩壊（`11.2k → 3.98k tok/s`）を平坦な **`7.77k–8.76k tok/s`** へ転換。さらに `256k` デコード TPS を `58.3` から **`63.8–64.8 tok/s`（`+9.4%..+11.1%`）** へ引き上げます（並列 `64k c=4` で `247.4 vs 234.4 tok/s` `+5.5%`、`128k c=2` で `125.8 vs 118.1 tok/s` `+6.5%`）。
   - **`GGUF Q4_K_M` 静的 KV＋52 層 `CUDAGraph`（`1k–256k`、ピーク `21.66 GiB`）**：`256k` エンドツーエンド TTFT を `107.2 s` から **`79.5 s`（`4k` 標準、`1.35×`）／`78.9 s`（`4k BG OFF`、`1.36×`）／`77.8 s`（`1k BG OFF`、`1.38×`）** へ短縮し、プリフィルを **`3.30k–3.37k tok/s`** に維持（Full は `-31.5%` 低下し `2.44k tok/s`）、`256k` CUDAGraph デコード TPS も `49.1` から **`51.8–52.2 tok/s`（`+5.5%..+6.3%`）** へ向上させます。
 - **`39` 層 `SWA-2048` 対 `13` 層グローバル対 `52` 層 MLP の 3 分割実証**：**39 のローカル `SWA-2048` 層**は厳密な線形 `O(N)`（`86.7 ms → 5.68 s`）に留まる一方、わずか **13 のグローバル Full Attention 層**が `64k` で全 39 層の SWA に並び（各 `2.83 s`、`26.8%`）、`128k` では最大ボトルネック（`9.95 s`、`NVFP4` の **`39.2%`**）へ膨張します。`NoPE-Indexer` はこれら 13 層を **`2.63×–3.63×`（`NVFP4`）／`2.69×–3.57×`（`GGUF Q4_K_M`）** 圧縮し、`39-SWA` 未満（`2.74–3.79 s`）へ押し戻します。
+- **コミュニティ量子化済み GGUF へのワンクリック無劣化融合**（`inject-gguf`、`61 GB` `BF16` 不要）：`NoPE-Indexer` は `30.5B` バックボーンを 100% 凍結するため、`inject-gguf` により任意の事前量子化済み単一または分割 `*-00001-of-0000N.gguf`（`GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M` など）へ 13 層インデクサーを直接ストリーミング注入可能——**ベース量子化ブロックを 100% ビット完全一致のまま保持**します（逆量子化・再量子化ゼロ、標準 `f16` で `+127.4 MiB`、`--indexer-type q8_0` で `+67.7 MiB`）。
 - **`BF16 Full Attention` との統計的パリティ＆同一チェックポイントでの `Background Summary` 切替**：推奨 **`4,096` デフォルト予算**（`128k` 時 `32×` 圧縮）で、`NVFP4`・`GGUF Q4_K_M` ともに 4 段階長 `RULER`（`16k–128k`, `n=52`）で **`98.5%–99.4%`** を達成し、`MLCR 94.4k`（`n=28`）、`MMMU Pro`（`n=60`）、`ScreenSpot-Pro`（`n=48`）すべてで `BF16 Full Attention` の `±1–1.5σ` 内に収まります。`MUSE_SPARSE_BACKGROUND_SUMMARY=1|0` により、極限 **`1,024`（`1k`）** 予算時の分散長文書安定性（`ON`）と最速 Prefill・鋭い局所グラウンディング（`OFF`）を同一重みで切り替え可能です。
 
 ---
@@ -31,6 +32,32 @@
 - **`k_proj` ボトルネックを回避し、`6,656` 次元の隠れ状態から直接射影**：`Muse-Glimmer-1.5-30B` の 13 グローバル NoPE 層は `16:1` GQA（`32 Q : 2 KV`、`head_dim = 128`）を採用しており、通常の `k_proj` は `256` 次元まで圧縮されます。`NoPE-Indexer` は正規化後の `6,656` 次元隠れ状態から直接、独立した純粋 NoPE（`rope_theta = 0`）インデクサーヘッド（KV グループあたり `2 Q : 1 KV`、`d = 128`）へ射影し、語彙・エンティティ特徴を損なわずに保持します。
 - **厳密単一トークン照合 `Exact-Q 4×4 → P=16`（クエリ平均希釈・偽陽性バウンディングボックスを排除）**：すべてのクエリトークンが厳密な自身の `q_t` で `4` トークン線形平均＋単位 RMS 正規化サブブロックキーをスコアリングし（`16` トークン物理ページあたり `4` サブブロック）、4 サブブロックの最大値をページスコアとします。Prefill 時はドット積計算の*後*に `16` トークンのクエリタイルで因果 **Tile-Max** 集約を行うため、クエリ希釈や高エントロピー干渉による偽陽性を根本から解消します。
 - **`4-Bit Index Cache`（`FP4` / `INT4`）＋任意の `Background Summary` Online-LSE 統合**：`4` トークンサブブロックキーを `4.5-bit`（`72 B/vec`）で保持するため `128k` 全 13 層でも `58.5 MiB` に収まり、メインアテンションは非圧縮 `BF16` KV ページを直接参照します。`MUSE_SPARSE_BACKGROUND_SUMMARY=1` では未選択ページを二進ピラミッド `64 × 2^m` の粗要約へ集約し、二重計上ゼロの `Online-LSE` で統合します（`0` 指定時は予算の `100%` を厳密 `16` トークンページへ配分）。
+
+### 適応型 Background Summary と二重計上ゼロ Online-LSE 統合
+
+![Adaptive Background Summary & Zero-Double-Counting Online-LSE Merge](assets/nope_indexer_background_summary.svg)
+
+全 13 個のグローバル NoPE 層 $\ell \in \{3, 7, 11, \dots, 51\}$（$32\text{ Q} : 2\text{ KV}$、GQA グループ $g = \lfloor h/16 \rfloor \in \{0, 1\}$、$d = 128$、$\text{rope\_theta} = 0$）において、凍結バックボーンは正規化後の隠れ状態 $h_t \in \mathbb{R}^{6656}$ をスケール付き `qk_norm` クエリ／キー、バリュー、および出力前シグモイドゲート $\tilde{q}_{t,h} = 3.87\,\text{qk\_norm}(W_Q^{(h)} h_t)$、$\tilde{k}_{j,g} = \text{qk\_norm}(W_K^{(g)} h_j)$、$v_{j,g} = W_V^{(g)} h_j$、$g_{t,h} = \sigma(W_{\text{gate}}^{(h)} h_t)$ へ写像します。$N > B_{\text{eff}}$ かつ `MUSE_SPARSE_BACKGROUND_SUMMARY=1` のとき、厳密 `P = 16` ページ集合 $\mathcal{S}_{t,g} = \mathcal{S}_{\text{anc}} \cup \mathcal{S}_{\text{topk},t,g}$ に含まれない未選択トークンは以下の 4 ステージで圧縮・統合されます：
+
+1. **ステージ 1 —— 64 トークン価値顕著性・ブロック内スロット残差プーリング**：連続する $B_0 = 64$ 個の KV トークン（$4 \times (P{=}16)$ 物理ページ、有効数 $c_n = \min(64, N - 64n) \in [1, 64]$）ごとに、KV ヘッド $g$ 別の価値顕著性重み $\pi_{n,i}^{(g)} = \text{softmax}_{0 \le i < c_n}(\langle w_{\text{dma}}^{(g)}, V_{n,i}^{(g)} \rangle)$（$i \ge c_n$ は $-\infty$ マスク）とゼロ初期化 `SiLU` スロット残差 MLP $\phi_{\{K,V\}}^{(g)}(z) = W_{\text{cmp},\{K,V\}2}^{(g)}\,\text{SiLU}(W_{\text{cmp},\{K,V\}1}^{(g)} z)$（スロット埋め込み $E_{\text{intra},\{K,V\}}^{(g)} \in \mathbb{R}^{64 \times 128}$ 付き）で基底要約を生成します：
+
+$$\bar{K}_n^{(0),(g)} = \sum_{i=0}^{63} \pi_{n,i}^{(g)} \!\left(\tilde{K}_{n,i}^{(g)} + \phi_K^{(g)}\!\left(\tilde{K}_{n,i}^{(g)} + E_{\text{intra},K,i}^{(g)}\right)\right), \qquad \bar{V}_n^{(0),(g)} = \sum_{i=0}^{63} \pi_{n,i}^{(g)} \!\left(V_{n,i}^{(g)} + \phi_V^{(g)}\!\left(V_{n,i}^{(g)} + E_{\text{intra},V,i}^{(g)}\right)\right)$$
+
+2. **ステージ 2 —— 追加パラメータ不要の二進ピラミッドとアクティブ予算保存**：適応型スロット上限 $C_{\max}(B_{\text{eff}}) \in \{64, 128, 512, 1024\}$ および $C_{\text{eff}} = \min(\lceil N/64 \rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}})$ のもと、**追加学習パラメータゼロ**で $m = \max(0, \lceil \log_2(N / (64 \cdot C_{\text{eff}})) \rceil)$ に応じたスパン $B_{\text{bg}} = 64 \cdot 2^m$ の超ブロック（総数 $N_{\text{bg}} = \lceil N / B_{\text{bg}} \rceil \le C_{\text{eff}}$）へ集約し、超長文脈でも厳密 `P = 16` ページ枠を圧迫しません：
+
+$$\bar{K}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u\,\bar{K}_u^{(0),(g)}}{\max\!\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad \bar{V}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u\,\bar{V}_u^{(0),(g)}}{\max\!\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad B_{\text{anc}} + B_{\text{slc,dyn}} + N_{\text{bg}} \le B_{\text{eff}}$$
+
+3. **ステージ 3 —— 非重複残余カウントと二重計上ゼロの対数質量バイアス**：超ブロック $b$ 内の物理ページ集合 $\mathcal{P}_b$ から選択済みページ $\mathcal{S}_{t,g}$ を除外して未選択トークン数 $n_{\text{rem},t,b}^{(g)}$ を算出し（二重計上ゼロ）、さらに現在の Prefill クエリタイル開始位置 $t_{\text{start}}$ 以降と重なるブロックをゼロマスク（未来トークン漏洩ゼロ）したうえで、$n_{\text{rem},t,b}^{(g)} > 0$ のブロックにのみ対数質量バイアス $+\ln(n_{\text{rem},t,b}^{(g)})$ を加算します：
+
+$$n_{\text{rem},t,b}^{(g)} = \mathbb{I}\!\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} \text{valid\_tok}(p), \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\!\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}$$
+
+$$L_{\text{bg},t}^{(h)} = \ln \sum_{b=0}^{N_{\text{bg}}-1} \exp\!\left(s_{t,h,b}^{\text{bg}}\right), \qquad u_{\text{bg},t}^{(h)} = \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\!\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t}^{(h)}\right) \bar{V}_b^{(m),(g)}$$
+
+4. **ステージ 4 —— ゲート前較正付き Online-LSE 分割統合とランタイム `1|0` 切替**：厳密選択ページ分岐 $(u_{\text{slc},t}^{(h)}, L_{\text{slc},t}^{(h)})$ に長文脈残余スケール $\gamma_{\text{rem},t}^{(g)} = \min(1, B_{\text{slc}} / \max(1, N_{\text{rem},t}^{(g)}))$ とヘッド別クエリ・ゲート較正項 $\psi_{t,h} = \delta_h + \langle w_{\psi,h}, [\tilde{q}_{t,h}; g_{t,h}] \rangle$ を組み合わせ、**凍結乗算ゲート** $g_{t,h} = \sigma(\text{gate\_proj}(h_t))$ および $o_{\text{proj}}$ の**直前**で $O(1)$ レジスタ演算により 2 分割凸結合します：
+
+$$\lambda_{\text{bg},t}^{(h)} = \sigma\!\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right), \qquad u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)}\, u_{\text{bg},t}^{(h)}, \qquad y_t = W_O\,\text{concat}_{h=0}^{31}\!\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)$$
+
+同一の `68.38 MiB` チェックポイント上で `MUSE_SPARSE_BACKGROUND_SUMMARY=0` を指定すると $N_{\text{bg}} = 0$ かつ $\lambda_{\text{bg},t}^{(h)} \equiv 0$（$u_{\text{fused},t}^{(h)} \equiv u_{\text{slc},t}^{(h)}$）となり、アクティブ予算 $B_{\text{eff}}$ の `100%` が厳密 `P = 16` ページへ割り当てられます。
 
 ---
 
@@ -87,9 +114,32 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 
 ---
 
-## 4. ワンクリック BF16 パッケージ化と GGUF v3 エクスポート
+## 4. ワンクリック・コミュニティ量子化 GGUF 融合、BF16 パッケージ化と GGUF v3 エクスポート
 
-[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) により、凍結 `BF16` ベースシャードを変更せずゼロコピーで `NoPE-Indexer` コンパニオンシャード（`model-sparse-indexer.safetensors`）とパッケージ化し、標準準拠の **`GGUF v3`** バイナリ（`blk.{bid}.indexer.*` テンソルおよび `{arch}.attention.indexer.*` メタデータ付き）をストリーミング出力できます：
+### 方法 A：事前量子化済みコミュニティ GGUF へのワンクリック融合（`inject-gguf`、推奨：BF16 不要・再量子化ゼロ）
+
+`NoPE-Indexer` は `30.5B` 言語バックボーンを **100% 凍結**するため、`61 GB` の `BF16` チェックポイントを用意したり `BF16` に戻して再量子化したりすることなく、[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) の `inject-gguf` サブコマンドで任意のコミュニティ量子化済み単一 `.gguf` または分割 `*-00001-of-0000N.gguf`（`GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`、`MXFP4` など）へ 13 層インデクサーを直接融合できます。すべてのベース量子化テンソルは **100% ビット完全一致でストリーミング転写**され（ホスト RAM `< 128 MiB`、公式 `0..39` およびカスタム `ggml_type` ブロック・`imatrix`／トークナイザメタデータを完全保持し `general.architecture` を自動検出；標準 `f16` で `+127.4 MiB`、`--indexer-type q8_0` で `+67.7 MiB`、任意の `--include-background-summary` で `+4.3 MiB`）：
+
+```bash
+# 1. 単一ファイルのコミュニティ量子化 GGUF へ直接融合（BF16 不要・逆量子化／再量子化ゼロ）：
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
+
+# 2. マルチシャード分割コミュニティ GGUF への融合（1..N シャード自動検出、任意の Q8_0 + Background Summary）：
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
+  --indexer-type q8_0 --include-background-summary
+
+# 3. ベース量子化ヒストグラムおよび注入された NoPE-Indexer メタデータ・テンソルの検証：
+python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
+  --gguf-path ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
+```
+
+### 方法 B：凍結 BF16 パッケージ化と GGUF v3 直接エクスポート（`merge-bf16` / `export-gguf`）
+
+HuggingFace `BF16` ディレクトリから構築する場合は、読み取り専用の凍結ベースシャードを変更せずゼロコピーで `NoPE-Indexer` コンパニオンシャード（`model-sparse-indexer.safetensors`）とパッケージ化し、標準準拠の **`GGUF v3`** バイナリ（`blk.{bid}.indexer.*` テンソルおよび `{arch}.attention.indexer.*` メタデータ付き）をストリーミング出力できます：
 
 ```bash
 # 1. 凍結 BF16 ベースシャード + NoPE-Indexer コンパニオンシャードのゼロコピー構築：
