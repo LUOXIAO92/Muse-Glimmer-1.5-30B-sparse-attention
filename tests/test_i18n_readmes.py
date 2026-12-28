@@ -36,6 +36,33 @@ REQUIRED_CHARTS: tuple[str, ...] = (
 REQUIRED_BACKGROUND_SUMMARY_SVG = "assets/nope_indexer_background_summary.svg"
 COMPANION_LINEAR_X_CHART = "assets/nope_indexer_e2e_speed_linear_x_comparison.png"
 
+REQUIRED_ARXIV_PROVENANCE_URLS: tuple[str, ...] = (
+    "https://arxiv.org/abs/2502.11089",
+    "https://arxiv.org/abs/2509.24663",
+    "https://arxiv.org/abs/2508.02124",
+    "https://arxiv.org/abs/2403.09636",
+    "https://arxiv.org/abs/1805.02867",
+    "https://arxiv.org/abs/2205.14135",
+    "https://arxiv.org/abs/2007.04825",
+    "https://arxiv.org/abs/2310.11960",
+)
+
+FORBIDDEN_SVG_FORMULA_TOKENS: tuple[str, ...] = (
+    "=",
+    "∑",
+    "Σ",
+    "π",
+    "λ",
+    "γ",
+    "ψ",
+    "α",
+    "σ",
+    "φ",
+    "softmax",
+    "ln(",
+    "exp(",
+)
+
 # Banned legacy & internal research shorthand that MUST NOT appear in README.md / README_zh.md / README_ja.md:
 FORBIDDEN_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Phase-2", re.compile(r"Phase-2", re.IGNORECASE)),
@@ -218,6 +245,285 @@ def _find_commonmark_bold_flanking_violations(text: str, source_name: str) -> li
     return violations
 
 
+_TEXT_LIKE_COMMANDS: tuple[str, ...] = (r"\text", r"\mathrm", r"\operatorname")
+_INLINE_FORBIDDEN_ESCAPES: tuple[str, ...] = (r"\_", r"\{", r"\}", r"\,", r"\;", r"\!")
+_DISPLAY_FORBIDDEN_ESCAPES: tuple[str, ...] = (r"\_", r"\{", r"\}")
+_ALLOWED_BEFORE_INLINE_MATH: frozenset[str] = frozenset({" ", "\t", "(", "["})
+_ALLOWED_AFTER_INLINE_MATH: frozenset[str] = frozenset(
+    {" ", "\t", ".", ",", ";", ":", ")", "]", "）", "，", "。", "、", "：", "；"}
+)
+
+
+def _github_heading_slug(raw_heading: str) -> str:
+    """Compute GitHub's exact cmark-gfm / github-slugger anchor ID for a Markdown heading."""
+    cleaned = raw_heading.strip().replace("`", "")
+    lowered = cleaned.lower()
+    kept: list[str] = []
+    for ch in lowered:
+        if ch in ("-", "_", " ") or unicodedata.category(ch)[0] in ("L", "M", "N"):
+            kept.append(ch)
+    return "".join(kept).replace(" ", "-")
+
+
+def _collect_github_heading_slugs(markdown_text: str) -> set[str]:
+    """Collect all GitHub heading anchor slugs (with duplicate -1, -2 suffixing) outside code fences."""
+    slugs: set[str] = set()
+    seen_counts: dict[str, int] = {}
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in markdown_text.splitlines():
+        stripped = line.lstrip()
+        m_fence = re.match(r"^(`{3,}|~{3,})", stripped)
+        if m_fence:
+            tok = m_fence.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = tok[0]
+                fence_len = len(tok)
+            elif (
+                tok[0] == fence_char
+                and len(tok) >= fence_len
+                and stripped[len(tok) :].strip() == ""
+            ):
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+
+        m_hdr = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if not m_hdr:
+            continue
+        base_slug = _github_heading_slug(m_hdr.group(2))
+        count = seen_counts.get(base_slug, 0)
+        seen_counts[base_slug] = count + 1
+        slugs.add(base_slug if count == 0 else f"{base_slug}-{count}")
+    return slugs
+
+
+def _find_underscores_in_text_commands(expr: str) -> list[str]:
+    """Return any \\text{...}, \\mathrm{...}, or \\operatorname{...} argument containing '_'."""
+    bad: list[str] = []
+    n = len(expr)
+    for cmd in _TEXT_LIKE_COMMANDS:
+        start = 0
+        while True:
+            idx = expr.find(cmd, start)
+            if idx == -1:
+                break
+            after = idx + len(cmd)
+            if after < n and expr[after].isalpha():
+                start = after
+                continue
+            pos = after
+            while pos < n and expr[pos].isspace():
+                pos += 1
+            if pos < n and expr[pos] == "{":
+                depth = 1
+                k = pos + 1
+                while k < n and depth > 0:
+                    if expr[k] == "{" and expr[k - 1] != "\\":
+                        depth += 1
+                    elif expr[k] == "}" and expr[k - 1] != "\\":
+                        depth -= 1
+                    k += 1
+                arg = expr[pos + 1 : k - 1] if depth == 0 else expr[pos + 1 :]
+                if "_" in arg:
+                    bad.append(f"{cmd}{{{arg}}}")
+                start = k
+            else:
+                start = after
+    return bad
+
+
+def _find_github_gfm_katex_math_violations(text: str, source_name: str) -> list[str]:
+    """Validate 100% GitHub cmark-gfm + KaTeX math rendering safety across Markdown prose."""
+    violations: list[str] = []
+    lines = text.splitlines()
+    total_lines = len(lines)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    in_display = False
+    display_open_line = 0
+    display_buf: list[str] = []
+
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
+        stripped = line.lstrip()
+        m_fence = re.match(r"^(`{3,}|~{3,})", stripped)
+        if not in_display and m_fence:
+            tok = m_fence.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = tok[0]
+                fence_len = len(tok)
+            elif (
+                tok[0] == fence_char
+                and len(tok) >= fence_len
+                and stripped[len(tok) :].strip() == ""
+            ):
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+
+        if in_display:
+            if line == "$$":
+                if not display_buf:
+                    violations.append(
+                        f"{source_name}:{display_open_line}: empty '$$' display math block"
+                    )
+                if idx + 1 < total_lines and lines[idx + 1] != "":
+                    violations.append(
+                        f"{source_name}:{line_no}: closing '$$' must be followed by a blank line"
+                    )
+                body = "\n".join(display_buf)
+                for bad_cmd in _find_underscores_in_text_commands(body):
+                    violations.append(
+                        f"{source_name}:{display_open_line}: '_' forbidden inside {bad_cmd}"
+                    )
+                for esc_tok in _DISPLAY_FORBIDDEN_ESCAPES:
+                    if esc_tok in body:
+                        violations.append(
+                            f"{source_name}:{display_open_line}: forbidden '{esc_tok}' inside '$$' block"
+                        )
+                in_display = False
+                display_buf = []
+                continue
+
+            if line.strip() == "":
+                violations.append(
+                    f"{source_name}:{line_no}: blank line forbidden inside '$$' display block "
+                    f"(opened at line {display_open_line})"
+                )
+            elif "$$" in line:
+                violations.append(
+                    f"{source_name}:{line_no}: non-column-0 or inline '$$' inside display block: {line!r}"
+                )
+            else:
+                display_buf.append(line)
+            continue
+
+        if line == "$$":
+            if idx > 0 and lines[idx - 1] != "":
+                violations.append(
+                    f"{source_name}:{line_no}: opening '$$' must be preceded by a blank line"
+                )
+            in_display = True
+            display_open_line = line_no
+            display_buf = []
+            continue
+
+        # Left-to-right inline code & inline math scanner on regular Markdown lines:
+        n = len(line)
+        i = 0
+        while i < n:
+            ch = line[i]
+            if ch == "`":
+                j = i
+                while j < n and line[j] == "`":
+                    j += 1
+                tick_len = j - i
+                k = j
+                found = -1
+                while k < n:
+                    if line[k] == "`":
+                        k2 = k
+                        while k2 < n and line[k2] == "`":
+                            k2 += 1
+                        if k2 - k == tick_len:
+                            found = k
+                            break
+                        k = k2
+                    else:
+                        k += 1
+                if found != -1:
+                    i = found + tick_len
+                    continue
+                i = j
+                continue
+
+            if ch == "$" and not (i > 0 and line[i - 1] == "\\"):
+                if i + 1 < n and line[i + 1] == "$":
+                    violations.append(
+                        f"{source_name}:{line_no}: '$$' must sit alone at column 0 on its own line: {line!r}"
+                    )
+                    break
+
+                # Locate closing unescaped single '$':
+                k = i + 1
+                close_idx = -1
+                while k < n:
+                    if line[k] == "$" and line[k - 1] != "\\":
+                        if k + 1 < n and line[k + 1] == "$":
+                            violations.append(
+                                f"{source_name}:{line_no}: unexpected '$$' on inline line: {line!r}"
+                            )
+                            close_idx = -2
+                            break
+                        close_idx = k
+                        break
+                    k += 1
+
+                if close_idx == -2:
+                    break
+                if close_idx == -1:
+                    violations.append(
+                        f"{source_name}:{line_no}: unclosed inline '$' delimiter: {line!r}"
+                    )
+                    break
+
+                inner = line[i + 1 : close_idx]
+                span_repr = f"${inner}$"
+                if not inner or inner[0].isspace() or inner[-1].isspace():
+                    violations.append(
+                        f"{source_name}:{line_no}: empty or space-padded inline math {span_repr!r}"
+                    )
+                if "`" in inner:
+                    violations.append(
+                        f"{source_name}:{line_no}: backtick forbidden inside inline math {span_repr!r}"
+                    )
+                for bad_cmd in _find_underscores_in_text_commands(inner):
+                    violations.append(
+                        f"{source_name}:{line_no}: '_' forbidden inside {bad_cmd} in {span_repr!r}"
+                    )
+                for esc_tok in _INLINE_FORBIDDEN_ESCAPES:
+                    if esc_tok in inner:
+                        violations.append(
+                            f"{source_name}:{line_no}: cmark-gfm unsafe escape '{esc_tok}' in inline math {span_repr!r}"
+                        )
+                if inner.count("_") > 1:
+                    violations.append(
+                        f"{source_name}:{line_no}: >1 '_' ({inner.count('_')}) in inline math risks cmark-gfm <em> pairing: {span_repr!r}"
+                    )
+
+                prev_ch = line[i - 1] if i > 0 else None
+                next_ch = line[close_idx + 1] if close_idx + 1 < n else None
+                if prev_ch is not None and prev_ch not in _ALLOWED_BEFORE_INLINE_MATH:
+                    violations.append(
+                        f"{source_name}:{line_no}: missing space before inline math (prev={prev_ch!r}) around {span_repr!r}"
+                    )
+                if next_ch is not None and next_ch not in _ALLOWED_AFTER_INLINE_MATH:
+                    violations.append(
+                        f"{source_name}:{line_no}: missing space after inline math (next={next_ch!r}) around {span_repr!r}"
+                    )
+
+                i = close_idx + 1
+                continue
+
+            i += 1
+
+    if in_display:
+        violations.append(
+            f"{source_name}:{display_open_line}: unclosed '$$' display math block at EOF"
+        )
+
+    return violations
+
+
 class TestMultilingualReadmes(unittest.TestCase):
     """Validates ``README.md``, ``README_zh.md``, and ``README_ja.md`` on CPU."""
 
@@ -284,6 +590,7 @@ class TestMultilingualReadmes(unittest.TestCase):
         svg_tree = ET.parse(svg_path)
         svg_root = svg_tree.getroot()
         self.assertTrue(svg_root.tag.endswith("svg"), f"Unexpected SVG root tag: {svg_root.tag}")
+        svg_text_labels: list[str] = []
         for elem in svg_tree.iter():
             local_tag = elem.tag.rsplit("}", 1)[-1].lower()
             self.assertNotIn(local_tag, ("script", "foreignobject"))
@@ -299,9 +606,61 @@ class TestMultilingualReadmes(unittest.TestCase):
                     val_lower,
                     f"External HTTPS reference in SVG {attr_name}={attr_val!r}",
                 )
+            if local_tag in ("text", "tspan"):
+                chunks = [elem.text or "", elem.tail or ""]
+                combined = "".join(chunks).strip()
+                if combined:
+                    svg_text_labels.append(combined)
+                    lower_txt = combined.lower()
+                    for forbidden_tok in FORBIDDEN_SVG_FORMULA_TOKENS:
+                        chk_hay = lower_txt if forbidden_tok.isascii() and forbidden_tok.isalpha() else combined
+                        if forbidden_tok in ("ln(", "exp(", "softmax"):
+                            self.assertNotIn(
+                                forbidden_tok,
+                                lower_txt,
+                                f"Formula token {forbidden_tok!r} forbidden inside Vaswani SVG text {combined!r}",
+                            )
+                        else:
+                            self.assertNotIn(
+                                forbidden_tok,
+                                chk_hay,
+                                f"Formula symbol {forbidden_tok!r} forbidden inside Vaswani SVG text {combined!r}",
+                            )
 
+        self.assertGreaterEqual(
+            len(svg_text_labels),
+            18,
+            f"Expected >= 18 Vaswani module labels in {REQUIRED_BACKGROUND_SUMMARY_SVG}, got {len(svg_text_labels)}",
+        )
+
+        banned_highlights_headings = {
+            "## Highlights",
+            "## 核心亮点",
+            "## 主な特長",
+            "## ハイライト",
+        }
         for filename in README_SWITCHERS:
             txt = self._read_readme(filename)
+            h2_lines = [ln.strip() for ln in txt.splitlines() if ln.startswith("## ")]
+            for banned_h2 in banned_highlights_headings:
+                self.assertNotIn(
+                    banned_h2,
+                    h2_lines,
+                    f"{filename} must drop verbose {banned_h2!r} section in user-first layout",
+                )
+            # First H2 must be Table of Contents / 目录 / 目次, followed by Benchmarks -> Quickstart -> GGUF:
+            self.assertIn(
+                h2_lines[0],
+                {"## Table of Contents", "## 目录", "## 目次"},
+                f"First H2 in {filename} must be Table of Contents, got {h2_lines[0]!r}",
+            )
+            self.assertTrue(h2_lines[1].startswith("## 1. ") and "256k" in h2_lines[1])
+            self.assertTrue(h2_lines[2].startswith("## 2. ") and "vLLM" in h2_lines[2])
+            self.assertTrue(h2_lines[3].startswith("## 3. ") and "GGUF" in h2_lines[3])
+            self.assertTrue(h2_lines[4].startswith("## 4. "))
+
+            heading_slugs = _collect_github_heading_slugs(txt)
+            anchor_targets: list[str] = []
             for chart_rel in (*REQUIRED_CHARTS, REQUIRED_BACKGROUND_SUMMARY_SVG):
                 self.assertRegex(
                     txt,
@@ -320,7 +679,17 @@ class TestMultilingualReadmes(unittest.TestCase):
             )
             for raw_target in MARKDOWN_LINK_RX.findall(txt):
                 target = raw_target.strip()
-                if target.startswith(("http://", "https://", "mailto:", "#")):
+                if target.startswith("#"):
+                    slug = target[1:]
+                    anchor_targets.append(slug)
+                    self.assertIn(
+                        slug,
+                        heading_slugs,
+                        f"Broken internal TOC/heading anchor {target!r} in {filename}; "
+                        f"available heading slugs: {sorted(heading_slugs)}",
+                    )
+                    continue
+                if target.startswith(("http://", "https://", "mailto:")):
                     continue
                 rel_file = target.split("#", 1)[0]
                 if not rel_file:
@@ -329,6 +698,11 @@ class TestMultilingualReadmes(unittest.TestCase):
                     (REPO_ROOT / rel_file).exists(),
                     f"Broken relative link in {filename}: {target}",
                 )
+            self.assertGreaterEqual(
+                len(anchor_targets),
+                9,
+                f"{filename} TOC should contain >= 9 internal #anchor links (sections 1..6 + 4.1..4.3)",
+            )
 
         bench_report = (REPO_ROOT / "reports" / "nope_indexer_benchmarks_and_prefill.md").read_text(
             encoding="utf-8"
@@ -395,8 +769,18 @@ class TestMultilingualReadmes(unittest.TestCase):
         )
         for filename in README_SWITCHERS:
             txt = self._read_readme(filename)
-            for token in required_tokens:
+            for token in (*required_tokens, *REQUIRED_ARXIV_PROVENANCE_URLS):
                 self.assertIn(token, txt, f"{filename} missing required token: {token!r}")
+
+        bench_report = (REPO_ROOT / "reports" / "nope_indexer_benchmarks_and_prefill.md").read_text(
+            encoding="utf-8"
+        )
+        for arxiv_url in REQUIRED_ARXIV_PROVENANCE_URLS:
+            self.assertIn(
+                arxiv_url,
+                bench_report,
+                f"reports/nope_indexer_benchmarks_and_prefill.md missing provenance URL: {arxiv_url!r}",
+            )
 
     def test_05_zero_markdown_tables_across_all_readmes(self) -> None:
         table_sep_rx = re.compile(r"\|\s*:?-{3,}:?")
@@ -487,6 +871,72 @@ class TestMultilingualReadmes(unittest.TestCase):
             all_violations,
             [],
             "CommonMark/GitHub bold '**' flanking-delimiter violations detected:\n"
+            + "\n".join(all_violations),
+        )
+
+    def test_08_github_gfm_katex_math_safety_across_all_active_docs(self) -> None:
+        # Negative self-checks against the exact GitHub cmark-gfm + KaTeX failure modes:
+        failing_samples = (
+            ("underscore-in-text", r"Layer uses $\text{rope\_theta} = 0$ here."),
+            ("inline-escaped-braces", r"Across $\ell \in \{3, 7\}$ layers."),
+            (
+                "inline-thinspace-and-multi-underscore",
+                r"Query $\tilde{q}_{t,h} = 3.87\,\text{qk\_norm}(W_Q^{(h)} h_t)$.",
+            ),
+            ("single-line-display", "Equation:\n\n$$a = b$$\n"),
+            ("indented-display", "1. Item:\n\n   $$\n   a = b\n   $$\n"),
+            ("missing-blank-before-display", "Paragraph\n$$\na = b\n$$\n"),
+            ("missing-blank-after-display", "\n$$\na = b\n$$\nParagraph\n"),
+            ("multi-underscore-inline", "Pairs $u_a + u_b$ into italics."),
+            ("underscore-in-operatorname", "$$\ny = \\operatorname{qk_norm}(x)\n$$\n"),
+            ("backtick-in-math", "Bad $`code`$ span."),
+            ("cjk-no-space-inline", "超块$b$内"),
+        )
+        for label, sample in failing_samples:
+            self.assertTrue(
+                _find_github_gfm_katex_math_violations(sample, f"<neg-{label}>"),
+                f"Expected GFM+KaTeX math detector to reject [{label}]: {sample!r}",
+            )
+
+        # Positive self-check on valid GitHub-safe inline + column-0 multi-line display math:
+        clean_sample = (
+            "Across `rope_theta = 0` layers with group $g = \\lfloor h / 16 \\rfloor$ and超块 $b$，\n"
+            "\n"
+            "$$\n"
+            "\\tilde{q}_{t,h} = 3.87 \\operatorname{QKNorm}\\left(W_Q^{(h)} h_t\\right)\n"
+            "$$\n"
+            "\n"
+            "Next paragraph with `MUSE_SPARSE_MODE=nope_indexer` and $n_{\\text{rem}} > 0$.\n"
+        ).replace("and超块", "and 超块")
+        self.assertEqual(
+            _find_github_gfm_katex_math_violations(clean_sample, "<pos-clean>"),
+            [],
+        )
+
+        active_docs: list[Path] = [
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "README_zh.md",
+            REPO_ROOT / "README_ja.md",
+            REPO_ROOT / "archive" / "README.md",
+            *sorted((REPO_ROOT / "reports").glob("*.md")),
+        ]
+        self.assertGreaterEqual(len(active_docs), 6)
+
+        all_violations: list[str] = []
+        for doc_path in active_docs:
+            self.assertTrue(doc_path.is_file(), f"Missing active doc: {doc_path}")
+            rel_name = str(doc_path.relative_to(REPO_ROOT))
+            all_violations.extend(
+                _find_github_gfm_katex_math_violations(
+                    doc_path.read_text(encoding="utf-8"),
+                    rel_name,
+                )
+            )
+
+        self.assertEqual(
+            all_violations,
+            [],
+            "GitHub cmark-gfm + KaTeX math rendering violations detected:\n"
             + "\n".join(all_violations),
         )
 

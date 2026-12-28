@@ -14,8 +14,9 @@ Writes:
      breakdown with ±1σ SE error bars).
   4. ``assets/nope_indexer_e2e_speed_linear_x_comparison.png`` (Companion proportional
      Linear-X & Linear-Y ``0→256k`` / ``0→128k`` E2E speed & 39-SWA breakdown comparison).
-  5. ``assets/nope_indexer_background_summary.svg`` (Standalone GitHub-CSP-safe vector SVG
-     schematic of the 4-stage Adaptive Background Summary & Zero-Double-Counting Online-LSE merge).
+  5. ``assets/nope_indexer_background_summary.svg`` (Standalone GitHub-CSP-safe formula-free
+     Vaswani-style vector block-flow schematic of the 13 Global NoPE layers with switchable
+     Background Summary and Online-LSE merge).
 """
 
 from __future__ import annotations
@@ -2801,981 +2802,364 @@ def _svg_card_header(
     return lines
 
 
-def render_background_summary_svg(out_path: Path) -> None:
-    """Emit pure, GitHub-CSP-safe standalone XML SVG for the 4-stage Background Summary & Online-LSE merge."""
-    parts: list[str] = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 700" width="1280" height="700" role="img" aria-labelledby="bg-sum-title bg-sum-desc">',
-        "  <title id=\"bg-sum-title\">Adaptive Background Summary &amp; Zero-Double-Counting Online-LSE Merge</title>",
-        "  <desc id=\"bg-sum-desc\">Four-stage schematic of 64-token value-salience compression, parameter-free dyadic 2^m pyramid pooling, disjoint unselected remainder n_rem log-mass bias, and pre-gate Online-LSE partition fusion with runtime MUSE_SPARSE_BACKGROUND_SUMMARY=1|0 switch across the 13 Global NoPE layers of Muse-Glimmer-1.5-30B.</desc>",
-        "  <defs>",
-    ]
+def _svg_ortho_arrow(
+    pts: list[tuple[float, float]],
+    *,
+    r: float = 9.0,
+    stroke: str = "#1E293B",
+    sw: float = 2.0,
+    dash: str | None = None,
+    marker_end: str | None = "arr-dark",
+    tip_pullback: float = 2.6,
+) -> str:
+    """Build an orthogonal rounded-corner SVG path with sub-pixel arrowhead pullback."""
+    if len(pts) < 2:
+        raise ValueError("Need at least 2 points for an arrow path")
+    work = list(pts)
+    if marker_end is not None and tip_pullback > 0.0:
+        (x_prev, y_prev), (x_end, y_end) = work[-2], work[-1]
+        dx = x_end - x_prev
+        dy = y_end - y_prev
+        seg_len = math.hypot(dx, dy)
+        if seg_len > tip_pullback + 1.0:
+            scale = (seg_len - tip_pullback) / seg_len
+            work[-1] = (x_prev + dx * scale, y_prev + dy * scale)
 
-    markers = [
-        ("arr-blue", "#2563EB"),
-        ("arr-violet", "#7C3AED"),
-        ("arr-emerald", "#059669"),
-        ("arr-teal", "#0D9488"),
-        ("arr-amber", "#D97706"),
-        ("arr-slate", "#475569"),
-    ]
-    for mid, mcol in markers:
-        parts.extend(
-            [
-                f'    <marker id="{mid}" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">',
-                f'      <path d="M 0.5 1.2 L 9.2 5 L 0.5 8.8 z" fill="{mcol}"/>',
-                "    </marker>",
-            ]
-        )
-    parts.append("  </defs>")
-
-    # Explicit opaque canvas background + subtle frame for identical GitHub Light & Dark rendering:
-    parts.append(_svg_rect(0, 0, 1280, 700, fill="#FFFFFF", rx=10))
-    parts.append(_svg_rect(1, 1, 1278, 698, fill="none", stroke="#CBD5E1", sw=1.4, rx=9.5))
-
-    # Top Title & Subtitle Banner
-    parts.append(
-        _svg_text(
-            640,
-            34,
-            "Adaptive Background Summary & Zero-Double-Counting Online-LSE Merge (13 Global NoPE Layers)",
-            size=17.5,
-            fill="#0F172A",
-            weight="bold",
-            anchor="middle",
-        )
-    )
-    parts.append(
-        _svg_text(
-            640,
-            56,
-            "100% Frozen 30.5B Backbone  •  Uncompressed BF16 Main KV + 72 B/vec 4-Bit Cache  •  Identical 68.38 MiB FP8 Weights (MUSE_SPARSE_BACKGROUND_SUMMARY=1|0)",
-            size=10.8,
-            fill="#475569",
-            anchor="middle",
-        )
-    )
-    parts.append('  <line x1="20" y1="70" x2="1260" y2="70" stroke="#E2E8F0" stroke-width="1.2"/>')
-
-    # ==========================================================================
-    # STAGE 1 CARD (Top-Left: x=20..412, y=82..364, w=392, h=282)
-    # ==========================================================================
-    s1x, s1y, s1w, s1h = 20, 82, 392, 282
-    parts.append(_svg_rect(s1x, s1y, s1w, s1h, fill="#F8FAFC", stroke="#93C5FD", sw=1.6, rx=10))
-    parts.extend(
-        _svg_card_header(
-            s1x,
-            s1y,
-            s1w,
-            "STAGE 1",
-            "64-Token Value-Salience Pooling",
-            badge_fill="#2563EB",
-            title_fill="#1E3A8A",
-        )
-    )
-
-    # 4 x (P=16) physical KV pages diagram
-    p_w, p_gap = 84.0, 7.3
-    p_x0 = s1x + 17.0
-    p_y0 = s1y + 46.0
-    for idx in range(4):
-        px = p_x0 + idx * (p_w + p_gap)
-        lbl = f"Page 4n+{idx}" if idx > 0 else "Page 4n"
-        parts.append(_svg_rect(px, p_y0, p_w, 26, fill="#EFF6FF", stroke="#3B82F6", sw=1.15, rx=5))
-        parts.append(
-            _svg_text(
-                px + p_w / 2.0,
-                p_y0 + 16.5,
-                f"{lbl} (16t)",
-                size=8.35,
-                fill="#1E3A8A",
-                weight="bold",
-                anchor="middle",
-            )
-        )
-
-    # Converging collector bar -> Salience & Slot Residual pills
-    bar_y = p_y0 + 33.0
-    c_p0 = p_x0 + p_w / 2.0
-    c_p1 = p_x0 + (p_w + p_gap) + p_w / 2.0
-    c_p2 = p_x0 + 2 * (p_w + p_gap) + p_w / 2.0
-    c_p3 = p_x0 + 3 * (p_w + p_gap) + p_w / 2.0
-    parts.append(
-        f'  <path d="M {c_p0:g} {p_y0 + 26:g} L {c_p0:g} {bar_y:g} L {c_p3:g} {bar_y:g} L {c_p3:g} {p_y0 + 26:g}"'
-        ' fill="none" stroke="#64748B" stroke-width="1.2"/>'
-    )
-    parts.append(
-        f'  <line x1="{c_p1:g}" y1="{p_y0 + 26:g}" x2="{c_p1:g}" y2="{bar_y:g}" stroke="#64748B" stroke-width="1.2"/>'
-    )
-    parts.append(
-        f'  <line x1="{c_p2:g}" y1="{p_y0 + 26:g}" x2="{c_p2:g}" y2="{bar_y:g}" stroke="#64748B" stroke-width="1.2"/>'
-    )
-    parts.append(
-        f'  <line x1="{s1x + 104:g}" y1="{bar_y:g}" x2="{s1x + 104:g}" y2="{bar_y + 11:g}" stroke="#2563EB" stroke-width="1.3" marker-end="url(#arr-blue)"/>'
-    )
-    parts.append(
-        f'  <line x1="{s1x + 288:g}" y1="{bar_y:g}" x2="{s1x + 288:g}" y2="{bar_y + 11:g}" stroke="#2563EB" stroke-width="1.3" marker-end="url(#arr-blue)"/>'
-    )
-
-    op_y = bar_y + 13.0
-    parts.append(_svg_rect(s1x + 16, op_y, 176, 24, fill="#DBEAFE", stroke="#2563EB", sw=1.1, rx=5))
-    parts.append(
-        _svg_text(
-            s1x + 104,
-            op_y + 15.5,
-            "Value Salience  π_{n,i}",
-            size=9.4,
-            fill="#1E3A8A",
-            weight="bold",
-            anchor="middle",
-            rich=True,
-        )
-    )
-    parts.append(_svg_rect(s1x + 200, op_y, 176, 24, fill="#EDE9FE", stroke="#7C3AED", sw=1.1, rx=5))
-    parts.append(
-        _svg_text(
-            s1x + 288,
-            op_y + 15.5,
-            "Slot MLP  φ_{K/V}(x + E_{intra})",
-            size=9.2,
-            fill="#4C1D95",
-            weight="bold",
-            anchor="middle",
-            rich=True,
-        )
-    )
-
-    # Equations box inside Stage 1
-    f1_y = op_y + 32.0
-    parts.append(_svg_rect(s1x + 14, f1_y, s1w - 28, 108, fill="#FFFFFF", stroke="#CBD5E1", sw=1.15, rx=7))
-    parts.append(
-        _svg_text(
-            s1x + 24,
-            f1_y + 21,
-            "π_{n,i} = softmax_{i}( ⟨w_{dma}, V_{n,i}⟩ )    (masked −∞ for i ≥ c_{n})",
-            size=9.8,
-            fill="#0F172A",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s1x + 24,
-            f1_y + 44,
-            "φ_{K/V}(z) = W_{2} · SiLU(W_{1} z),    E_{intra} ∈ ℝ^{2 × 64 × 128}",
-            size=9.7,
-            fill="#334155",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s1x + 24,
-            f1_y + 68,
-            "K̄_{n}^{(0)} = Σ_{i=0}^{63} π_{n,i} · [ K̃_{n,i} + φ_{K}(K̃_{n,i} + E_{intra,K,i}) ]",
-            size=9.8,
-            fill="#1E3A8A",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s1x + 24,
-            f1_y + 92,
-            "V̄_{n}^{(0)} = Σ_{i=0}^{63} π_{n,i} · [ V_{n,i} + φ_{V}(V_{n,i} + E_{intra,V,i}) ]",
-            size=9.8,
-            fill="#1E3A8A",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s1x + s1w / 2.0,
-            s1y + s1h - 11,
-            "64 tok = 4 × (P=16) pages • valid count c_{n} ∈ [1, 64] • 72 B/vec 4-bit cache",
-            size=8.95,
-            fill="#475569",
-            anchor="middle",
-            rich=True,
-        )
-    )
-
-    # ==========================================================================
-    # STAGE 2 CARD (Top-Center: x=442..834, y=82..364, w=392, h=282)
-    # ==========================================================================
-    s2x, s2y, s2w, s2h = 442, 82, 392, 282
-    parts.append(_svg_rect(s2x, s2y, s2w, s2h, fill="#F8FAFC", stroke="#C4B5FD", sw=1.6, rx=10))
-    parts.extend(
-        _svg_card_header(
-            s2x,
-            s2y,
-            s2w,
-            "STAGE 2",
-            "Parameter-Free Dyadic 2^{m} Pyramid",
-            badge_fill="#7C3AED",
-            title_fill="#4C1D95",
-            rich_title=True,
-        )
-    )
-
-    # Adaptive slot cap C_max(B_eff) 4-pill strip
-    caps = [
-        ("B_{eff} ≤ 1k", "C_{max} ≤ 64"),
-        ("B_{eff} = 2k", "C_{max} ≤ 128"),
-        ("B_{eff} = 4k", "C_{max} ≤ 512"),
-        ("B_{eff} ≥ 8k", "C_{max} ≤ 1,024"),
-    ]
-    cw, cgap = 84.5, 8.0
-    cx0, cy0 = s2x + 15.0, s2y + 45.0
-    for idx, (top_t, bot_t) in enumerate(caps):
-        cx = cx0 + idx * (cw + cgap)
-        is_def = idx == 2
-        parts.append(
-            _svg_rect(
-                cx,
-                cy0,
-                cw,
-                36,
-                fill="#EDE9FE" if is_def else "#FFFFFF",
-                stroke="#7C3AED" if is_def else "#CBD5E1",
-                sw=1.4 if is_def else 1.0,
-                rx=5,
-            )
-        )
-        parts.append(
-            _svg_text(
-                cx + cw / 2.0,
-                cy0 + 14,
-                top_t,
-                size=8.8,
-                fill="#4C1D95" if is_def else "#475569",
-                weight="bold",
-                anchor="middle",
-                rich=True,
-            )
-        )
-        parts.append(
-            _svg_text(
-                cx + cw / 2.0,
-                cy0 + 28.5,
-                bot_t,
-                size=9.1,
-                fill="#1E1B4B" if is_def else "#0F172A",
-                weight="bold",
-                anchor="middle",
-                rich=True,
-            )
-        )
-
-    # Dyadic 2^m pooling visual tree
-    ty0 = cy0 + 45.0
-    u_labels = [
-        "(K̄^{(0)}, c_{b·2m})",
-        "(K̄^{(0)}, c_{b·2m+1})",
-        "• • •",
-        "(K̄^{(0)}, c_{(b+1)2m−1})",
-    ]
-    uw = [96.0, 102.0, 34.0, 114.0]
-    ugap = 5.3
-    ux_cur = s2x + 15.0
-    u_centers: list[float] = []
-    for lbl, w_box in zip(u_labels, uw):
-        u_centers.append(ux_cur + w_box / 2.0)
-        if lbl == "• • •":
-            parts.append(
-                _svg_text(ux_cur + w_box / 2.0, ty0 + 15, lbl, size=10.0, fill="#64748B", weight="bold", anchor="middle")
-            )
+    cmds: list[str] = [f"M {work[0][0]:g} {work[0][1]:g}"]
+    for idx in range(1, len(work) - 1):
+        x0, y0 = work[idx - 1]
+        x1, y1 = work[idx]
+        x2, y2 = work[idx + 1]
+        v1x, v1y = x1 - x0, y1 - y0
+        v2x, v2y = x2 - x1, y2 - y1
+        len1 = math.hypot(v1x, v1y)
+        len2 = math.hypot(v2x, v2y)
+        rc = min(r, len1 * 0.45, len2 * 0.45)
+        if rc < 0.5:
+            cmds.append(f"L {x1:g} {y1:g}")
         else:
-            parts.append(_svg_rect(ux_cur, ty0, w_box, 22, fill="#EFF6FF", stroke="#60A5FA", sw=1.0, rx=4))
-            parts.append(
-                _svg_text(
-                    ux_cur + w_box / 2.0,
-                    ty0 + 15,
-                    lbl,
-                    size=8.4,
-                    fill="#1E3A8A",
-                    weight="bold",
-                    anchor="middle",
-                    rich=True,
-                )
-            )
-        ux_cur += w_box + ugap
+            sx = x1 - (v1x / len1) * rc
+            sy = y1 - (v1y / len1) * rc
+            ex = x1 + (v2x / len2) * rc
+            ey = y1 + (v2y / len2) * rc
+            cmds.append(f"L {sx:g} {sy:g}")
+            cmds.append(f"Q {x1:g} {y1:g} {ex:g} {ey:g}")
+    cmds.append(f"L {work[-1][0]:g} {work[-1][1]:g}")
 
-    sb_y = ty0 + 34.0
-    for idx in (0, 1, 3):
-        parts.append(
-            f'  <line x1="{u_centers[idx]:g}" y1="{ty0 + 22:g}" x2="{s2x + s2w / 2.0:g}" y2="{sb_y:g}"'
-            ' stroke="#7C3AED" stroke-width="1.15"/>'
-        )
-    parts.append(_svg_rect(s2x + 42, sb_y, s2w - 84, 23, fill="#F5F3FF", stroke="#7C3AED", sw=1.35, rx=5))
-    parts.append(
-        _svg_text(
-            s2x + s2w / 2.0,
-            sb_y + 15.5,
-            "Dyadic Super-Block b   (span B_{bg} = 64 · 2^{m} tok)",
-            size=9.5,
-            fill="#4C1D95",
-            weight="bold",
-            anchor="middle",
-            rich=True,
-        )
-    )
+    attrs = [
+        f'd="{" ".join(cmds)}"',
+        'fill="none"',
+        f'stroke="{stroke}"',
+        f'stroke-width="{sw:g}"',
+        'stroke-linecap="round"',
+        'stroke-linejoin="round"',
+    ]
+    if dash:
+        attrs.append(f'stroke-dasharray="{dash}"')
+    if marker_end:
+        attrs.append(f'marker-end="url(#{marker_end})"')
+    return f"  <path {' '.join(attrs)}/>"
 
-    # Equations box inside Stage 2
-    f2_y = sb_y + 30.0
-    parts.append(_svg_rect(s2x + 14, f2_y, s2w - 28, 78, fill="#FFFFFF", stroke="#CBD5E1", sw=1.15, rx=7))
-    parts.append(
-        _svg_text(
-            s2x + 24,
-            f2_y + 21,
-            "m = max(0, ⌈log_{2}( N / (64 · C_{eff}) )⌉),    N_{bg} = ⌈N / B_{bg}⌉ ≤ C_{eff}",
-            size=9.6,
-            fill="#0F172A",
-            rich=True,
+
+def _svg_vaswani_box(
+    box_id: str,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    label: str,
+    *,
+    fill: str,
+    stroke: str = "#1E293B",
+    sw: float = 2.0,
+    rx: float = 8.0,
+    font_size: float = 11.4,
+    text_fill: str = "#0F172A",
+) -> list[str]:
+    """Render a classic Vaswani-style pastel rounded module block with subtle shadow."""
+    cx = x + w / 2.0
+    cy = y + h / 2.0 + font_size * 0.35
+    return [
+        f'  <g id="{_esc(box_id)}">',
+        f'    <rect x="{x + 1.8:g}" y="{y + 2.2:g}" width="{w:g}" height="{h:g}" rx="{rx:g}" fill="#0F172A" fill-opacity="0.07"/>',
+        f'    <rect x="{x:g}" y="{y:g}" width="{w:g}" height="{h:g}" rx="{rx:g}" fill="{fill}" stroke="{stroke}" stroke-width="{sw:g}"/>',
+        f'    <text x="{cx:g}" y="{cy:g}" font-family="{SVG_FONT_SANS}" font-size="{font_size:g}" font-weight="bold" fill="{text_fill}" text-anchor="middle">{_esc(label)}</text>',
+        "  </g>",
+    ]
+
+
+def _svg_operator_circle(
+    op_id: str,
+    cx: float,
+    cy: float,
+    *,
+    kind: str,
+    r: float = 15.0,
+    stroke: str = "#1E293B",
+    sw: float = 2.0,
+) -> list[str]:
+    """Render a crisp geometric circular operator node (residual add or multiplicative gate)."""
+    lines = [
+        f'  <g id="{_esc(op_id)}">',
+        f'    <circle cx="{cx + 1.4:g}" cy="{cy + 1.8:g}" r="{r:g}" fill="#0F172A" fill-opacity="0.07"/>',
+        f'    <circle cx="{cx:g}" cy="{cy:g}" r="{r:g}" fill="#FFFFFF" stroke="{stroke}" stroke-width="{sw:g}"/>',
+    ]
+    if kind == "add":
+        arm = 7.2
+        lines.append(
+            f'    <line x1="{cx - arm:g}" y1="{cy:g}" x2="{cx + arm:g}" y2="{cy:g}" stroke="{stroke}" stroke-width="2.1" stroke-linecap="round"/>'
         )
+        lines.append(
+            f'    <line x1="{cx:g}" y1="{cy - arm:g}" x2="{cx:g}" y2="{cy + arm:g}" stroke="{stroke}" stroke-width="2.1" stroke-linecap="round"/>'
+        )
+    elif kind == "mul":
+        lines.append(
+            f'    <circle cx="{cx:g}" cy="{cy:g}" r="3.6" fill="{stroke}"/>'
+        )
+    else:
+        raise ValueError(f"Unsupported operator kind: {kind!r}")
+    lines.append("  </g>")
+    return lines
+
+
+def render_background_summary_svg(out_path: Path) -> None:
+    """Emit formula-free Vaswani-style block-flow architecture SVG for the 13 Global NoPE layers."""
+    parts: list[str] = [
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 860" width="900" height="860" role="img" aria-labelledby="bg-sum-title bg-sum-desc">',
+        '  <title id="bg-sum-title">Global NoPE Layer Block Architecture with Switchable Background Summary</title>',
+        '  <desc id="bg-sum-desc">Formula-free bottom-to-top block-flow schematic of the 13 Global NoPE layers showing Routing, Exact KV, Switchable Background Summary, Gate Bypass, Online-LSE Merge, and Residual connections.</desc>',
+        "  <defs>",
+        '    <marker id="arr-dark" viewBox="0 0 10 10" refX="7.0" refY="5.0" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">',
+        '      <path d="M 0.5 1.0 L 9.5 5.0 L 0.5 9.0 z" fill="#1E293B"/>',
+        "    </marker>",
+        '    <marker id="arr-purple" viewBox="0 0 10 10" refX="7.0" refY="5.0" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">',
+        '      <path d="M 0.5 1.0 L 9.5 5.0 L 0.5 9.0 z" fill="#6D28D9"/>',
+        "    </marker>",
+        "  </defs>",
+    ]
+
+    # Opaque white canvas background + subtle card border for identical GitHub Light & Dark display:
+    parts.append(_svg_rect(0, 0, 900, 860, fill="#FFFFFF", rx=12))
+    parts.append(_svg_rect(1, 1, 898, 858, fill="none", stroke="#CBD5E1", sw=1.4, rx=11.5))
+
+    # ==========================================================================
+    # OUTER 13x LAYER FRAME (Vaswani Nx container: x=92..876, y=68..780)
+    # ==========================================================================
+    parts.append('  <!-- Outer 13x Global NoPE Layer Frame -->')
+    parts.append(
+        '  <rect x="94.5" y="71" width="784" height="712" rx="20" fill="#0F172A" fill-opacity="0.05"/>'
     )
     parts.append(
-        _svg_text(
-            s2x + 24,
-            f2_y + 44,
-            "K̄_{b}^{(m)} = [ Σ_{u ∈ G(b)} c_{u} K̄_{u}^{(0)} ] / max(1, Σ_{u ∈ G(b)} c_{u})",
-            size=9.6,
-            fill="#4C1D95",
-            weight="bold",
-            rich=True,
-        )
+        _svg_rect(92, 68, 784, 712, fill="#F3F4F6", stroke="#1E293B", sw=2.3, rx=20)
     )
     parts.append(
-        _svg_text(
-            s2x + 24,
-            f2_y + 66,
-            "V̄_{b}^{(m)} = [ Σ_{u ∈ G(b)} c_{u} V̄_{u}^{(0)} ] / max(1, Σ_{u ∈ G(b)} c_{u})",
-            size=9.6,
-            fill="#4C1D95",
-            weight="bold",
-            rich=True,
-        )
+        _svg_text(46, 418, "13×", size=23, fill="#0F172A", weight="bold", anchor="middle")
     )
     parts.append(
-        _svg_text(
-            s2x + s2w / 2.0,
-            s2y + s2h - 11,
-            "0 extra parameters • Bounds summary slots @ 128k–256k+ (never starves P=16)",
-            size=8.9,
-            fill="#475569",
-            anchor="middle",
-        )
+        _svg_text(46, 441, "Global NoPE", size=11.2, fill="#334155", weight="bold", anchor="middle")
+    )
+    parts.append(
+        _svg_text(46, 457, "Layers", size=11.2, fill="#334155", weight="bold", anchor="middle")
     )
 
     # ==========================================================================
-    # STAGE 3 CARD (Top-Right: x=864..1260, y=82..364, w=396, h=282)
+    # SWITCHABLE BACKGROUND SUMMARY SUB-CONTAINER (Lane 3: x=506..716, y=374..612)
     # ==========================================================================
-    s3x, s3y, s3w, s3h = 864, 82, 396, 282
-    parts.append(_svg_rect(s3x, s3y, s3w, s3h, fill="#F8FAFC", stroke="#A78BFA", sw=1.6, rx=10))
-    parts.extend(
-        _svg_card_header(
-            s3x,
-            s3y,
-            s3w,
-            "STAGE 3",
-            "Disjoint n_{rem} & +ln(n_{rem}) Mass Bias",
-            badge_fill="#6D28D9",
-            title_fill="#4C1D95",
-            rich_title=True,
+    parts.append('  <!-- Switchable Background Summary Sub-Container -->')
+    parts.append(
+        _svg_rect(
+            506,
+            374,
+            210,
+            238,
+            fill="#FAF5FF",
+            stroke="#6D28D9",
+            sw=1.8,
+            rx=12,
+            dash="6,4",
         )
     )
-
-    # Visual block diagram of P=16 pages inside dyadic block b
+    # Clean top-right corner header inside the dashed container (right of x=560 exit shaft):
     parts.append(
         _svg_text(
-            s3x + 16,
-            s3y + 54,
-            "Completed-Past Block b  ((b+1)·B_{bg} ≤ t_{start}, 8 × P=16 pages):",
-            size=9.05,
-            fill="#334155",
-            weight="bold",
-            rich=True,
-        )
-    )
-    sel_set = {0, 3, 5}
-    cell_w, cell_gap = 41.5, 4.5
-    cell_x0, cell_y0 = s3x + 16.0, s3y + 62.0
-    for pidx in range(8):
-        cx = cell_x0 + pidx * (cell_w + cell_gap)
-        is_sel = pidx in sel_set
-        parts.append(
-            _svg_rect(
-                cx,
-                cell_y0,
-                cell_w,
-                34,
-                fill="#DCFCE7" if is_sel else "#EDE9FE",
-                stroke="#059669" if is_sel else "#7C3AED",
-                sw=1.35,
-                rx=4.5,
-            )
-        )
-        parts.append(
-            _svg_text(
-                cx + cell_w / 2.0,
-                cell_y0 + 13,
-                f"p{pidx}",
-                size=8.6,
-                fill="#065F46" if is_sel else "#4C1D95",
-                weight="bold",
-                anchor="middle",
-            )
-        )
-        parts.append(
-            _svg_text(
-                cx + cell_w / 2.0,
-                cell_y0 + 27.5,
-                "∈ S_{t}" if is_sel else "+16t",
-                size=8.4,
-                fill="#059669" if is_sel else "#6D28D9",
-                weight="bold",
-                anchor="middle",
-                rich=is_sel,
-            )
-        )
-
-    # Legend pills right under the 8 page cells
-    leg_y = cell_y0 + 41.0
-    parts.append(_svg_rect(s3x + 16, leg_y, 176, 20, fill="#ECFDF5", stroke="#10B981", sw=1.0, rx=4))
-    parts.append(
-        _svg_text(
-            s3x + 104,
-            leg_y + 13.5,
-            "Selected S_{t} → Exact KV (0)",
-            size=8.55,
-            fill="#065F46",
-            weight="bold",
-            anchor="middle",
-            rich=True,
-        )
-    )
-    parts.append(_svg_rect(s3x + 198, leg_y, 182, 20, fill="#F5F3FF", stroke="#8B5CF6", sw=1.0, rx=4))
-    parts.append(
-        _svg_text(
-            s3x + 289,
-            leg_y + 13.5,
-            "Unselected ¬S_{t} → n_{rem} = 80t",
-            size=8.55,
-            fill="#4C1D95",
-            weight="bold",
-            anchor="middle",
-            rich=True,
-        )
-    )
-
-    # Equations box inside Stage 3
-    f3_y = leg_y + 27.0
-    parts.append(_svg_rect(s3x + 14, f3_y, s3w - 28, 108, fill="#FFFFFF", stroke="#CBD5E1", sw=1.15, rx=7))
-    parts.append(
-        _svg_text(
-            s3x + 23,
-            f3_y + 20,
-            "n_{rem,t,b} = I[(b+1)B_{bg} ≤ t_{start}] · Σ_{p ∈ b \\ S(t)} valid_tok(p)",
-            size=9.35,
-            fill="#0F172A",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s3x + 23,
-            f3_y + 43,
-            "• n_{rem,t,b} = 0  ⇒  s_{t,h,b}^{bg} = −∞   (Zero Double-Counting)",
-            size=9.35,
-            fill="#B91C1C",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s3x + 23,
-            f3_y + 66,
-            "• n_{rem,t,b} > 0  ⇒  s_{t,h,b}^{bg} = α_{h} ⟨q̃_{t,h}, K̄_{b}^{(m)}⟩ / √d + ln(n_{rem,t,b})",
-            size=9.2,
-            fill="#4C1D95",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s3x + 23,
-            f3_y + 90,
-            "L_{bg} = ln Σ_{b} exp(s_{t,h,b}^{bg}),   u_{bg} = Σ_{b} softmax_{b}(s^{bg}) · V̄_{b}^{(m)}",
-            size=9.25,
-            fill="#1E293B",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s3x + s3w / 2.0,
-            s3y + s3h - 11,
-            "Strict causal guard (b+1)B_{bg} ≤ t_{start} prevents any future-token leakage",
-            size=8.9,
-            fill="#475569",
-            anchor="middle",
-            rich=True,
-        )
-    )
-
-    # ==========================================================================
-    # BOTTOM-LEFT CARD: EXACT P=16 SELECTED KV BRANCH (x=20..400, y=400..682)
-    # ==========================================================================
-    bx1, by1, bw1, bh1 = 20, 400, 380, 282
-    parts.append(_svg_rect(bx1, by1, bw1, bh1, fill="#F8FAFC", stroke="#6EE7B7", sw=1.6, rx=10))
-    parts.extend(
-        _svg_card_header(
-            bx1,
-            by1,
-            bw1,
-            "EXACT KV",
-            "Selected P=16 BF16 Branch (S_{t})",
-            badge_fill="#059669",
-            title_fill="#065F46",
-            badge_w=74.0,
-            rich_title=True,
-        )
-    )
-
-    parts.append(_svg_rect(bx1 + 14, by1 + 46, bw1 - 28, 84, fill="#ECFDF5", stroke="#34D399", sw=1.15, rx=7))
-    parts.append(
-        _svg_text(
-            bx1 + 24,
-            by1 + 64,
-            "Decoupled Pure-NoPE 4×4 → P=16 Page Indexer",
+            635,
+            394,
+            "Background Summary",
             size=10.0,
-            fill="#065F46",
+            fill="#5B21B6",
             weight="bold",
+            anchor="middle",
         )
     )
     parts.append(
         _svg_text(
-            bx1 + 24,
-            by1 + 83,
-            "• Exact token q_{t} + causal Q_TILE=16 tile-max (0 RoPE)",
-            size=9.3,
-            fill="#1E293B",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            bx1 + 24,
-            by1 + 101,
-            "• 4-Bit Index Cache: 72 B/vec (58.5 MiB @ 128k)",
-            size=9.3,
-            fill="#1E293B",
-        )
-    )
-    parts.append(
-        _svg_text(
-            bx1 + 24,
-            by1 + 119,
-            "• S_{t} = Anchors (Sink 64 + Tail 448/192) ∪ Top-K Pages",
-            size=9.3,
-            fill="#065F46",
-            weight="bold",
-            rich=True,
-        )
-    )
-
-    parts.append(_svg_rect(bx1 + 14, by1 + 138, bw1 - 28, 114, fill="#FFFFFF", stroke="#CBD5E1", sw=1.15, rx=7))
-    parts.append(
-        _svg_text(
-            bx1 + 24,
-            by1 + 158,
-            "Exact Uncompressed BF16 Main KV Attention (32Q : 2KV)",
-            size=9.8,
-            fill="#0F172A",
-            weight="bold",
-        )
-    )
-    parts.append(
-        _svg_text(
-            bx1 + 24,
-            by1 + 181,
-            "L_{slc} = ln Σ_{j ∈ T(S(t))} exp( ⟨q̃_{t,h}, k̃_{j}⟩ / √d )",
-            size=9.65,
-            fill="#065F46",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            bx1 + 24,
-            by1 + 204,
-            "u_{slc} = Σ_{j ∈ T(S(t))} softmax_{j}( ⟨q̃_{t,h}, k̃_{j}⟩ / √d ) · v_{j}",
-            size=9.65,
-            fill="#065F46",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            bx1 + 24,
-            by1 + 230,
-            "Active Budget Law:   B_{anc} + B_{slc,dyn} + N_{bg} ≤ B_{eff}",
+            635,
+            409,
+            "(ON / OFF)",
             size=9.5,
-            fill="#1E3A8A",
+            fill="#6D28D9",
             weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            bx1 + 24,
-            by1 + 246,
-            "(Dense passthrough with zero drift whenever N ≤ B_{eff})",
-            size=8.75,
-            fill="#475569",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            bx1 + bw1 / 2.0,
-            by1 + bh1 - 11,
-            "Fused Triton P=16 Flash-Prefill & Split-K FULL-CUDAGraph Decode",
-            size=8.85,
-            fill="#475569",
             anchor="middle",
         )
     )
 
     # ==========================================================================
-    # STAGE 4 CARD (Bottom-Center: x=430..950, y=400..682, w=520, h=282)
+    # DATAFLOW ARROWS & JUNCTIONS (Drawn beneath module borders or terminating cleanly)
     # ==========================================================================
-    s4x, s4y, s4w, s4h = 430, 400, 520, 282
-    parts.append(_svg_rect(s4x, s4y, s4w, s4h, fill="#F8FAFC", stroke="#60A5FA", sw=1.7, rx=10))
+    parts.append('  <!-- Bottom-to-Top Orthogonal Rounded-Corner Dataflow Arrows -->')
+
+    # 1. Hidden States -> Input RMSNorm + Left-Rail Residual Bypass up to Circle (+)
+    parts.append(_svg_ortho_arrow([(498, 804), (498, 748)]))
+    parts.append('  <circle cx="498" cy="764" r="3.5" fill="#1E293B"/>')
+    parts.append(
+        _svg_ortho_arrow(
+            [(498, 764), (116, 764), (116, 98), (483, 98)],
+            r=12.0,
+        )
+    )
+
+    # 2. Fan-out Bus from Input RMSNorm (y=710) to the parallel vertical lanes (y=686)
+    parts.append('  <line x1="498" y1="710" x2="498" y2="686" stroke="#1E293B" stroke-width="2.0" stroke-linecap="round"/>')
+    parts.append('  <circle cx="498" cy="686" r="3.3" fill="#1E293B"/>')
+    parts.append('  <circle cx="394" cy="686" r="3.3" fill="#1E293B"/>')
+    # To Lane 1: NoPE-Indexer (center x=214)
+    parts.append(_svg_ortho_arrow([(498, 686), (214, 686), (214, 660)], r=9.0))
+    # To Lane 2: Q / K / V Linear (center x=394)
+    parts.append(_svg_ortho_arrow([(394, 686), (394, 660)]))
+    # To Lane 4: Gate Linear (center x=799)
+    parts.append(_svg_ortho_arrow([(498, 686), (799, 686), (799, 660)], r=9.0))
+
+    # 3. Lane 1 Internal Arrows (Routing Lane: x=214)
+    parts.append(_svg_ortho_arrow([(214, 622), (214, 560)]))
+    parts.append(_svg_ortho_arrow([(214, 522), (214, 460)]))
+    # Top-K Page Select -> Exact Page Attention (solid)
+    parts.append(_svg_ortho_arrow([(288, 441), (316, 441)]))
+    # Top-K Page Select -> Background Attention (dashed complement mask with clean bridge hop over x=436)
+    parts.append(
+        '  <path d="M 214 422 L 214 401 Q 214 394 221 394 L 429.5 394 A 6.5 6.5 0 0 1 442.5 394'
+        ' L 475 394 Q 482 394 482 401 L 482 425 Q 482 432 489 432 L 521.4 432"'
+        ' fill="none" stroke="#6D28D9" stroke-width="1.9" stroke-dasharray="5.5,3.8"'
+        ' stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-purple)"/>'
+    )
+
+    # 4. Lane 2 Internal Arrows (Exact KV Lane: x=394)
+    parts.append(_svg_ortho_arrow([(394, 622), (394, 596)]))
+    # From QK Norm: direct Q bypass (x=328) + KV through BF16 KV Cache (x=408) -> Exact Page Attention
+    parts.append(_svg_ortho_arrow([(328, 558), (328, 460)]))
+    parts.append(_svg_ortho_arrow([(408, 558), (408, 532)]))
+    parts.append(_svg_ortho_arrow([(408, 494), (408, 460)]))
+
+    # 5. Q / K / V Feed from QK Norm (right edge x=472, y=577) into Background Summary
+    parts.append(_svg_ortho_arrow([(472, 577), (524, 577)]))
+    parts.append('  <circle cx="493" cy="577" r="3.2" fill="#1E293B"/>')
+    parts.append(_svg_ortho_arrow([(493, 577), (493, 448), (524, 448)], r=7.0))
+
+    # 6. Lane 3 Internal Arrows (Background Summary: center x=608)
+    parts.append(_svg_ortho_arrow([(608, 558), (608, 528)]))
+    parts.append(_svg_ortho_arrow([(608, 490), (608, 460)]))
+
+    # 7. Symmetric Convergence into Online-LSE Merge (x=436 from Exact, x=560 from Background)
+    parts.append(_svg_ortho_arrow([(436, 422), (436, 344)]))
+    parts.append(_svg_ortho_arrow([(560, 422), (560, 344)]))
+
+    # 8. Lane 4 Internal Arrows (Gate Bypass Lane: x=799 -> Multiplicative Circle)
+    parts.append(_svg_ortho_arrow([(799, 622), (799, 532)]))
+    parts.append(_svg_ortho_arrow([(799, 494), (799, 268), (513, 268)], r=11.0))
+
+    # 9. Upper Convergence Spine Arrows (x=498)
+    parts.append(_svg_ortho_arrow([(498, 306), (498, 283)]))
+    parts.append(_svg_ortho_arrow([(498, 253), (498, 230)]))
+    parts.append(_svg_ortho_arrow([(498, 194), (498, 171)]))
+    parts.append(_svg_ortho_arrow([(498, 135), (498, 113)]))
+    parts.append(_svg_ortho_arrow([(498, 83), (498, 52)]))
+
+    # ==========================================================================
+    # MODULE BLOCKS & OPERATOR CIRCLES (Strict Zero-Formula 1-4 Word Module Labels)
+    # ==========================================================================
+    parts.append('  <!-- Bottom Entry & Input Normalization -->')
     parts.extend(
-        _svg_card_header(
-            s4x,
-            s4y,
-            s4w,
-            "STAGE 4",
-            "Calibrated Pre-Gate Online-LSE Partition Merge",
-            badge_fill="#1D4ED8",
-            title_fill="#1E3A8A",
+        _svg_vaswani_box("box-hidden-states", 413, 804, 170, 38, "Hidden States", fill="#E2E8F0")
+    )
+    parts.extend(
+        _svg_vaswani_box("box-input-norm", 408, 710, 180, 38, "Input RMSNorm", fill="#FEF9C3")
+    )
+
+    parts.append('  <!-- Lane 1: Routing Lane (Sky Blue #BAE6FD) -->')
+    parts.extend(
+        _svg_vaswani_box("box-nope-indexer", 140, 622, 148, 38, "NoPE-Indexer", fill="#BAE6FD")
+    )
+    parts.extend(
+        _svg_vaswani_box("box-index-cache", 140, 522, 148, 38, "4-Bit Index Cache", fill="#BAE6FD")
+    )
+    parts.extend(
+        _svg_vaswani_box("box-topk-select", 140, 422, 148, 38, "Top-K Page Select", fill="#BAE6FD")
+    )
+
+    parts.append('  <!-- Lane 2: Exact KV Lane (Soft Peach #FED7AA) -->')
+    parts.extend(
+        _svg_vaswani_box("box-qkv-linear", 316, 622, 156, 38, "Q / K / V Linear", fill="#FED7AA")
+    )
+    parts.extend(
+        _svg_vaswani_box("box-qk-norm", 316, 558, 156, 38, "QK Norm", fill="#FED7AA")
+    )
+    parts.extend(
+        _svg_vaswani_box("box-bf16-kv-cache", 344, 494, 128, 38, "BF16 KV Cache", fill="#FED7AA", font_size=10.9)
+    )
+    parts.extend(
+        _svg_vaswani_box("box-exact-attn", 316, 422, 156, 38, "Exact Page Attention", fill="#FED7AA", font_size=10.8)
+    )
+
+    parts.append('  <!-- Lane 3: Switchable Background Summary Blocks (Soft Lavender #DDD6FE) -->')
+    parts.extend(
+        _svg_vaswani_box(
+            "box-salience-pool",
+            524,
+            558,
+            168,
+            38,
+            "64-Token Salience Pool",
+            fill="#DDD6FE",
+            font_size=10.6,
+        )
+    )
+    parts.extend(
+        _svg_vaswani_box("box-dyadic-pyramid", 524, 490, 168, 38, "Dyadic Pyramid", fill="#DDD6FE")
+    )
+    parts.extend(
+        _svg_vaswani_box(
+            "box-bg-attn",
+            524,
+            422,
+            168,
+            38,
+            "Background Attention",
+            fill="#DDD6FE",
+            font_size=10.8,
         )
     )
 
-    # 4a & 4b side-by-side calibration boxes
-    c4_y = s4y + 46.0
-    parts.append(_svg_rect(s4x + 14, c4_y, 238, 66, fill="#FFFFFF", stroke="#93C5FD", sw=1.15, rx=7))
-    parts.append(
-        _svg_text(
-            s4x + 24,
-            c4_y + 18,
-            "1. Horizon-Remainder Scale γ_{rem}",
-            size=9.6,
-            fill="#1E3A8A",
-            weight="bold",
-            rich=True,
-        )
+    parts.append('  <!-- Lane 4: Gate Bypass Lane (Soft Pink #FADADD) -->')
+    parts.extend(
+        _svg_vaswani_box("box-gate-linear", 738, 622, 122, 38, "Gate Linear", fill="#FADADD")
     )
-    parts.append(
-        _svg_text(s4x + 24, c4_y + 38, "N_{rem,t} = Σ_{b} n_{rem,t,b}", size=9.5, fill="#0F172A", rich=True)
-    )
-    parts.append(
-        _svg_text(
-            s4x + 24,
-            c4_y + 56,
-            "γ_{rem} = min(1, B_{slc} / max(1, N_{rem,t}))",
-            size=9.4,
-            fill="#1E3A8A",
-            weight="bold",
-            rich=True,
-        )
+    parts.extend(
+        _svg_vaswani_box("box-sigmoid", 738, 494, 122, 38, "Sigmoid", fill="#FADADD")
     )
 
-    parts.append(_svg_rect(s4x + 266, c4_y, 240, 66, fill="#FFFFFF", stroke="#93C5FD", sw=1.15, rx=7))
-    parts.append(
-        _svg_text(
-            s4x + 276,
-            c4_y + 18,
-            "2. Query-Gate Calibration ψ_{t,h}",
-            size=9.6,
-            fill="#1E3A8A",
-            weight="bold",
-            rich=True,
-        )
+    parts.append('  <!-- Upper Convergence Stack & Top Output -->')
+    parts.extend(
+        _svg_vaswani_box("box-online-lse", 400, 306, 196, 38, "Online-LSE Merge", fill="#BBF7D0")
     )
-    parts.append(
-        _svg_text(
-            s4x + 276,
-            c4_y + 38,
-            "g_{t} = σ(gate_proj(h_{t})) ∈ (0, 1)^{32×128}",
-            size=9.3,
-            fill="#0F172A",
-            rich=True,
-        )
+    parts.extend(_svg_operator_circle("op-gate-mul", 498, 268, kind="mul", r=15.0))
+    parts.extend(
+        _svg_vaswani_box("box-output-linear", 413, 194, 170, 36, "Output Linear", fill="#E2E8F0")
     )
-    parts.append(
-        _svg_text(
-            s4x + 276,
-            c4_y + 56,
-            "ψ_{t,h} = δ_{h} + ⟨w_{ψ,h}, [q̃_{t,h} ; g_{t,h}]⟩",
-            size=9.45,
-            fill="#1E3A8A",
-            weight="bold",
-            rich=True,
-        )
+    parts.extend(
+        _svg_vaswani_box("box-post-norm", 405, 135, 186, 36, "Post-Attn RMSNorm", fill="#FEF9C3")
     )
-
-    # 4c Online-LSE Mixing Weight box (y = 522..580, center = 551)
-    m4_y = s4y + 122.0
-    parts.append(_svg_rect(s4x + 14, m4_y, s4w - 28, 58, fill="#EFF6FF", stroke="#2563EB", sw=1.5, rx=7))
-    parts.append(
-        _svg_text(
-            s4x + 24,
-            m4_y + 19,
-            "3. Disjoint Two-Partition Online-LSE Mixing Weight (FP32):",
-            size=9.7,
-            fill="#1E3A8A",
-            weight="bold",
-        )
-    )
-    parts.append(
-        _svg_text(
-            s4x + 24,
-            m4_y + 43,
-            "λ_{bg} = σ( L_{bg} + ln(γ_{rem}) + ψ_{t,h} − L_{slc} )    [ 0 if N_{rem,t} = 0 or BG = 0 ]",
-            size=10.2,
-            fill="#0F172A",
-            weight="bold",
-            rich=True,
-        )
-    )
-
-    # 4d Pre-Gate Convex Combination box (y = 590..660, center = 625)
-    u4_y = s4y + 190.0
-    parts.append(_svg_rect(s4x + 14, u4_y, s4w - 28, 68, fill="#ECFDF5", stroke="#059669", sw=1.5, rx=7))
-    parts.append(
-        _svg_text(
-            s4x + 24,
-            u4_y + 19,
-            "4. Pre-Gate Convex Combination (Strictly BEFORE frozen gate_proj & o_proj):",
-            size=9.7,
-            fill="#065F46",
-            weight="bold",
-        )
-    )
-    parts.append(
-        _svg_text(
-            s4x + 24,
-            u4_y + 42,
-            "u_{fused} = (1 − λ_{bg}) · u_{slc} + λ_{bg} · u_{bg}",
-            size=11.4,
-            fill="#065F46",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s4x + 24,
-            u4_y + 60,
-            "Exact partition identity at α_{h}=1, γ_{rem}=1, ψ_{t,h}=0 :   1 − λ_{bg} = exp(L_{slc}) / (exp(L_{slc}) + exp(L_{bg}))",
-            size=9.0,
-            fill="#334155",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            s4x + s4w / 2.0,
-            s4y + s4h - 9,
-            "Merges exact & summary denominators in O(1) register space without re-scanning KV tokens",
-            size=8.85,
-            fill="#475569",
-            anchor="middle",
-        )
-    )
-
-    # ==========================================================================
-    # RIGHT COLUMN (x=980..1260, y=400..682): ON/OFF SWITCH + FROZEN GATE/O_PROJ
-    # ==========================================================================
-    rx, ry, rw = 980, 400, 280
-    # Top Switch Card (y=400..572, h=172)
-    parts.append(_svg_rect(rx, ry, rw, 172, fill="#F8FAFC", stroke="#F59E0B", sw=1.6, rx=10))
-    parts.append(_svg_rect(rx + 12, ry + 10, rw - 24, 22, fill="#FEF3C7", stroke="#F59E0B", sw=1.0, rx=5))
-    parts.append(
-        _svg_text(
-            rx + rw / 2.0,
-            ry + 25,
-            "MUSE_SPARSE_BACKGROUND_SUMMARY",
-            size=9.4,
-            fill="#92400E",
-            weight="bold",
-            anchor="middle",
-            family=SVG_FONT_MONO,
-        )
-    )
-
-    # ON pill
-    parts.append(_svg_rect(rx + 12, ry + 40, rw - 24, 58, fill="#F5F3FF", stroke="#7C3AED", sw=1.3, rx=6))
-    parts.append(
-        _svg_text(
-            rx + 22,
-            ry + 57,
-            "= 1  (ON, Default):  λ_{bg} ∈ (0, 1)",
-            size=9.6,
-            fill="#4C1D95",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            rx + 22,
-            ry + 74,
-            "• Dyadic 64·2^{m} tail summaries active",
-            size=8.9,
-            fill="#1E293B",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(rx + 22, ry + 90, "• Cuts 32k diffuse KL (−3.1% / −8.7% @ 1k)", size=8.9, fill="#4C1D95", weight="bold")
-    )
-
-    # OFF pill (center y = 535, aligns cleanly with Stage 4 box 3 y=522..580!)
-    parts.append(_svg_rect(rx + 12, ry + 106, rw - 24, 56, fill="#F0FDFA", stroke="#0D9488", sw=1.3, rx=6))
-    parts.append(
-        _svg_text(
-            rx + 22,
-            ry + 123,
-            "= 0  (OFF):  λ_{bg} = 0,  N_{bg} = 0",
-            size=9.6,
-            fill="#115E59",
-            weight="bold",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            rx + 22,
-            ry + 140,
-            "• 100% B_{eff} → exact P=16 KV pages",
-            size=8.9,
-            fill="#1E293B",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(rx + 22, ry + 155, "• 2.20× 256k TTFT & +11.1% Decode TPS", size=8.9, fill="#0F766E", weight="bold")
-    )
-
-    # Bottom Frozen Gate & o_proj Card (y=584..682, h=98)
-    gy, gh = 584, 98
-    parts.append(_svg_rect(rx, gy, rw, gh, fill="#ECFDF5", stroke="#059669", sw=1.6, rx=10))
-    parts.append(
-        _svg_text(
-            rx + rw / 2.0,
-            gy + 22,
-            "Frozen Base Gate & Output Proj",
-            size=10.8,
-            fill="#065F46",
-            weight="bold",
-            anchor="middle",
-        )
-    )
-    parts.append(_svg_rect(rx + 12, gy + 31, rw - 24, 32, fill="#FFFFFF", stroke="#34D399", sw=1.15, rx=6))
-    parts.append(
-        _svg_text(
-            rx + rw / 2.0,
-            gy + 51.5,
-            "y_{t} = o_proj( σ(gate_proj(h_{t})) ⊙ u_{fused} )",
-            size=9.85,
-            fill="#0F172A",
-            weight="bold",
-            anchor="middle",
-            rich=True,
-        )
-    )
-    parts.append(
-        _svg_text(
-            rx + rw / 2.0,
-            gy + 82,
-            "100% Frozen 30.5B Base  •  0 Retraining",
-            size=8.95,
-            fill="#065F46",
-            weight="bold",
-            anchor="middle",
-        )
-    )
-
-    # ==========================================================================
-    # CONNECTING VECTOR ARROWS (Zero Crossings, Wide Open Channels)
-    # ==========================================================================
-    # 1. Stage 1 -> Stage 2
-    parts.append(
-        '  <line x1="412" y1="223" x2="440" y2="223" stroke="#2563EB" stroke-width="2.1" marker-end="url(#arr-blue)"/>'
-    )
-    # 2. Stage 2 -> Stage 3
-    parts.append(
-        '  <line x1="834" y1="223" x2="862" y2="223" stroke="#7C3AED" stroke-width="2.1" marker-end="url(#arr-violet)"/>'
-    )
-    # 3. Exact KV Branch (Unselected Mask ¬S_t) -> Stage 3 via open corridor y=382
-    parts.append(
-        '  <path d="M 332 400 L 332 382 L 888 382 L 888 366" fill="none" stroke="#0D9488" stroke-width="1.75"'
-        ' stroke-dasharray="5,3.5" marker-end="url(#arr-teal)"/>'
-    )
-    parts.append(_svg_rect(432, 371, 358, 22, fill="#F0FDFA", stroke="#5EEAD4", sw=1.0, rx=5))
-    parts.append(
-        _svg_text(
-            611,
-            385.5,
-            "Complement Mask ¬S_{t}  (Selected S_{t} Excluded from n_{rem})",
-            size=8.9,
-            fill="#0F766E",
-            weight="bold",
-            anchor="middle",
-            rich=True,
-        )
-    )
-
-    # 4. Stage 3 (u_bg, L_bg) -> Stage 4 straight vertical drop at x=920
-    parts.append(
-        '  <line x1="920" y1="364" x2="920" y2="398" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arr-violet)"/>'
-    )
-    parts.append(_svg_rect(932, 371, 94, 22, fill="#F5F3FF", stroke="#C4B5FD", sw=1.0, rx=5))
-    parts.append(
-        _svg_text(
-            979,
-            385.5,
-            "(u_{bg}, L_{bg})",
-            size=9.2,
-            fill="#4C1D95",
-            weight="bold",
-            anchor="middle",
-            rich=True,
-        )
-    )
-
-    # 5. Exact KV Branch (u_slc, L_slc) -> Stage 4
-    parts.append(
-        '  <line x1="400" y1="551" x2="428" y2="551" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-emerald)"/>'
-    )
-
-    # 6. ON/OFF Switch -> Stage 4 Mixing Weight box
-    parts.append(
-        '  <line x1="980" y1="548" x2="952" y2="548" stroke="#D97706" stroke-width="1.9" stroke-dasharray="4,3" marker-end="url(#arr-amber)"/>'
-    )
-
-    # 7. Stage 4 u_fused -> Frozen Base Gate & o_proj
-    parts.append(
-        '  <line x1="950" y1="628" x2="978" y2="628" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-emerald)"/>'
+    parts.extend(_svg_operator_circle("op-residual-add", 498, 98, kind="add", r=15.0))
+    parts.extend(
+        _svg_vaswani_box("box-layer-output", 413, 14, 170, 38, "Layer Output", fill="#E2E8F0")
     )
 
     parts.append("</svg>")

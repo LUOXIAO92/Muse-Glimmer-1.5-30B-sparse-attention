@@ -10,7 +10,7 @@
 - [`assets/nope_indexer_e2e_speed_and_breakdown.png`](../assets/nope_indexer_e2e_speed_and_breakdown.png) (4-panel all-linear-Y End-to-End `1k–256k` `TTFT`, `Prefilling tok/s`, `CUDAGraph Decode TPS` across `NVFP4` & `GGUF Q4_K_M`, and `39-SWA / 13-Global / 52-MLP` breakdown with `±1σ` SE error bars)
 - [`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](../assets/nope_indexer_e2e_speed_linear_x_comparison.png) (Companion all-linear X & Y `0→256k` / `0→128k` proportional token-axis view showing `≥64k` spans `75%` of the context window and `O(N)` rays vs `O(N²)` parabolas)
 - [`assets/nope_indexer_quantized_hero.png`](../assets/nope_indexer_quantized_hero.png) (All-linear Panel A `1k–256k` `NVFP4 vLLM` & `GGUF Q4_K_M CUDAGraph` speed + horizontal accuracy parity, `RULER`, `32k` KL, and `1k` `Background Summary ON/OFF`)
-- [`assets/nope_indexer_background_summary.svg`](../assets/nope_indexer_background_summary.svg) (Standalone vector schematic of the 4-stage Adaptive Background Summary & Zero-Double-Counting Pre-Gate `Online-LSE` partition merge with runtime `MUSE_SPARSE_BACKGROUND_SUMMARY=1|0` switch)
+- [`assets/nope_indexer_background_summary.svg`](../assets/nope_indexer_background_summary.svg) (Formula-free Vaswani-style vector block-flow schematic of the 13 Global NoPE layers with Routing, Exact KV, Switchable Background Summary, Gate Bypass, and Pre-Gate `Online-LSE` partition merge)
 
 ---
 
@@ -210,7 +210,7 @@ Unlike finite-sample binary QA suites, exact per-token softcapped logit KL (`fin
 
 ## 5. Official Model Card Benchmarks (`±1σ` Binomial SE & Honest Variance Framing)
 
-Every binary evaluation suite below reports exact item count `n` and binomial standard error $\text{SE} = \sqrt{\hat{p}(1-\hat{p})/n}$.
+Every binary evaluation suite below reports exact item count `n` and binomial standard error $\mathrm{SE} = \sqrt{\hat{p}(1 - \hat{p}) / n}$.
 
 | Backbone & Configuration | `MLCR (AA)` `94.4k` (`n=28`) | `MMMU Pro` (`n=60`) | `ScreenSpot-Pro` (`n=48`) |
 | :--- | :---: | :---: | :---: |
@@ -235,63 +235,110 @@ Every binary evaluation suite below reports exact item count `n` and binomial st
 
 ### 5.1 How Adaptive Background Summary & Zero-Double-Counting Online-LSE Work
 
-![Adaptive Background Summary & Zero-Double-Counting Online-LSE Merge](../assets/nope_indexer_background_summary.svg)
+![Global NoPE Layer Block Architecture with Switchable Background Summary](../assets/nope_indexer_background_summary.svg)
 
-Across each of the 13 Global NoPE layers $\ell \in \{3, 7, 11, \dots, 51\}$ ($H_q = 32$, $H_{kv} = 2$, $16{:}1$ GQA group $g = \lfloor h / 16 \rfloor \in \{0, 1\}$, $d = 128$, $\text{rope\_theta} = 0$), the frozen `30.5B` backbone maps post-norm hidden states $h_t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries/keys, values, and pre-output sigmoid gates:
+Across each of the 13 Global NoPE layers (`[3, 7, 11, ..., 51]`, `32 Q : 2 KV` with 16:1 GQA group $g = \lfloor h / 16 \rfloor$, head dimension $d = 128$, and `rope_theta = 0`), the frozen `30.5B` backbone maps post-norm hidden states $h_t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries and keys, values, and pre-output sigmoid gates (`gate_proj`):
 
-$$\tilde{q}_{t,h} = 3.87 \cdot \text{qk\_norm}\!\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \text{qk\_norm}\!\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\!\left(W_{\text{gate}}^{(h)} h_t\right) \in (0, 1)^d$$
+$$
+\tilde{q}_{t,h} = 3.87 \operatorname{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \operatorname{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right) \in (0, 1)^d
+$$
 
-Whenever $N \le B_{\text{eff}}$, `NoPE-Indexer` executes unmodified causal dense attention (`is_dense_passthrough = True`, zero short-context drift). In the sparse regime ($N > B_{\text{eff}}$), the decoupled Pure-NoPE `4×4 → P=16` indexer selects physical `16`-token pages $\mathcal{S}_{t,g} = \mathcal{S}_{\text{anc}} \cup \mathcal{S}_{\text{topk},t,g}$ ($B_{\text{anc}} = 64 + 448 = 512$ tokens for $B_{\text{eff}} \ge 4{,}096$; $64 + 192 = 256$ tokens for $1{,}024 \le B_{\text{eff}} < 4{,}096$), while the optional Background Summary branch ([`src/muse_sparse/attention/background_summary.py`](../src/muse_sparse/attention/background_summary.py)) summarizes unselected completed-past tokens in four stages:
+Whenever $N \le B_{\text{eff}}$, `NoPE-Indexer` executes unmodified causal dense attention (`is_dense_passthrough = True`, zero short-context drift). In the sparse regime ($N > B_{\text{eff}}$), the decoupled Pure-NoPE `4×4 → P=16` indexer selects physical `16`-token pages $\mathcal{S}_{t,g}$ (combining fixed sink/tail anchors $\mathcal{S}_{\text{anc}}$ of `512` tokens for budgets $\ge 4096$ or `256` tokens for `1024..2048` with retrieved top-K pages $\mathcal{S}_{\text{topk}}$), while the optional Background Summary branch ([`src/muse_sparse/attention/background_summary.py`](../src/muse_sparse/attention/background_summary.py)) summarizes unselected completed-past tokens in four stages:
 
-1. **Stage 1 — Base `64`-Token Value-Salience Pooling (`BackgroundSummaryBranch.compress_base_blocks64`)**:
-   Every $B_0 = 64$ contiguous KV tokens ($4 \times (P{=}16)$ physical pages, block index $n \in \{0, \dots, \lceil N/64 \rceil - 1\}$, valid token count $c_n = \min(64, N - 64n) \in [1, 64]$) are pooled per KV head $g$ using value-driven salience weights $\pi_{n,i}^{(g)}$ and intra-block slot-embedding residual MLPs (`SiLU`):
+#### Stage 1 — Base 64-Token Value-Salience Pooling (`BackgroundSummaryBranch.compress_base_blocks64`)
 
-   $$a_{n,i}^{(g)} = \begin{cases} \langle w_{\text{dma}}^{(g)}, V_{n,i}^{(g)} \rangle, & 0 \le i < c_n \\ -\infty, & c_n \le i < 64 \end{cases}, \qquad \pi_{n,i}^{(g)} = \frac{\exp\!\left(a_{n,i}^{(g)}\right)}{\sum_{j=0}^{c_n - 1} \exp\!\left(a_{n,j}^{(g)}\right)}$$
+Every contiguous `64`-token KV block (`4` physical `P = 16` pages, block index $n$, valid token count $c_n = \min(64, N - 64n)$) is pooled per KV head $g$ using value-driven salience weights $\pi_{n,i}^{(g)}$ and intra-block slot-embedding residual MLPs (`SiLU`):
 
-   $$\phi_K^{(g)}(z) = W_{\text{cmp},K2}^{(g)}\,\text{SiLU}\!\left(W_{\text{cmp},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{cmp},V2}^{(g)}\,\text{SiLU}\!\left(W_{\text{cmp},V1}^{(g)} z\right)$$
+$$
+a_{n,i}^{(g)} = \begin{cases} \langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle, & 0 \le i < c_n \\ -\infty, & c_n \le i < 64 \end{cases}, \qquad \pi_{n,i}^{(g)} = \frac{\exp\left(a_{n,i}^{(g)}\right)}{\sum_{j=0}^{c_n - 1} \exp\left(a_{n,j}^{(g)}\right)}
+$$
 
-   $$\bar{K}_n^{(0),(g)} = \sum_{i=0}^{63} \pi_{n,i}^{(g)} \left(\tilde{K}_{n,i}^{(g)} + \phi_K^{(g)}\!\left(\tilde{K}_{n,i}^{(g)} + E_{\text{intra},K,i}^{(g)}\right)\right), \qquad \bar{V}_n^{(0),(g)} = \sum_{i=0}^{63} \pi_{n,i}^{(g)} \left(V_{n,i}^{(g)} + \phi_V^{(g)}\!\left(V_{n,i}^{(g)} + E_{\text{intra},V,i}^{(g)}\right)\right)$$
+$$
+\phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
+$$
 
-   where $E_{\text{intra},K}, E_{\text{intra},V} \in \mathbb{R}^{2 \times 64 \times 128}$, $w_{\text{dma}} \in \mathbb{R}^{2 \times 128}$ (zero-initialized so $\pi_{n,i}^{(g)} = 1/c_n$ at initialization), and $W_{\text{cmp},\{K,V\}2}$ are zero-initialized identity-preserving projections. Committed base summaries $(\bar{K}_n^{(0)}, \bar{V}_n^{(0)})$ are cached incrementally in the active summary cache format (`72 B/vec` 4-bit `FP4`/`INT4`, `FP8`, or `BF16`).
+$$
+\bar{K}_n^{(0),(g)} = \sum_{i=0}^{c_n - 1} \pi_{n,i}^{(g)} \left(\tilde{K}_{n,i}^{(g)} + \phi_K^{(g)}\left(\tilde{K}_{n,i}^{(g)} + E_{K,i}^{(g)}\right)\right), \qquad \bar{V}_n^{(0),(g)} = \sum_{i=0}^{c_n - 1} \pi_{n,i}^{(g)} \left(V_{n,i}^{(g)} + \phi_V^{(g)}\left(V_{n,i}^{(g)} + E_{V,i}^{(g)}\right)\right)
+$$
 
-2. **Stage 2 — Parameter-Free Dyadic $2^m$ Pyramid & Budget Conservation (`adaptive_cmp_cap_for_budget`, `pool_dyadic_pyramid`)**:
-   To prevent long-horizon summary slots from starving exact `P = 16` pages at tight budgets (`1k–4k`) or ultra-long contexts (`128k–256k+`), an adaptive slot cap $C_{\max}(B_{\text{eff}})$ bounds summary allocation:
+Here $E_K$ and $E_V$ in $\mathbb{R}^{2 \times 64 \times 128}$ provide learnable intra-block slot embeddings, $w_{\text{sal}} \in \mathbb{R}^{2 \times 128}$ is zero-initialized (so $\pi_{n,i}^{(g)}$ equals $1 / c_n$ at initialization), and the output projections of $\phi_K$ and $\phi_V$ are zero-initialized identity-preserving residuals. Committed base summaries $\bar{K}_n^{(0)}$ and $\bar{V}_n^{(0)}$ are cached incrementally in the active summary cache format (`72 B/vec` 4-bit `FP4`/`INT4`, `FP8`, or `BF16`).
 
-   $$C_{\max}(B_{\text{eff}}) = \begin{cases} \min\!\left(64,\, \max\!\left(16, \lfloor (B_{\text{eff}} - B_{\text{anc}})/4 \rfloor\right)\right), & B_{\text{eff}} \le 1{,}024 \\ 128, & 1{,}024 < B_{\text{eff}} \le 2{,}048 \\ 512, & 2{,}048 < B_{\text{eff}} \le 4{,}096 \\ 1{,}024, & B_{\text{eff}} > 4{,}096 \end{cases}, \qquad C_{\text{eff}} = \min\!\left(\left\lceil \frac{N}{64} \right\rceil,\, C_{\max}(B_{\text{eff}}),\, B_{\text{eff}} - B_{\text{anc}}\right)$$
+#### Stage 2 — Parameter-Free Dyadic Pyramid & Budget Conservation (`adaptive_cmp_cap_for_budget`, `pool_dyadic_pyramid`)
 
-   The dyadic level $m \ge 0$ and coarse super-block span $B_{\text{bg}}$ scale automatically with **zero extra learned parameters**:
+To prevent long-horizon summary slots from starving exact `P = 16` pages at tight budgets (`1k–4k`) or ultra-long contexts (`128k–256k+`), an adaptive slot cap $C_{\max}$ bounds summary allocation:
 
-   $$m = \max\!\left(0,\, \left\lceil \log_2\!\left(\frac{N}{64 \cdot C_{\text{eff}}}\right) \right\rceil\right), \qquad B_{\text{bg}} = 64 \cdot 2^m, \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{eff}}$$
+$$
+C_{\max}(B_{\text{eff}}) = \begin{cases} \min\left(64, \max\left(16, \lfloor (B_{\text{eff}} - B_{\text{anc}}) / 4 \rfloor\right)\right), & B_{\text{eff}} \le 1024 \\ 128, & 1024 < B_{\text{eff}} \le 2048 \\ 512, & 2048 < B_{\text{eff}} \le 4096 \\ 1024, & B_{\text{eff}} > 4096 \end{cases}, \qquad C_{\text{eff}} = \min\left(\left\lceil \frac{N}{64} \right\rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}}\right)
+$$
 
-   Pooling each dyadic group $\mathcal{G}_b = \{b \cdot 2^m, \dots, \min(\lceil N/64 \rceil, (b+1)2^m) - 1\}$ weighted by valid token counts $c_u$ produces super-block summaries:
+The dyadic level $m \ge 0$ and coarse super-block span $B_{\text{bg}}$ scale automatically with **zero extra learned parameters**:
 
-   $$\bar{K}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u\,\bar{K}_u^{(0),(g)}}{\max\!\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad \bar{V}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u\,\bar{V}_u^{(0),(g)}}{\max\!\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}$$
+$$
+m = \max\left(0, \left\lceil \log_2\left(\frac{N}{64 \cdot C_{\text{eff}}}\right) \right\rceil\right), \qquad B_{\text{bg}} = 64 \cdot 2^m, \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{eff}}
+$$
 
-   The remaining dynamic page capacity is $B_{\text{slc,dyn}} = 16 \cdot \lfloor \max(0, B_{\text{eff}} - B_{\text{anc}} - N_{\text{bg}}) / 16 \rfloor$, enforcing strict per-KV-head active-budget conservation $B_{\text{anc}} + B_{\text{slc,dyn}} + N_{\text{bg}} \le B_{\text{eff}}$.
+Pooling each dyadic group $\mathcal{G}_b$ of $2^m$ base summaries weighted by valid token counts $c_u$ produces super-block summaries:
 
-3. **Stage 3 — Disjoint Unselected Remainder $n_{\text{rem}}$ & $+\ln(n_{\text{rem}})$ Mass Bias (`_compute_prefill_n_rem_from_tile_p16_mask`)**:
-   Let $\mathcal{P}_b = \{b \cdot 4 \cdot 2^m, \dots, (b+1) \cdot 4 \cdot 2^m - 1\}$ denote the physical `P = 16` pages inside super-block $b$, and let $\text{valid\_tok}(p) = \text{clamp}(N - 16p, 0, 16)$. Pages already selected in $\mathcal{S}_{t,g}$ are **excluded** from $n_{\text{rem}}$ (zero double-counting), and any super-block overlapping or succeeding the active prefill query tile's first global position $t_{\text{start}}$ is masked to zero (zero future-token leakage):
+$$
+\bar{K}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u \bar{K}_u^{(0),(g)}}{\max\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad \bar{V}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u \bar{V}_u^{(0),(g)}}{\max\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad B_{\text{anc}} + B_{\text{dyn}} + N_{\text{bg}} \le B_{\text{eff}}
+$$
 
-   $$n_{\text{rem},t,b}^{(g)} = \mathbb{I}\!\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \cdot \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} \text{valid\_tok}(p)$$
+where the dynamic page budget $B_{\text{dyn}}$ rounds remaining token capacity down to `16`-token page multiples, enforcing strict per-KV-head active-budget conservation.
 
-   *(During single-token decode at $t = N - 1$, the active trailing block is covered by the exact tail anchor $\mathcal{S}_{\text{anc}}$, so counting unselected tokens across $\mathcal{P}_b \setminus \mathcal{S}_{t,g}$ is identically causal.)* Each query head $h$ in GQA group $g$ scores only super-blocks with $n_{\text{rem},t,b}^{(g)} > 0$, adding exact log-cardinality bias $+\ln(n_{\text{rem},t,b}^{(g)})$:
+#### Stage 3 — Disjoint Unselected Remainder & Zero-Double-Counting Mass Bias (`_compute_prefill_n_rem_from_tile_p16_mask`)
 
-   $$s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\!\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}$$
+Let $\mathcal{P}_b$ denote the `4 * 2^m` physical `P = 16` pages inside super-block $b$, where page $p$ holds $v_p = \operatorname{clamp}(N - 16p, 0, 16)$ valid tokens. Pages already selected in $\mathcal{S}_{t,g}$ are **excluded** from the remainder count $n_{\text{rem},t,b}^{(g)}$ (zero double-counting), and any super-block overlapping or succeeding the active prefill query tile start $t_{\text{start}}$ is masked to zero (zero future-token leakage):
 
-   $$L_{\text{bg},t,h} = \ln \sum_{b=0}^{N_{\text{bg}}-1} \exp\!\left(s_{t,h,b}^{\text{bg}}\right), \qquad u_{\text{bg},t,h} = \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\!\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t,h}\right) \bar{V}_b^{(m),(g)}$$
+$$
+n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p
+$$
 
-4. **Stage 4 — Calibrated Pre-Gate `Online-LSE` Partition Merge & `ON/OFF` Switch (`OnlineLSEBranchFusion`)**:
-   In parallel, exact `BF16` block-sparse attention over selected tokens $\mathcal{T}(\mathcal{S}_{t,g}) = \{j \le t : \lfloor j/16 \rfloor \in \mathcal{S}_{t,g}\}$ yields exact branch output $u_{\text{slc},t,h}$ and natural log-sum-exp $L_{\text{slc},t,h}$:
+During single-token decode at $t = N - 1$, the active trailing block is covered by the exact tail anchor $\mathcal{S}_{\text{anc}}$, so counting unselected tokens outside $\mathcal{S}_{t,g}$ inside $\mathcal{P}_b$ is identically causal. Each query head $h$ in GQA group $g$ scores only super-blocks with $n_{\text{rem},t,b}^{(g)} > 0$, adding exact log-cardinality bias $+\ln n_{\text{rem},t,b}^{(g)}$:
 
-   $$L_{\text{slc},t,h} = \ln \sum_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \exp\!\left(\frac{\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \rangle}{\sqrt{d}}\right), \qquad u_{\text{slc},t,h} = \sum_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \exp\!\left(\frac{\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \rangle}{\sqrt{d}} - L_{\text{slc},t,h}\right) v_{j,g}$$
+$$
+s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
+$$
 
-   Let $N_{\text{rem},t}^{(g)} = \sum_{b=0}^{N_{\text{bg}}-1} n_{\text{rem},t,b}^{(g)}$ and $B_{\text{slc}} = \max(1, B_{\text{anc}} + B_{\text{slc,dyn}})$. Horizon-remainder scaling $\gamma_{\text{rem},t}^{(g)}$ prevents unbounded $O(N)$ unselected tail mass at `128k–256k+` from diluting sharp needle retrieval, while per-head query-gate calibration $\psi_{t,h}$ (`FP32`, initialized at $\delta_h = -2.0, w_{\psi,h} = 0$) compensates for intra-block compression variance:
+$$
+L_{\text{bg},t}^{(h)} = \ln \sum_{b=0}^{N_{\text{bg}} - 1} \exp\left(s_{t,h,b}^{\text{bg}}\right), \qquad u_{\text{bg},t}^{(h)} = \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t}^{(h)}\right) \bar{V}_b^{(m),(g)}
+$$
 
-   $$\gamma_{\text{rem},t}^{(g)} = \min\!\left(1,\, \frac{B_{\text{slc}}}{\max\!\left(1, N_{\text{rem},t}^{(g)}\right)}\right), \qquad \psi_{t,h} = \delta_h + \left\langle w_{\psi,h},\, [\tilde{q}_{t,h} \,;\, g_{t,h}] \right\rangle$$
+#### Stage 4 — Calibrated Pre-Gate Online-LSE Partition Merge & ON/OFF Switch (`OnlineLSEBranchFusion`)
 
-   $$\lambda_{\text{bg},t,h} = \begin{cases} \sigma\!\left(L_{\text{bg},t,h} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t,h}\right), & N_{\text{rem},t}^{(g)} > 0 \;\land\; \text{BG} = 1 \\ 0, & N_{\text{rem},t}^{(g)} = 0 \;\lor\; \text{BG} = 0 \end{cases}$$
+In parallel, exact `BF16` block-sparse attention over selected tokens $\mathcal{T}_t$ (causal tokens whose page belongs to $\mathcal{S}_{t,g}$) yields exact branch output $u_{\text{slc},t}^{(h)}$ and natural log-sum-exp $L_{\text{slc},t}^{(h)}$:
 
-   $$u_{\text{fused},t,h} = \left(1 - \lambda_{\text{bg},t,h}\right) u_{\text{slc},t,h} + \lambda_{\text{bg},t,h}\, u_{\text{bg},t,h}, \qquad y_t = W_O\,\text{concat}_{h=0}^{31}\!\left(g_{t,h} \odot u_{\text{fused},t,h}\right)$$
+$$
+L_{\text{slc},t}^{(h)} = \ln \sum_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \exp\left(\frac{\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \rangle}{\sqrt{d}}\right), \qquad u_{\text{slc},t}^{(h)} = \sum_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \exp\left(\frac{\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \rangle}{\sqrt{d}} - L_{\text{slc},t}^{(h)}\right) v_{j,g}
+$$
 
-   - **Exact Partition-Merge Limit & Pre-Gate Placement**: When $\alpha_h = 1$, $\gamma_{\text{rem},t}^{(g)} = 1$, and $\psi_{t,h} = 0$, $1 - \lambda_{\text{bg},t,h} = \frac{\exp(L_{\text{slc},t,h})}{\exp(L_{\text{slc},t,h}) + \exp(L_{\text{bg},t,h})}$ recovers the exact two-partition softmax `Online-LSE` denominator identity in $O(1)$ register operations without re-scanning KV tokens. Fusing $u_{\text{slc},t,h}$ and $u_{\text{bg},t,h}$ **strictly before** frozen multiplicative gating $g_{t,h} \odot u_{\text{fused},t,h}$ and $W_O$ preserves the base `30.5B` layer's output subspace.
-   - **Zero-Retraining `MUSE_SPARSE_BACKGROUND_SUMMARY=1|0` Switch**: Toggling `MUSE_SPARSE_BACKGROUND_SUMMARY=0` on the identical `68.38 MiB` `weights/nope_indexer_fp8.safetensors` checkpoint sets $N_{\text{bg}} = 0$ and $\lambda_{\text{bg},t,h} \equiv 0$ ($u_{\text{fused},t,h} \equiv u_{\text{slc},t,h}$), routing `100%` of $B_{\text{eff}} - B_{\text{anc}}$ to exact `P = 16` pages and bypassing summary cache allocation and fusion kernels altogether.
+Summing unselected tokens $N_{\text{rem},t}^{(g)}$ across all super-blocks and letting $B_{\text{slc}}$ denote the selected-token budget, horizon-remainder scaling $\gamma_{\text{rem},t}^{(g)}$ prevents unbounded $O(N)$ unselected tail mass at `128k–256k+` from diluting sharp needle retrieval, while per-head query-gate calibration $\psi_{t,h}$ (`FP32`, initialized at $\delta_h = -2.0$ and $w_{\psi,h} = 0$) compensates for intra-block compression variance:
+
+$$
+\gamma_{\text{rem},t}^{(g)} = \min\left(1, \frac{B_{\text{slc}}}{\max\left(1, N_{\text{rem},t}^{(g)}\right)}\right), \qquad \psi_{t,h} = \delta_h + \left\langle w_{\psi,h}, [\tilde{q}_{t,h} ; g_{t,h}] \right\rangle
+$$
+
+$$
+\lambda_{\text{bg},t}^{(h)} = \begin{cases} \sigma\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right), & N_{\text{rem},t}^{(g)} > 0 \land \operatorname{BG} = 1 \\ 0, & N_{\text{rem},t}^{(g)} = 0 \lor \operatorname{BG} = 0 \end{cases}
+$$
+
+$$
+u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \operatorname{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
+$$
+
+- **Exact Partition-Merge Limit & Pre-Gate Placement**: When $\alpha_h = 1$, $\gamma_{\text{rem},t}^{(g)} = 1$, and $\psi_{t,h} = 0$, the exact branch weight $1 - \lambda_{\text{bg},t}^{(h)}$ recovers the exact two-partition softmax `Online-LSE` denominator identity in $O(1)$ register operations without re-scanning KV tokens:
+
+$$
+1 - \lambda_{\text{bg},t}^{(h)} = \frac{\exp\left(L_{\text{slc},t}^{(h)}\right)}{\exp\left(L_{\text{slc},t}^{(h)}\right) + \exp\left(L_{\text{bg},t}^{(h)}\right)}
+$$
+
+Fusing $u_{\text{slc},t}^{(h)}$ and $u_{\text{bg},t}^{(h)}$ **strictly before** frozen multiplicative gating (`gate_proj`) and output projection $W_O$ (`o_proj`) preserves the base `30.5B` layer's output subspace.
+
+- **Zero-Retraining `MUSE_SPARSE_BACKGROUND_SUMMARY=1|0` Switch**: Toggling `MUSE_SPARSE_BACKGROUND_SUMMARY=0` on the identical `68.38 MiB` `weights/nope_indexer_fp8.safetensors` checkpoint sets $N_{\text{bg}} = 0$ and $\lambda_{\text{bg},t}^{(h)} = 0$ (so $u_{\text{fused},t}^{(h)}$ equals $u_{\text{slc},t}^{(h)}$), routing `100%` of the dynamic page budget to exact `P = 16` pages and bypassing summary cache allocation and fusion kernels altogether.
+
+### 5.2 Literature & Theoretical Provenance
+
+`Background Summary` synthesizes three established sparse-attention and exact softmax-partition principles, adapted specifically to `Muse-Glimmer-1.5-30B`'s frozen Global NoPE (`rope_theta = 0`) gated architecture:
+
+- **Coarse-Compression + Fine-Selection Branch Decomposition & Intra-Block Slot MLP**: Builds on **DeepSeek Native Sparse Attention (NSA)** (Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025) and **InfLLM-v2** (2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)) — simplified from three branches to two on Global NoPE layers (since `39/52` layers already run hardware `SWA-2048` local attention) and augmented with learnable `64`-slot intra-block positional embeddings $E_K$ and $E_V$ to preserve token order under NoPE (`rope_theta = 0`).
+- **Value-Driven Salience Pooling, Unnormalized Key Cumulant Bound, & Parameter-Free Dyadic Pyramid**: Value-salience weighting draws on **Dynamic Mask Attention (DMA)** (2025, [arXiv:2508.02124](https://arxiv.org/abs/2508.02124)) and **Dynamic Memory Compression (DMC)** (Nawrot et al., 2024, [arXiv:2403.09636](https://arxiv.org/abs/2403.09636), ICML 2024), keeping compressed keys unnormalized to satisfy Jensen's log-sum-exp cumulant bound without post-pooling `qk_norm` distortion, and extending fixed `64`-token pooling to `128k–1M` contexts via a parameter-free dyadic $64 \cdot 2^m$ pyramid.
+- **Disjoint Complement Masking, $+\ln n_{\text{rem}}$ Multiplicity Bias, & Pre-Gate `Online-LSE` Partition Merge**: Two-partition log-sum-exp rescaling follows **Online Softmax** (Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)) and **FlashAttention** (Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022), combined with cluster-cardinality log-mass compensation $+\ln n_{\text{rem}}$ from **Clustered / Multipole Attention** (Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825); Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)) — adding strict complement masking to exclude selected pages $\mathcal{S}_{t,g}$ from super-block $\mathcal{P}_b$ (zero double-counting) and fusing strictly before frozen multiplicative `gate_proj`.
