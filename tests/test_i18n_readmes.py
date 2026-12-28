@@ -192,6 +192,13 @@ def _find_commonmark_bold_flanking_violations(text: str, source_name: str) -> li
             close_prev = line[close_s - 1] if close_s > 0 else None
             close_next = line[close_e] if close_e < n else None
 
+            inner = line[open_e:close_s]
+            if not any(ch.isalnum() for ch in inner):
+                ctx = line[max(0, open_s - 12) : min(n, close_e + 12)]
+                violations.append(
+                    f"{source_name}:{line_no}: empty or punctuation-only bold span "
+                    f"(likely nested '**'): {inner!r} in {ctx!r}"
+                )
             if not _is_strict_left_flanking(open_prev, open_next):
                 ctx = line[max(0, open_s - 12) : min(n, open_e + 16)]
                 violations.append(
@@ -373,8 +380,14 @@ class TestMultilingualReadmes(unittest.TestCase):
         )
         self.assertTrue(
             _find_commonmark_bold_flanking_violations(
-                "针对**`4,096`**预算",
+                "針對**`4,096`**预算",
                 "<self-check-open>",
+            )
+        )
+        self.assertTrue(
+            _find_commonmark_bold_flanking_violations(
+                "`128k` では **`39-SWA` と `52-MLP` の双方を上回り第 1 位（`9.95 s`、**`39.2%`**）** となります。",
+                "<self-check-nested-punct-only>",
             )
         )
         self.assertEqual(

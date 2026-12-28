@@ -1235,7 +1235,7 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
         for rect, v, s in zip(bars, vals, ses):
             ax_c2.text(
                 rect.get_x() + rect.get_width() / 2.0,
-                v + s + 4.5,
+                v + s + 8.5,
                 f"{v:.0f}",
                 fontsize=6.2,
                 fontweight="bold",
@@ -1252,7 +1252,7 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
 
     ax_c2.text(
         2.0,
-        286.0,
+        294.0,
         f"+{100*(c64_4off/c64_f-1):.1f}% vs Full\n({c64_4off:.1f} vs {c64_f:.1f})",
         fontsize=6.55,
         fontweight="bold",
@@ -1263,7 +1263,7 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
     )
     ax_c2.text(
         3.0,
-        166.0,
+        172.0,
         f"+{100*(c128_1off/c128_f-1):.1f}% vs Full\n({c128_1off:.1f} vs {c128_f:.1f})",
         fontsize=6.55,
         fontweight="bold",
@@ -1289,7 +1289,7 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
     ax_c2.set_xticklabels(conc_labels, fontsize=8.3)
     ax_c2.set_xlabel("vLLM Multi-Stream Regime (±1σ SE)", fontsize=8.3, labelpad=4)
     ax_c2.set_ylabel("Aggregate Decode TPS (tok/s, Linear) ↑", fontsize=8.4)
-    ax_c2.set_ylim(0.0, 355.0)
+    ax_c2.set_ylim(0.0, 368.0)
     ax_c2.set_yticks([0, 50, 100, 150, 200, 250, 300])
 
     # ------------------------------------------------------------------
