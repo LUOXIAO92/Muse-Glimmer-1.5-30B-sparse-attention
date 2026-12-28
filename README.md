@@ -130,17 +130,17 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 
 ![Global NoPE Layer Block Architecture with Switchable Background Summary](assets/nope_indexer_background_summary.svg)
 
-Across each of the 13 Global NoPE layers (`[3, 7, 11, ..., 51]`, `32 Q : 2 KV` with GQA group $g = \lfloor h / 16 \rfloor$, head dimension $d = 128$, and `rope_theta = 0`), the frozen backbone maps post-norm hidden states $h_t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries and keys, values, and pre-output sigmoid gates (`gate_proj`):
+Across each of the 13 Global NoPE layers (`[3, 7, 11, ..., 51]`, `32 Q : 2 KV` with GQA group $g = \lfloor h / 16 \rfloor$, head dimension $d = 128$, and `rope_theta = 0`), the frozen backbone maps post-norm hidden states $h _ t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries and keys, values, and pre-output sigmoid gates (`gate_proj`):
 
 $$
 \tilde{q}_{t,h} = 3.87 \operatorname{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \operatorname{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
 $$
 
-Whenever sequence length $N > B_{\text{eff}}$ and `MUSE_SPARSE_BACKGROUND_SUMMARY=1`, `NoPE-Indexer` selects exact `P = 16` pages $\mathcal{S}_{t,g}$ (combining fixed sink/tail anchors $\mathcal{S}_{\text{anc}}$ and top-K retrieved pages $\mathcal{S}_{\text{topk}}$), while unselected past tokens are compressed and merged in four stages:
+Whenever sequence length $N > B _ {\text{eff}}$ and `MUSE_SPARSE_BACKGROUND_SUMMARY=1`, `NoPE-Indexer` selects exact `P = 16` pages $\mathcal{S} _ {t,g}$ (combining fixed sink/tail anchors $\mathcal{S} _ {\text{anc}}$ and top-K retrieved pages $\mathcal{S} _ {\text{topk}}$), while unselected past tokens are compressed and merged in four stages:
 
 #### Stage 1 — 64-Token Value-Salience & Intra-Block Slot-Residual Pooling
 
-Every contiguous `64`-token block (`4` physical `P = 16` pages, valid token count $c_n = \min(64, N - 64n)$) is pooled per KV head $g$ using value-salience weights $\pi_{n,i}^{(g)}$ (masked to $-\infty$ for padded slots $i \ge c_n$) and zero-initialized `SiLU` slot-residual MLPs with learnable intra-block slot embeddings $E_K$ and $E_V$ in $\mathbb{R}^{64 \times 128}$:
+Every contiguous `64`-token block (`4` physical `P = 16` pages, valid token count $c _ n = \min(64, N - 64n)$) is pooled per KV head $g$ using value-salience weights $\pi _ {n,i}^{(g)}$ (masked to $-\infty$ for padded slots $i \ge c _ n$) and zero-initialized `SiLU` slot-residual MLPs with learnable intra-block slot embeddings $E _ K$ and $E _ V$ in $\mathbb{R}^{64 \times 128}$:
 
 $$
 \pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
@@ -152,7 +152,7 @@ $$
 
 #### Stage 2 — Parameter-Free Dyadic Pyramid & Active-Budget Conservation
 
-Bounded by the adaptive summary cap $C_{\max}$ (`64` at `1k`, `128` at `2k`, `512` at `4k`, `1,024` at `8k+`), base summaries merge with **zero extra learned parameters** into dyadic super-blocks of span $B_{\text{bg}} = 64 \cdot 2^m$ over group $\mathcal{G}_b$, preventing summary slots $N_{\text{bg}}$ from ever starving exact `P = 16` pages:
+Bounded by the adaptive summary cap $C _ {\max}$ (`64` at `1k`, `128` at `2k`, `512` at `4k`, `1,024` at `8k+`), base summaries merge with **zero extra learned parameters** into dyadic super-blocks of span $B _ {\text{bg}} = 64 \cdot 2^m$ over group $\mathcal{G} _ b$, preventing summary slots $N _ {\text{bg}}$ from ever starving exact `P = 16` pages:
 
 $$
 C_{\text{eff}} = \min\left(\lceil N / 64 \rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}}\right), \qquad m = \max\left(0, \left\lceil \log_2\left(\frac{N}{64 \cdot C_{\text{eff}}}\right) \right\rceil\right), \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{eff}}
@@ -164,7 +164,7 @@ $$
 
 #### Stage 3 — Disjoint Remainder Count & Zero-Double-Counting Log-Mass Bias
 
-Over the physical `P = 16` pages $\mathcal{P}_b$ inside super-block $b$ (each holding $v_p = \operatorname{clamp}(N - 16p, 0, 16)$ valid tokens), pages already selected in $\mathcal{S}_{t,g}$ are excluded from the remainder count $n_{\text{rem},t,b}^{(g)}$ (zero double-counting), and any block overlapping or succeeding the active prefill query tile start $t_{\text{start}}$ is masked out (zero future leakage), adding exact log-mass bias $+\ln n_{\text{rem},t,b}^{(g)}$ only where $n_{\text{rem},t,b}^{(g)} > 0$:
+Over the physical `P = 16` pages $\mathcal{P} _ b$ inside super-block $b$ (each holding $v _ p = \operatorname{clamp}(N - 16p, 0, 16)$ valid tokens), pages already selected in $\mathcal{S} _ {t,g}$ are excluded from the remainder count $n _ {\text{rem},t,b}^{(g)}$ (zero double-counting), and any block overlapping or succeeding the active prefill query tile start $t _ {\text{start}}$ is masked out (zero future leakage), adding exact log-mass bias $+\ln n _ {\text{rem},t,b}^{(g)}$ only where $n _ {\text{rem},t,b}^{(g)} > 0$:
 
 $$
 n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
@@ -176,7 +176,7 @@ $$
 
 #### Stage 4 — Calibrated Pre-Gate Online-LSE Partition Merge & Runtime Switch
 
-Combining exact selected-page attention output $u_{\text{slc},t}^{(h)}$ and log-sum-exp $L_{\text{slc},t}^{(h)}$ with horizon-remainder scaling $\gamma_{\text{rem},t}^{(g)}$ (over total unselected tokens $N_{\text{rem},t}^{(g)}$) and per-head query-gate calibration $\psi_{t,h}$ fuses both partitions in $O(1)$ register space **strictly before** frozen multiplicative gating (`gate_proj`) and output projection (`o_proj`):
+Combining exact selected-page attention output $u _ {\text{slc},t}^{(h)}$ and log-sum-exp $L _ {\text{slc},t}^{(h)}$ with horizon-remainder scaling $\gamma _ {\text{rem},t}^{(g)}$ (over total unselected tokens $N _ {\text{rem},t}^{(g)}$) and per-head query-gate calibration $\psi _ {t,h}$ fuses both partitions in $O(1)$ register space **strictly before** frozen multiplicative gating (`gate_proj`) and output projection (`o_proj`):
 
 $$
 \gamma_{\text{rem},t}^{(g)} = \min\left(1, \frac{B_{\text{slc}}}{\max\left(1, N_{\text{rem},t}^{(g)}\right)}\right), \qquad \psi_{t,h} = \delta_h + \left\langle w_{\psi,h}, [\tilde{q}_{t,h} ; g_{t,h}] \right\rangle, \qquad \lambda_{\text{bg},t}^{(h)} = \sigma\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right)
@@ -186,15 +186,15 @@ $$
 u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \operatorname{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
 $$
 
-Setting `MUSE_SPARSE_BACKGROUND_SUMMARY=0` on the identical `68.38 MiB` checkpoint forces $N_{\text{bg}} = 0$ and $\lambda_{\text{bg},t}^{(h)} = 0$ (so $u_{\text{fused},t}^{(h)}$ equals $u_{\text{slc},t}^{(h)}$), routing `100%` of $B_{\text{eff}}$ to exact `P = 16` pages.
+Setting `MUSE_SPARSE_BACKGROUND_SUMMARY=0` on the identical `68.38 MiB` checkpoint forces $N _ {\text{bg}} = 0$ and $\lambda _ {\text{bg},t}^{(h)} = 0$ (so $u _ {\text{fused},t}^{(h)}$ equals $u _ {\text{slc},t}^{(h)}$), routing `100%` of $B _ {\text{eff}}$ to exact `P = 16` pages.
 
 ### 4.3 Literature & Theoretical Provenance
 
 `Background Summary` synthesizes three established sparse-attention and exact softmax-partition principles, adapted specifically to `Muse-Glimmer-1.5-30B`'s frozen Global NoPE (`rope_theta = 0`) gated architecture:
 
-- **Coarse-Compression + Fine-Selection Branch Decomposition & Intra-Block Slot MLP**: Builds on **DeepSeek Native Sparse Attention (NSA)** (Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025) and **InfLLM-v2** (2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)) — simplified from three branches to two on Global NoPE layers (because `39/52` layers already execute hardware `SWA-2048` local attention) and augmented with learnable `64`-slot intra-block positional embeddings $E_K$ and $E_V$ to preserve sub-block token order under NoPE (`rope_theta = 0`).
+- **Coarse-Compression + Fine-Selection Branch Decomposition & Intra-Block Slot MLP**: Builds on **DeepSeek Native Sparse Attention (NSA)** (Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025) and **InfLLM-v2** (2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)) — simplified from three branches to two on Global NoPE layers (because `39/52` layers already execute hardware `SWA-2048` local attention) and augmented with learnable `64`-slot intra-block positional embeddings $E _ K$ and $E _ V$ to preserve sub-block token order under NoPE (`rope_theta = 0`).
 - **Value-Driven Salience Pooling, Unnormalized Key Cumulant Bound, & Parameter-Free Dyadic Pyramid**: Value-salience weighting draws on **Dynamic Mask Attention (DMA)** (2025, [arXiv:2508.02124](https://arxiv.org/abs/2508.02124)) and **Dynamic Memory Compression (DMC)** (Nawrot et al., 2024, [arXiv:2403.09636](https://arxiv.org/abs/2403.09636), ICML 2024), keeping compressed keys unnormalized to satisfy Jensen's log-sum-exp cumulant bound without post-pooling `qk_norm` distortion, and scaling fixed `64`-token pooling to `128k–1M` contexts via our parameter-free dyadic $64 \cdot 2^m$ pyramid.
-- **Disjoint Complement Masking, $+\ln n_{\text{rem}}$ Multiplicity Bias, & Pre-Gate `Online-LSE` Partition Merge**: Exact two-partition log-sum-exp rescaling follows **Online Softmax** (Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)) and **FlashAttention** (Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022), combined with cluster-cardinality log-mass compensation $+\ln n_{\text{rem}}$ from **Clustered / Multipole Attention** (Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825); Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)) — adding strict complement masking to exclude selected pages $\mathcal{S}_{t,g}$ from super-block $\mathcal{P}_b$ (zero double-counting) and fusing strictly before frozen multiplicative `gate_proj`.
+- **Disjoint Complement Masking, $+\ln n _ {\text{rem}}$ Multiplicity Bias, & Pre-Gate `Online-LSE` Partition Merge**: Exact two-partition log-sum-exp rescaling follows **Online Softmax** (Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)) and **FlashAttention** (Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022), combined with cluster-cardinality log-mass compensation $+\ln n _ {\text{rem}}$ from **Clustered / Multipole Attention** (Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825); Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)) — adding strict complement masking to exclude selected pages $\mathcal{S} _ {t,g}$ from super-block $\mathcal{P} _ b$ (zero double-counting) and fusing strictly before frozen multiplicative `gate_proj`.
 
 ---
 

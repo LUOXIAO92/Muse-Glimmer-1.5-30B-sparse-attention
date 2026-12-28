@@ -130,17 +130,17 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 
 ![Global NoPE 层架构与可切换 Background Summary 框图](assets/nope_indexer_background_summary.svg)
 
-在全部 13 个全局 NoPE 层（`[3, 7, 11, ..., 51]`，`32 Q : 2 KV`，GQA 组 $g = \lfloor h / 16 \rfloor$，头维数 $d = 128$，`rope_theta = 0`）中，冻结骨干将输入归一化后的隐状态 $h_t \in \mathbb{R}^{6656}$ 映射为缩放 `qk_norm` 查询与键、值以及输出前 Sigmoid 门控（`gate_proj`）：
+在全部 13 个全局 NoPE 层（`[3, 7, 11, ..., 51]`，`32 Q : 2 KV`，GQA 组 $g = \lfloor h / 16 \rfloor$，头维数 $d = 128$，`rope_theta = 0`）中，冻结骨干将输入归一化后的隐状态 $h _ t \in \mathbb{R}^{6656}$ 映射为缩放 `qk_norm` 查询与键、值以及输出前 Sigmoid 门控（`gate_proj`）：
 
 $$
 \tilde{q}_{t,h} = 3.87 \operatorname{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \operatorname{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
 $$
 
-当序列长度 $N > B_{\text{eff}}$ 且 `MUSE_SPARSE_BACKGROUND_SUMMARY=1` 时，`NoPE-Indexer` 选出精确 `P = 16` 页集合 $\mathcal{S}_{t,g}$ （由固定首尾锚点 $\mathcal{S}_{\text{anc}}$ 与 Top-K 检索页 $\mathcal{S}_{\text{topk}}$ 组成），同时对未选中的历史 Token 按以下四阶段压缩与无偏融合：
+当序列长度 $N > B _ {\text{eff}}$ 且 `MUSE_SPARSE_BACKGROUND_SUMMARY=1` 时，`NoPE-Indexer` 选出精确 `P = 16` 页集合 $\mathcal{S} _ {t,g}$ （由固定首尾锚点 $\mathcal{S} _ {\text{anc}}$ 与 Top-K 检索页 $\mathcal{S} _ {\text{topk}}$ 组成），同时对未选中的历史 Token 按以下四阶段压缩与无偏融合：
 
 #### 阶段 1 —— 64-Token 价值显著性与块内槽位残差池化
 
-每 `64` 个连续 KV Token（`4` 个 `P = 16` 物理页，有效 Token 数 $c_n = \min(64, N - 64n)$）按 KV 头 $g$ 计算价值显著性权重 $\pi_{n,i}^{(g)}$ （对填充位置 $i \ge c_n$ 掩码为 $-\infty$），并叠加带可学习块内槽位编码 $E_K$ 与 $E_V$ （维度 $\mathbb{R}^{64 \times 128}$）的零初始化 `SiLU` 槽位残差网络：
+每 `64` 个连续 KV Token（`4` 个 `P = 16` 物理页，有效 Token 数 $c _ n = \min(64, N - 64n)$）按 KV 头 $g$ 计算价值显著性权重 $\pi _ {n,i}^{(g)}$ （对填充位置 $i \ge c _ n$ 掩码为 $-\infty$），并叠加带可学习块内槽位编码 $E _ K$ 与 $E _ V$ （维度 $\mathbb{R}^{64 \times 128}$）的零初始化 `SiLU` 槽位残差网络：
 
 $$
 \pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
@@ -152,7 +152,7 @@ $$
 
 #### 阶段 2 —— 零额外参数二进金字塔与活跃预算守恒
 
-受自适应摘要槽位上限 $C_{\max}$ （`1k` 下 `64`、`2k` 下 `128`、`4k` 下 `512`、`8k+` 下 `1,024`）约束，基础摘要以**零额外可学习参数**在分组 $\mathcal{G}_b$ 上自动聚合为跨度 $B_{\text{bg}} = 64 \cdot 2^m$ 的二进超块，使摘要槽位数 $N_{\text{bg}}$ 在超长上下文下绝不挤占精确 `P = 16` 页配额：
+受自适应摘要槽位上限 $C _ {\max}$ （`1k` 下 `64`、`2k` 下 `128`、`4k` 下 `512`、`8k+` 下 `1,024`）约束，基础摘要以**零额外可学习参数**在分组 $\mathcal{G} _ b$ 上自动聚合为跨度 $B _ {\text{bg}} = 64 \cdot 2^m$ 的二进超块，使摘要槽位数 $N _ {\text{bg}}$ 在超长上下文下绝不挤占精确 `P = 16` 页配额：
 
 $$
 C_{\text{eff}} = \min\left(\lceil N / 64 \rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}}\right), \qquad m = \max\left(0, \left\lceil \log_2\left(\frac{N}{64 \cdot C_{\text{eff}}}\right) \right\rceil\right), \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{eff}}
@@ -164,7 +164,7 @@ $$
 
 #### 阶段 3 —— 不相交剩余计数与零重复计数对数质量偏置
 
-在超块 $b$ 所含的物理页集合 $\mathcal{P}_b$ （每页有效 Token 数为 $v_p = \operatorname{clamp}(N - 16p, 0, 16)$）上，统计未选中计数 $n_{\text{rem},t,b}^{(g)}$ 时严格剔除已选精确页 $\mathcal{S}_{t,g}$ （杜绝重复计数），并对与当前 Prefill 查询瓦片起点 $t_{\text{start}}$ 重叠或位于其后的超块清零（杜绝未来信息泄漏），仅对 $n_{\text{rem},t,b}^{(g)} > 0$ 的超块注入精确对数质量偏置 $+\ln n_{\text{rem},t,b}^{(g)}$：
+在超块 $b$ 所含的物理页集合 $\mathcal{P} _ b$ （每页有效 Token 数为 $v _ p = \operatorname{clamp}(N - 16p, 0, 16)$）上，统计未选中计数 $n _ {\text{rem},t,b}^{(g)}$ 时严格剔除已选精确页 $\mathcal{S} _ {t,g}$ （杜绝重复计数），并对与当前 Prefill 查询瓦片起点 $t _ {\text{start}}$ 重叠或位于其后的超块清零（杜绝未来信息泄漏），仅对 $n _ {\text{rem},t,b}^{(g)} > 0$ 的超块注入精确对数质量偏置 $+\ln n _ {\text{rem},t,b}^{(g)}$：
 
 $$
 n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
@@ -176,7 +176,7 @@ $$
 
 #### 阶段 4 —— 门控前校准 Online-LSE 分区融合与运行时开关
 
-结合精确页注意力输出 $u_{\text{slc},t}^{(h)}$、对数配分和 $L_{\text{slc},t}^{(h)}$、基于总剩余未选 Token 数 $N_{\text{rem},t}^{(g)}$ 的长程余量缩放 $\gamma_{\text{rem},t}^{(g)}$ 以及逐头查询门控校准项 $\psi_{t,h}$，在**冻结乘性门控**（`gate_proj`）与输出投影（`o_proj`）**之前**以 $O(1)$ 寄存器开销完成两分区融合：
+结合精确页注意力输出 $u _ {\text{slc},t}^{(h)}$、对数配分和 $L _ {\text{slc},t}^{(h)}$、基于总剩余未选 Token 数 $N _ {\text{rem},t}^{(g)}$ 的长程余量缩放 $\gamma _ {\text{rem},t}^{(g)}$ 以及逐头查询门控校准项 $\psi _ {t,h}$，在**冻结乘性门控**（`gate_proj`）与输出投影（`o_proj`）**之前**以 $O(1)$ 寄存器开销完成两分区融合：
 
 $$
 \gamma_{\text{rem},t}^{(g)} = \min\left(1, \frac{B_{\text{slc}}}{\max\left(1, N_{\text{rem},t}^{(g)}\right)}\right), \qquad \psi_{t,h} = \delta_h + \left\langle w_{\psi,h}, [\tilde{q}_{t,h} ; g_{t,h}] \right\rangle, \qquad \lambda_{\text{bg},t}^{(h)} = \sigma\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right)
@@ -186,15 +186,15 @@ $$
 u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \operatorname{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
 $$
 
-在同一 `68.38 MiB` 权重上设 `MUSE_SPARSE_BACKGROUND_SUMMARY=0` 即令 $N_{\text{bg}} = 0$ 且 $\lambda_{\text{bg},t}^{(h)} = 0$ （使 $u_{\text{fused},t}^{(h)}$ 恒等于 $u_{\text{slc},t}^{(h)}$），将 `100%` 的活跃预算 $B_{\text{eff}}$ 分配给精确 `P = 16` 页。
+在同一 `68.38 MiB` 权重上设 `MUSE_SPARSE_BACKGROUND_SUMMARY=0` 即令 $N _ {\text{bg}} = 0$ 且 $\lambda _ {\text{bg},t}^{(h)} = 0$ （使 $u _ {\text{fused},t}^{(h)}$ 恒等于 $u _ {\text{slc},t}^{(h)}$），将 `100%` 的活跃预算 $B _ {\text{eff}}$ 分配给精确 `P = 16` 页。
 
 ### 4.3 学术文献与理论溯源
 
 `Background Summary` 综合了三类成熟的稀疏注意力与精确配分合并理论，并针对 `Muse-Glimmer-1.5-30B` 的冻结全局 NoPE（`rope_theta = 0`）门控架构做了专门适配：
 
-- **粗粒度压缩 + 细粒度选择分支解耦与块内槽位残差网络**：源自 **DeepSeek Native Sparse Attention (NSA)**（Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025）与 **InfLLM-v2**（2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)）——由于 `39/52` 层已原生运行硬件 `SWA-2048` 滑动窗口注意力，我们在 13 个全局 NoPE 层上将其精简为双分支架构，并引入 64 槽位可学习块内位置编码 $E_K$ 与 $E_V$ 以在无旋转位置编码（`rope_theta = 0`）下保留块内词序。
+- **粗粒度压缩 + 细粒度选择分支解耦与块内槽位残差网络**：源自 **DeepSeek Native Sparse Attention (NSA)**（Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025）与 **InfLLM-v2**（2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)）——由于 `39/52` 层已原生运行硬件 `SWA-2048` 滑动窗口注意力，我们在 13 个全局 NoPE 层上将其精简为双分支架构，并引入 64 槽位可学习块内位置编码 $E _ K$ 与 $E _ V$ 以在无旋转位置编码（`rope_theta = 0`）下保留块内词序。
 - **价值显著性池化、非归一化键累积量界与零参数二进金字塔**：基于价值向量的显著性加权借鉴了 **Dynamic Mask Attention (DMA)**（2025, [arXiv:2508.02124](https://arxiv.org/abs/2508.02124)）与 **Dynamic Memory Compression (DMC)**（Nawrot et al., 2024, [arXiv:2403.09636](https://arxiv.org/abs/2403.09636), ICML 2024），压缩后的键向量保持非归一化以满足 Jensen 对数配分累积量不等式（避免池化后再做 `qk_norm` 放大噪声），并通过零额外参数的 $64 \cdot 2^m$ 二进金字塔平滑扩展至 `128k–1M` 上下文。
-- **不相交补集掩码、 $+\ln n_{\text{rem}}$ 重数对数偏置与门控前 `Online-LSE` 合并**：两分区对数配分重标定遵循 **Online Softmax**（Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)）与 **FlashAttention**（Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022），结合 **Clustered / Multipole Attention**（Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825)；Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)）的簇基数对数质量补偿 $+\ln n_{\text{rem}}$，并新增严格补集掩码从超块 $\mathcal{P}_b$ 中剔除已选精确页 $\mathcal{S}_{t,g}$ （零重复计数），且严格置于冻结乘性 `gate_proj` 之前融合。
+- **不相交补集掩码、 $+\ln n _ {\text{rem}}$ 重数对数偏置与门控前 `Online-LSE` 合并**：两分区对数配分重标定遵循 **Online Softmax**（Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)）与 **FlashAttention**（Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022），结合 **Clustered / Multipole Attention**（Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825)；Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)）的簇基数对数质量补偿 $+\ln n _ {\text{rem}}$，并新增严格补集掩码从超块 $\mathcal{P} _ b$ 中剔除已选精确页 $\mathcal{S} _ {t,g}$ （零重复计数），且严格置于冻结乘性 `gate_proj` 之前融合。
 
 ---
 

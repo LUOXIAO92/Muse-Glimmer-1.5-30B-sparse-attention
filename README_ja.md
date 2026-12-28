@@ -130,17 +130,17 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 
 ![Global NoPE 層アーキテクチャと切替式 Background Summary ブロック図](assets/nope_indexer_background_summary.svg)
 
-全 13 個のグローバル NoPE 層（`[3, 7, 11, ..., 51]`、`32 Q : 2 KV`、GQA グループ $g = \lfloor h / 16 \rfloor$、ヘッド次元 $d = 128$、`rope_theta = 0`）において、凍結バックボーンは入力正規化後の隠れ状態 $h_t \in \mathbb{R}^{6656}$ をスケール付き `qk_norm` クエリ・キー、バリュー、および出力前シグモイドゲート（`gate_proj`）へ写像します：
+全 13 個のグローバル NoPE 層（`[3, 7, 11, ..., 51]`、`32 Q : 2 KV`、GQA グループ $g = \lfloor h / 16 \rfloor$、ヘッド次元 $d = 128$、`rope_theta = 0`）において、凍結バックボーンは入力正規化後の隠れ状態 $h _ t \in \mathbb{R}^{6656}$ をスケール付き `qk_norm` クエリ・キー、バリュー、および出力前シグモイドゲート（`gate_proj`）へ写像します：
 
 $$
 \tilde{q}_{t,h} = 3.87 \operatorname{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \operatorname{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
 $$
 
-系列長 $N > B_{\text{eff}}$ かつ `MUSE_SPARSE_BACKGROUND_SUMMARY=1` のとき、`NoPE-Indexer` は厳密 `P = 16` ページ集合 $\mathcal{S}_{t,g}$ （固定アンカー $\mathcal{S}_{\text{anc}}$ と Top-K 検索ページ $\mathcal{S}_{\text{topk}}$ の和集合）を選択し、未選択の過去トークンを以下の 4 ステージで圧縮・統合します：
+系列長 $N > B _ {\text{eff}}$ かつ `MUSE_SPARSE_BACKGROUND_SUMMARY=1` のとき、`NoPE-Indexer` は厳密 `P = 16` ページ集合 $\mathcal{S} _ {t,g}$ （固定アンカー $\mathcal{S} _ {\text{anc}}$ と Top-K 検索ページ $\mathcal{S} _ {\text{topk}}$ の和集合）を選択し、未選択の過去トークンを以下の 4 ステージで圧縮・統合します：
 
 #### ステージ 1 —— 64 トークン価値顕著性・ブロック内スロット残差プーリング
 
-連続する `64` 個の KV トークン（`4` 個の `P = 16` 物理ページ、有効トークン数 $c_n = \min(64, N - 64n)$）ごとに、KV ヘッド $g$ 別の価値顕著性重み $\pi_{n,i}^{(g)}$ （パディング領域 $i \ge c_n$ は $-\infty$ マスク）と学習可能なブロック内スロット埋め込み $E_K$ および $E_V$ （次元 $\mathbb{R}^{64 \times 128}$）を持つゼロ初期化 `SiLU` スロット残差 MLP により基底要約を生成します：
+連続する `64` 個の KV トークン（`4` 個の `P = 16` 物理ページ、有効トークン数 $c _ n = \min(64, N - 64n)$）ごとに、KV ヘッド $g$ 別の価値顕著性重み $\pi _ {n,i}^{(g)}$ （パディング領域 $i \ge c _ n$ は $-\infty$ マスク）と学習可能なブロック内スロット埋め込み $E _ K$ および $E _ V$ （次元 $\mathbb{R}^{64 \times 128}$）を持つゼロ初期化 `SiLU` スロット残差 MLP により基底要約を生成します：
 
 $$
 \pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
@@ -152,7 +152,7 @@ $$
 
 #### ステージ 2 —— 追加パラメータ不要の二進ピラミッドとアクティブ予算保存
 
-適応型スロット上限 $C_{\max}$ （`1k` 時 `64`、`2k` 時 `128`、`4k` 時 `512`、`8k+` 時 `1,024`）のもと、**追加学習パラメータゼロ**でグループ $\mathcal{G}_b$ をスパン $B_{\text{bg}} = 64 \cdot 2^m$ の二進超ブロックへ集約し、要約スロット数 $N_{\text{bg}}$ が超長文脈でも厳密 `P = 16` ページ枠を圧迫しないよう保証します：
+適応型スロット上限 $C _ {\max}$ （`1k` 時 `64`、`2k` 時 `128`、`4k` 時 `512`、`8k+` 時 `1,024`）のもと、**追加学習パラメータゼロ**でグループ $\mathcal{G} _ b$ をスパン $B _ {\text{bg}} = 64 \cdot 2^m$ の二進超ブロックへ集約し、要約スロット数 $N _ {\text{bg}}$ が超長文脈でも厳密 `P = 16` ページ枠を圧迫しないよう保証します：
 
 $$
 C_{\text{eff}} = \min\left(\lceil N / 64 \rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}}\right), \qquad m = \max\left(0, \left\lceil \log_2\left(\frac{N}{64 \cdot C_{\text{eff}}}\right) \right\rceil\right), \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{eff}}
@@ -164,7 +164,7 @@ $$
 
 #### ステージ 3 —— 非重複残余カウントと二重計上ゼロの対数質量バイアス
 
-超ブロック $b$ 内の物理ページ集合 $\mathcal{P}_b$ （各ページの有効トークン数 $v_p = \operatorname{clamp}(N - 16p, 0, 16)$）から選択済みページ $\mathcal{S}_{t,g}$ を除外して残余トークン数 $n_{\text{rem},t,b}^{(g)}$ を算出し（二重計上ゼロ）、現在の Prefill クエリタイル開始位置 $t_{\text{start}}$ 以降と重なるブロックをゼロマスク（未来トークン漏洩ゼロ）したうえで、 $n_{\text{rem},t,b}^{(g)} > 0$ の超ブロックにのみ対数質量バイアス $+\ln n_{\text{rem},t,b}^{(g)}$ を加算します：
+超ブロック $b$ 内の物理ページ集合 $\mathcal{P} _ b$ （各ページの有効トークン数 $v _ p = \operatorname{clamp}(N - 16p, 0, 16)$）から選択済みページ $\mathcal{S} _ {t,g}$ を除外して残余トークン数 $n _ {\text{rem},t,b}^{(g)}$ を算出し（二重計上ゼロ）、現在の Prefill クエリタイル開始位置 $t _ {\text{start}}$ 以降と重なるブロックをゼロマスク（未来トークン漏洩ゼロ）したうえで、 $n _ {\text{rem},t,b}^{(g)} > 0$ の超ブロックにのみ対数質量バイアス $+\ln n _ {\text{rem},t,b}^{(g)}$ を加算します：
 
 $$
 n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
@@ -176,7 +176,7 @@ $$
 
 #### ステージ 4 —— ゲート前較正付き Online-LSE 分割統合とランタイム切替
 
-厳密選択ページ出力 $u_{\text{slc},t}^{(h)}$ および対数分配和 $L_{\text{slc},t}^{(h)}$ に、未選択総トークン数 $N_{\text{rem},t}^{(g)}$ に基づく長文脈残余スケール $\gamma_{\text{rem},t}^{(g)}$ とヘッド別クエリ・ゲート較正項 $\psi_{t,h}$ を組み合わせ、**凍結乗算ゲート**（`gate_proj`）および出力射影（`o_proj`）の**直前**で $O(1)$ レジスタ演算により 2 分割凸結合します：
+厳密選択ページ出力 $u _ {\text{slc},t}^{(h)}$ および対数分配和 $L _ {\text{slc},t}^{(h)}$ に、未選択総トークン数 $N _ {\text{rem},t}^{(g)}$ に基づく長文脈残余スケール $\gamma _ {\text{rem},t}^{(g)}$ とヘッド別クエリ・ゲート較正項 $\psi _ {t,h}$ を組み合わせ、**凍結乗算ゲート**（`gate_proj`）および出力射影（`o_proj`）の**直前**で $O(1)$ レジスタ演算により 2 分割凸結合します：
 
 $$
 \gamma_{\text{rem},t}^{(g)} = \min\left(1, \frac{B_{\text{slc}}}{\max\left(1, N_{\text{rem},t}^{(g)}\right)}\right), \qquad \psi_{t,h} = \delta_h + \left\langle w_{\psi,h}, [\tilde{q}_{t,h} ; g_{t,h}] \right\rangle, \qquad \lambda_{\text{bg},t}^{(h)} = \sigma\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right)
@@ -186,15 +186,15 @@ $$
 u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \operatorname{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
 $$
 
-同一の `68.38 MiB` チェックポイント上で `MUSE_SPARSE_BACKGROUND_SUMMARY=0` を指定すると $N_{\text{bg}} = 0$ かつ $\lambda_{\text{bg},t}^{(h)} = 0$ （すなわち $u_{\text{fused},t}^{(h)}$ が $u_{\text{slc},t}^{(h)}$ と一致）となり、アクティブ予算 $B_{\text{eff}}$ の `100%` が厳密 `P = 16` ページへ割り当てられます。
+同一の `68.38 MiB` チェックポイント上で `MUSE_SPARSE_BACKGROUND_SUMMARY=0` を指定すると $N _ {\text{bg}} = 0$ かつ $\lambda _ {\text{bg},t}^{(h)} = 0$ （すなわち $u _ {\text{fused},t}^{(h)}$ が $u _ {\text{slc},t}^{(h)}$ と一致）となり、アクティブ予算 $B _ {\text{eff}}$ の `100%` が厳密 `P = 16` ページへ割り当てられます。
 
 ### 4.3 学術文献と理論的系譜
 
 `Background Summary` は、確立された 3 つのスパースアテンションおよび厳密ソフトマックス分割統合理論を統合し、`Muse-Glimmer-1.5-30B` の凍結グローバル NoPE（`rope_theta = 0`）ゲート付きアーキテクチャへ適応させた設計です：
 
-- **粗圧縮＋細選択の分岐分解とブロック内スロット残差 MLP**：**DeepSeek Native Sparse Attention (NSA)**（Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025）および **InfLLM-v2**（2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)）に基づき、`39/52` 層が既にハードウェア `SWA-2048` 局所アテンションを実行しているためグローバル NoPE 層では 2 分岐へ簡素化し、回転位置埋め込みなし（`rope_theta = 0`）でもブロック内語順を保持できるよう学習可能な 64 スロット位置埋め込み $E_K$ と $E_V$ を導入しています。
+- **粗圧縮＋細選択の分岐分解とブロック内スロット残差 MLP**：**DeepSeek Native Sparse Attention (NSA)**（Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025）および **InfLLM-v2**（2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)）に基づき、`39/52` 層が既にハードウェア `SWA-2048` 局所アテンションを実行しているためグローバル NoPE 層では 2 分岐へ簡素化し、回転位置埋め込みなし（`rope_theta = 0`）でもブロック内語順を保持できるよう学習可能な 64 スロット位置埋め込み $E _ K$ と $E _ V$ を導入しています。
 - **価値駆動型顕著性プーリング・非正規化キー累積量上限・パラメータ不要の二進ピラミッド**：バリュー顕著性重み付けは **Dynamic Mask Attention (DMA)**（2025, [arXiv:2508.02124](https://arxiv.org/abs/2508.02124)）および **Dynamic Memory Compression (DMC)**（Nawrot et al., 2024, [arXiv:2403.09636](https://arxiv.org/abs/2403.09636), ICML 2024）に着想を得ており、圧縮キーを非正規化のまま保持することで Jensen の対数分配キュムラント不等式を満たし（プーリング後の `qk_norm` 歪みを回避）、追加パラメータゼロの $64 \cdot 2^m$ 二進ピラミッドにより `128k–1M` 文脈へ拡張しています。
-- **非重複補集合マスキング・ $+\ln n_{\text{rem}}$ 多重度バイアス・ゲート前 `Online-LSE` 分割統合**：2 分割の厳密な対数分配リスケーリングは **Online Softmax**（Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)）および **FlashAttention**（Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022）に従い、これに **Clustered / Multipole Attention**（Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825)；Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)）のクラスタ濃度対数質量補正 $+\ln n_{\text{rem}}$ を組み合わせ、さらに超ブロック $\mathcal{P}_b$ から選択済みページ $\mathcal{S}_{t,g}$ を除外する厳密な補集合マスキング（二重計上ゼロ）を加えて凍結乗算ゲート `gate_proj` の直前で統合しています。
+- **非重複補集合マスキング・ $+\ln n _ {\text{rem}}$ 多重度バイアス・ゲート前 `Online-LSE` 分割統合**：2 分割の厳密な対数分配リスケーリングは **Online Softmax**（Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)）および **FlashAttention**（Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022）に従い、これに **Clustered / Multipole Attention**（Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825)；Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)）のクラスタ濃度対数質量補正 $+\ln n _ {\text{rem}}$ を組み合わせ、さらに超ブロック $\mathcal{P} _ b$ から選択済みページ $\mathcal{S} _ {t,g}$ を除外する厳密な補集合マスキング（二重計上ゼロ）を加えて凍結乗算ゲート `gate_proj` の直前で統合しています。
 
 ---
 

@@ -302,6 +302,24 @@ def _collect_github_heading_slugs(markdown_text: str) -> set[str]:
     return slugs
 
 
+def _commonmark_underscore_can_open(line: str, u_s: int, u_e: int) -> bool:
+    """Return True if CommonMark (0.29 cmark-gfm or 0.31.2) treats '_' run [u_s, u_e) as can_open."""
+    prev_ch = line[u_s - 1] if u_s > 0 else None
+    next_ch = line[u_e] if u_e < len(line) else None
+    prev_is_ws = _is_cm_whitespace(prev_ch)
+    next_is_ws = _is_cm_whitespace(next_ch)
+    if next_is_ws:
+        return False
+    for is_punct in (_is_cm_strict_punct, _is_cm_punct_or_symbol):
+        left_flanking = (not is_punct(next_ch)) or prev_is_ws or is_punct(prev_ch)
+        right_flanking = (not prev_is_ws) and (
+            (not is_punct(prev_ch)) or next_is_ws or is_punct(next_ch)
+        )
+        if left_flanking and ((not right_flanking) or is_punct(prev_ch)):
+            return True
+    return False
+
+
 def _find_underscores_in_text_commands(expr: str) -> list[str]:
     """Return any \\text{...}, \\mathrm{...}, or \\operatorname{...} argument containing '_'."""
     bad: list[str] = []
@@ -499,6 +517,22 @@ def _find_github_gfm_katex_math_violations(text: str, source_name: str) -> list[
                     violations.append(
                         f"{source_name}:{line_no}: >1 '_' ({inner.count('_')}) in inline math risks cmark-gfm <em> pairing: {span_repr!r}"
                     )
+
+                # Check CommonMark '_' emphasis can_open on every '_' run inside inline $...$:
+                u_pos = i + 1
+                while u_pos < close_idx:
+                    if line[u_pos] == "_" and line[u_pos - 1] != "\\":
+                        u_end = u_pos
+                        while u_end < close_idx and line[u_end] == "_":
+                            u_end += 1
+                        if _commonmark_underscore_can_open(line, u_pos, u_end):
+                            violations.append(
+                                f"{source_name}:{line_no}: CommonMark can_open=True '_' inside inline math "
+                                f"(use ' _ ' around '_'): {span_repr!r}"
+                            )
+                        u_pos = u_end
+                    else:
+                        u_pos += 1
 
                 prev_ch = line[i - 1] if i > 0 else None
                 next_ch = line[close_idx + 1] if close_idx + 1 < n else None
@@ -888,6 +922,14 @@ class TestMultilingualReadmes(unittest.TestCase):
             ("missing-blank-before-display", "Paragraph\n$$\na = b\n$$\n"),
             ("missing-blank-after-display", "\n$$\na = b\n$$\nParagraph\n"),
             ("multi-underscore-inline", "Pairs $u_a + u_b$ into italics."),
+            (
+                "cross-span-brace-underscore-can-open-1",
+                r"Pages $\mathcal{S}_{t,g}$ and $\mathcal{S}_{\text{anc}}$ collide.",
+            ),
+            (
+                "cross-span-brace-underscore-can-open-2",
+                r"group $\mathcal{G}_b$ slots $N_{\text{bg}}$ collide.",
+            ),
             ("underscore-in-operatorname", "$$\ny = \\operatorname{qk_norm}(x)\n$$\n"),
             ("backtick-in-math", "Bad $`code`$ span."),
             ("cjk-no-space-inline", "超块$b$内"),
@@ -898,7 +940,14 @@ class TestMultilingualReadmes(unittest.TestCase):
                 f"Expected GFM+KaTeX math detector to reject [{label}]: {sample!r}",
             )
 
-        # Positive self-check on valid GitHub-safe inline + column-0 multi-line display math:
+        # Positive self-checks on valid GitHub-safe inline + column-0 multi-line display math:
+        self.assertEqual(
+            _find_github_gfm_katex_math_violations(
+                r"Pages $\mathcal{S} _ {t,g}$ and $\mathcal{S} _ {\text{anc}}$ with group $\mathcal{G} _ b$ slots $N _ {\text{bg}}$.",
+                "<pos-space-padded-inline-subscripts>",
+            ),
+            [],
+        )
         clean_sample = (
             "Across `rope_theta = 0` layers with group $g = \\lfloor h / 16 \\rfloor$ and超块 $b$，\n"
             "\n"
@@ -906,7 +955,7 @@ class TestMultilingualReadmes(unittest.TestCase):
             "\\tilde{q}_{t,h} = 3.87 \\operatorname{QKNorm}\\left(W_Q^{(h)} h_t\\right)\n"
             "$$\n"
             "\n"
-            "Next paragraph with `MUSE_SPARSE_MODE=nope_indexer` and $n_{\\text{rem}} > 0$.\n"
+            "Next paragraph with `MUSE_SPARSE_MODE=nope_indexer` and $n _ {\\text{rem}} > 0$.\n"
         ).replace("and超块", "and 超块")
         self.assertEqual(
             _find_github_gfm_katex_math_violations(clean_sample, "<pos-clean>"),
