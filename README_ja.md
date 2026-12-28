@@ -6,6 +6,7 @@
 
 **`NoPE-Indexer`** は、Meta の **`Muse-Glimmer-1.5-30B`** 向けに設計されたドロップイン・スパースアテンション機構、融合 Triton Prefill/Decode ランタイム、ワンクリック・マルチモーダル `vLLM` Docker サーバー、および逆量子化ゼロの `GGUF v3` インジェクター／エクスポーターです。**13 のグローバル NoPE 層**のみをルーティングし、**`30.5B` 言語バックボーン**（39 のローカル `SWA-2048` 層・固定 `78 MiB` KV を含む）と **`1.8B ViT-G/14` ビジョンエンコーダを 100% 凍結**したまま（LoRA 不要、`seq_len <= budget` では元のアテンションをそのまま実行し短文ドリフトゼロ）、単一の **`68.38 MiB` `FP8` チェックポイント**から単一 32 GB GPU 上の **4-bit `NVFP4` および `GGUF Q4_K_M`** へゼロショット（再学習 `0` ステップ）転移します。
 
+- **HuggingFace 公開ウェイト（`safetensors` および単独コンパニオン `GGUF v3`）**：[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
 - **エンドツーエンド速度（`1k–256k`）・`39-SWA` 層内訳・4-Bit 量子化ベンチマーク詳細レポート（`±1σ` SE 付き）**：[`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md)（生データ：[`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json)、[`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json)）
 - **サービング設定および `BF16 / GGUF v3` エクスポート完全ガイド**：[`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)
 
@@ -77,7 +78,7 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 # 1. HuggingFace Hub から自動取得して単一コミュニティ量子化 GGUF へ直接融合（ローカル ./nope_indexer_fp8.safetensors や ./nope_indexer_f16.gguf も指定可能）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
-  --indexer-path <hf-org>/Muse-Glimmer-1.5-30B-NoPE-Indexer \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
 # 2. ローカル重みを用いてマルチシャード分割コミュニティ GGUF へ融合（1..N シャード自動検出、任意の Q8_0 + Background Summary）：

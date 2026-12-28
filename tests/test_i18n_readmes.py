@@ -800,6 +800,8 @@ class TestMultilingualReadmes(unittest.TestCase):
             "MIT + NO CLAUDE License (MITNC-1.0)",
             "LicenseRef-MITNC-1.0",
             "https://github.com/LUOXIAO92/mitnc",
+            "https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+            "--indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer",
             "(LICENSE)",
             "weights/nope_indexer_fp8.safetensors",
             "weights/nope_indexer_manifest.json",

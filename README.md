@@ -6,6 +6,7 @@
 
 **`NoPE-Indexer`** is a drop-in sparse-attention module, fused Triton prefill/decode runtime, one-click multimodal `vLLM` Docker server, and zero-dequantization `GGUF v3` injector/exporter for Meta's **`Muse-Glimmer-1.5-30B`**. It routes only the **13 Global NoPE layers** while keeping **100% of the `30.5B` language backbone (`39` local `SWA-2048` layers, `78 MiB` fixed KV) and `1.8B ViT-G/14` vision encoder strictly frozen** (zero LoRA, zero short-context drift whenever `seq_len <= budget`), transferring zero-shot (`0` retraining steps) from a single **`68.38 MiB` `FP8` checkpoint** directly onto **4-bit `NVFP4` and `GGUF Q4_K_M`** on one 32 GB GPU.
 
+- **HuggingFace Weights (`safetensors` & Companion `GGUF v3`)**: [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
 - **Full End-to-End Speed (`1k–256k`), `39-SWA` Breakdown, & Quantized Benchmarks (`±1σ` SE)**: [`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md) ([`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json), [`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json))
 - **Complete Serving Configuration & `BF16 / GGUF v3` Export Reference**: [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)
 
@@ -77,7 +78,7 @@ Because `NoPE-Indexer` keeps **100% of the `30.5B` language backbone strictly fr
 # 1. Fuse directly from HuggingFace Hub (or pass --indexer-path ./nope_indexer_fp8.safetensors / ./nope_indexer_f16.gguf):
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
-  --indexer-path <hf-org>/Muse-Glimmer-1.5-30B-NoPE-Indexer \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
 # 2. Fuse into a multi-shard split community GGUF using local weights (auto-discovers shards 1..N; Q8_0 + Background Summary):

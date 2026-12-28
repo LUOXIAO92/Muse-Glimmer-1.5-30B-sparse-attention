@@ -49,6 +49,7 @@ import torch.nn.functional as F  # noqa: E402
 
 from muse_sparse.attention import load_nope_indexer_checkpoint  # noqa: E402
 from muse_sparse.export.merge_bf16_and_gguf import (  # noqa: E402
+    DEFAULT_HF_RELEASE_REPO_ID,
     GGML_TYPE_TRAITS,
     GGMLType,
     GGUF_DEFAULT_ALIGNMENT,
@@ -1181,6 +1182,10 @@ class TestQuantizedGGUFInject(unittest.TestCase):
         from test_public_release_hygiene import _FORBIDDEN_HEX_PATTERNS
 
         cli = _load_export_cli_module()
+        self.assertEqual(
+            DEFAULT_HF_RELEASE_REPO_ID,
+            "LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+        )
         forbidden_tokens = [
             (label, bytes.fromhex(hx).decode("utf-8"))
             for label, hx in _FORBIDDEN_HEX_PATTERNS
@@ -1198,12 +1203,14 @@ class TestQuantizedGGUFInject(unittest.TestCase):
                         str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
                         "--output-dir",
                         str(bundle_dir),
-                        "--hf-repo-id",
-                        "example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer",
                     ]
                 )
             self.assertEqual(rc, 0)
             summary = json.loads(buf.getvalue())
+            self.assertEqual(
+                summary["hf_repo_id"],
+                "LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+            )
 
             expected_files = [
                 "LICENSE",
@@ -1261,7 +1268,7 @@ class TestQuantizedGGUFInject(unittest.TestCase):
                 self.assertIn(req_fm, fm_body)
 
             for req_body in (
-                "--indexer-path example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+                "--indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer",
                 "--indexer-path ./nope_indexer_fp8.safetensors",
                 "docker compose up -d",
                 "merge-bf16",

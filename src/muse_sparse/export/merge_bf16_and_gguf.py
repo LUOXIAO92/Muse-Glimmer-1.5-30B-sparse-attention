@@ -2509,7 +2509,7 @@ def inject_indexer_into_quantized_gguf(
 # Stage 4: Ready-to-Upload HuggingFace Release Bundle (`prepare-hf-release`)
 # ==============================================================================
 
-DEFAULT_HF_RELEASE_REPO_ID: str = "<your-hf-id>/Muse-Glimmer-1.5-30B-NoPE-Indexer"
+DEFAULT_HF_RELEASE_REPO_ID: str = "LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer"
 DEFAULT_GITHUB_REPO_URL: str = (
     "https://github.com/LUOXIAO92/Muse-Glimmer-1.5-30B-sparse-attention"
 )

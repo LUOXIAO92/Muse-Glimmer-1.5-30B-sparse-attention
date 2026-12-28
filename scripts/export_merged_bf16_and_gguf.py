@@ -47,7 +47,7 @@ _INDEXER_PATH_HELP = (
     "Explicit NoPE-Indexer weight source (required): local .safetensors "
     "(e.g. weights/nope_indexer_fp8.safetensors), standalone companion .gguf "
     "(e.g. ./nope_indexer_f16.gguf), local HuggingFace directory, or HuggingFace repo_id "
-    "(e.g. <hf-org>/Muse-Glimmer-1.5-30B-NoPE-Indexer)."
+    f"(e.g. {DEFAULT_HF_RELEASE_REPO_ID})."
 )
 
 

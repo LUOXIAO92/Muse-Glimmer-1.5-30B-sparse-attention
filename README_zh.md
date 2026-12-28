@@ -6,6 +6,7 @@
 
 **`NoPE-Indexer`** 是面向 Meta **`Muse-Glimmer-1.5-30B`** 的即插即用稀疏注意力引擎，集成了融合 Triton Prefill/Decode 算子、一键多模态 `vLLM` Docker 服务以及零反量化 `GGUF v3` 流式注入与导出工具。它仅对 **13 个全局 NoPE 层**执行稀疏页检索，同时保持 **`30.5B` 语言骨干**（含全部 39 个局部滑动窗口层 `SWA-2048`，固定 `78 MiB` KV）与 **`1.8B ViT-G/14` 视觉编码器 100% 冻结**（无需 LoRA；当 `seq_len <= budget` 时直通原版注意力，零短文本漂移），通过单一 **`68.38 MiB` `FP8` 权重**即可在单张 32 GB GPU 上以 **零微调**（`0` 步再训练）直接迁移至 **4-bit `NVFP4` 与 `GGUF Q4_K_M`**。
 
+- **HuggingFace 权重仓库（`safetensors` 与独立伴随 `GGUF v3`）**：[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
 - **完整 `1k–256k` 端到端速度、`39-SWA` 层拆解与量化基准报告（含 `±1σ` 标准误）**：[`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md)（原始数据：[`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json)、[`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json)）
 - **完整部署配置与 `BF16 / GGUF v3` 导出文档**：[`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)
 
@@ -77,7 +78,7 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 # 1. 直接从 HuggingFace 自动拉取索引器并无损注入单文件社区量化 GGUF（也可传本地 ./nope_indexer_fp8.safetensors 或 ./nope_indexer_f16.gguf）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
-  --indexer-path <hf-org>/Muse-Glimmer-1.5-30B-NoPE-Indexer \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
 # 2. 使用本地权重注入多分片社区量化 GGUF（自动发现 1..N 分片；可选 Q8_0 索引器 + 背景摘要权重）：
