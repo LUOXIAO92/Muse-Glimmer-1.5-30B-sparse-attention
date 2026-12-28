@@ -823,9 +823,21 @@ def _run_triton_p16_block_sparse_prefill(
     num_pages = int(tile_page_mask_2kv.shape[3])
     device = q_tilde_bhsd.device
 
-    q_bf16 = q_tilde_bhsd.to(torch.bfloat16).contiguous()
-    k_bf16 = k_tilde_bhsd.to(torch.bfloat16).contiguous()
-    v_bf16 = v_bhsd.to(torch.bfloat16).contiguous()
+    q_bf16 = (
+        q_tilde_bhsd
+        if (q_tilde_bhsd.dtype == torch.bfloat16 and q_tilde_bhsd.stride(-1) == 1)
+        else q_tilde_bhsd.to(torch.bfloat16).contiguous()
+    )
+    k_bf16 = (
+        k_tilde_bhsd
+        if (k_tilde_bhsd.dtype == torch.bfloat16 and k_tilde_bhsd.stride(-1) == 1)
+        else k_tilde_bhsd.to(torch.bfloat16).contiguous()
+    )
+    v_bf16 = (
+        v_bhsd
+        if (v_bhsd.dtype == torch.bfloat16 and v_bhsd.stride(-1) == 1)
+        else v_bhsd.to(torch.bfloat16).contiguous()
+    )
     u_out = torch.empty((bsz, h_q, q_len, dim), dtype=torch.bfloat16, device=device)
     lse_out = torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
 
@@ -1013,8 +1025,18 @@ def _run_triton_p16_sparse_decode(
     device = q_tilde_bhd.device
 
     q_bg = q_tilde_bhd.to(torch.bfloat16).contiguous().view(bsz * h_kv, 16, dim)
-    k_bg = k_full_bhsd.to(torch.bfloat16).contiguous().view(bsz * h_kv, k_full_bhsd.shape[2], dim)
-    v_bg = v_full_bhsd.to(torch.bfloat16).contiguous().view(bsz * h_kv, v_full_bhsd.shape[2], dim)
+    k_bf = (
+        k_full_bhsd
+        if (k_full_bhsd.dtype == torch.bfloat16 and k_full_bhsd.stride(-1) == 1)
+        else k_full_bhsd.to(torch.bfloat16).contiguous()
+    )
+    v_bf = (
+        v_full_bhsd
+        if (v_full_bhsd.dtype == torch.bfloat16 and v_full_bhsd.stride(-1) == 1)
+        else v_full_bhsd.to(torch.bfloat16).contiguous()
+    )
+    k_bg = k_bf.reshape(bsz * h_kv, k_bf.shape[2], dim)
+    v_bg = v_bf.reshape(bsz * h_kv, v_bf.shape[2], dim)
     sp_bg = sel_pages_bgk.to(torch.int32).contiguous().view(bsz * h_kv, k_cnt)
 
     target_splits = 32 if k_cnt >= 128 else (16 if k_cnt >= 64 else (4 if k_cnt >= 16 else 1))
@@ -2560,6 +2582,19 @@ class HNSARv3Core(nn.Module):
         else:
             self.cmp_branch = None
             self.fusion = None
+        self._cached_cmp_pack: dict[str, Any] | None = None
+        self._cached_cmp_pack_device: torch.device | None = None
+
+    def _get_cmp_pack(self, device: torch.device) -> dict[str, Any] | None:
+        if self.cmp_branch is None or self.fusion is None:
+            return None
+        if self._cached_cmp_pack is not None and self._cached_cmp_pack_device == device:
+            return self._cached_cmp_pack
+        from ..serving.triton_nope_decode import pack_cmp_fusion_weights
+
+        self._cached_cmp_pack = pack_cmp_fusion_weights(self)
+        self._cached_cmp_pack_device = device
+        return self._cached_cmp_pack
 
     def set_enable_cmp(self, enabled: bool) -> None:
         """Toggle ``cmp=ON`` vs ``cmp=OFF`` in-place on the same checkpoint."""
@@ -2841,32 +2876,59 @@ class HNSARv3Core(nn.Module):
                 total_active_tokens_per_kv=slc_tok_fast,
             )
 
-        # 1. Build 4-token linear-mean + k_norm sub-block keys (optionally NVFP4/FP8 quantized):
+        # 1. Build 4-token linear-mean + k_norm sub-block keys & score prefill tiles:
         can_reuse_session = (
             not torch.is_grad_enabled()
             and kv_session is not None
             and kv_session.seq_len == k_len
             and kv_session.batch_size == bsz
         )
-        if can_reuse_session:
-            assert kv_session is not None
-            k_sub4 = kv_session.active_subblock4_keys(self)
-        else:
-            k_sub4 = self.indexer.build_subblock4_keys(
-                hidden_states_k,
-                summary_kv_mode=s_mode,
-                ste=torch.is_grad_enabled(),
-            )
-
-        # 2. Exact single-token query scoring + tile-max `P=16` coalescing (ZERO AvgPool64(Q)!):
-        tile_page_scores, qt_start = self.indexer.score_prefill_tiles_p16(
-            hidden_states_q=hidden_states_q,
-            k_sub4_bgud=k_sub4,
-            seq_len=k_len,
-            q_offset=q_off,
-            q_tile_size=tile_sz,
-            q_token_chunk=self.config.indexer_q_token_chunk,
+        use_fused_quant_prefill_score = (
+            can_reuse_session
+            and kv_session is not None
+            and active_backend in ("triton", "auto")
+            and triton is not None
+            and device.type == "cuda"
+            and self.config.indexer_head_dim == 128
+            and (tile_sz % 16 == 0)
+            and self.config.num_indexer_q_heads_per_kv in (2, 4)
+            and kv_session.tail_sub4_len == 0
         )
+        if use_fused_quant_prefill_score:
+            assert kv_session is not None
+            from ..serving.triton_nope_decode import run_triton_score_prefill_tiles_p16_quant
+
+            h_q_3d = hidden_states_q.unsqueeze(0) if hidden_states_q.ndim == 2 else hidden_states_q
+            q_idx_5d, hw_4d = self.indexer.project_queries(h_q_3d)
+            tile_page_scores, qt_start = run_triton_score_prefill_tiles_p16_quant(
+                q_idx_bgrtd=q_idx_5d,
+                idx_k_sub4=kv_session.idx_k_sub4_cache,
+                head_w_bgrt=hw_4d,
+                seq_len=k_len,
+                q_offset=q_off,
+                q_tile_size=tile_sz,
+                req_blocks=None,
+            )
+        else:
+            if can_reuse_session:
+                assert kv_session is not None
+                k_sub4 = kv_session.active_subblock4_keys(self)
+            else:
+                k_sub4 = self.indexer.build_subblock4_keys(
+                    hidden_states_k,
+                    summary_kv_mode=s_mode,
+                    ste=torch.is_grad_enabled(),
+                )
+
+            # 2. Exact single-token query scoring + tile-max `P=16` coalescing (ZERO AvgPool64(Q)!):
+            tile_page_scores, qt_start = self.indexer.score_prefill_tiles_p16(
+                hidden_states_q=hidden_states_q,
+                k_sub4_bgud=k_sub4,
+                seq_len=k_len,
+                q_offset=q_off,
+                q_tile_size=tile_sz,
+                q_token_chunk=self.config.indexer_q_token_chunk,
+            )
         tile_page_mask = build_prefill_tile_page16_mask(
             tile_page_scores=tile_page_scores,
             seq_len=k_len,
@@ -3103,6 +3165,80 @@ class HNSARv3Core(nn.Module):
             fractional_min_budget=self.config.fractional_min_budget,
             fractional_hard_cap=self.config.fractional_hard_cap,
         )
+
+        # Fast fused in-register 4-bit/FP8/BF16 Triton streaming decode path (zero FP32 cache dequant!):
+        use_fused_triton_decode = (
+            (not plan.is_dense_passthrough)
+            and k_full_bhsd is not None
+            and v_full_bhsd is not None
+            and triton is not None
+            and device.type == "cuda"
+            and self.config.prefill_backend in ("triton", "auto")
+            and self.config.head_dim == 128
+            and self.config.indexer_head_dim == 128
+            and h_kv == 2
+            and grp == 16
+        )
+        if use_fused_triton_decode:
+            assert k_full_bhsd is not None and v_full_bhsd is not None
+            from ..serving.triton_nope_decode import run_triton_cudagraph_sparse_decode_v3
+
+            h_q_3d = hidden_states_q.unsqueeze(1) if hidden_states_q.ndim == 2 else hidden_states_q
+            q_idx_5d, hw_4d = self.indexer.project_queries(h_q_3d)
+            q_idx_4d = q_idx_5d.squeeze(3).contiguous()  # [B, H_k, H_r, 128]
+            hw_3d = hw_4d.squeeze(3).contiguous() if hw_4d is not None else None
+
+            seq_lens_gpu = torch.full((bsz,), seq_len, dtype=torch.int32, device=device)
+            u_fused = torch.empty_like(q_tilde_bhd)
+            lse_slc = torch.empty((bsz, self.config.num_qo_heads), dtype=torch.float32, device=device)
+            cmp_pack = self._get_cmp_pack(device) if cmp_on else None
+            run_triton_cudagraph_sparse_decode_v3(
+                query=q_tilde_bhd,
+                gate_sig=gate_bhd,
+                q_idx=q_idx_4d,
+                k_idx_raw=None,
+                head_w=hw_3d,
+                k_pages=k_full_bhsd,
+                v_pages=v_full_bhsd,
+                seq_lens=seq_lens_gpu,
+                block_table=None,
+                slot_mapping=None,
+                output=u_fused,
+                idx_partial_sum=None,
+                idx_k_sub4=kv_session.idx_k_sub4_cache,
+                k_norm_weight=None,
+                budget_cap=b_cap,
+                budget_ratio=b_rat,
+                frac_min_budget=self.config.fractional_min_budget,
+                frac_hard_cap=self.config.fractional_hard_cap,
+                enable_cmp=cmp_on,
+                blk64_k_cmp=kv_session.k_cmp64_cache if cmp_on else None,
+                blk64_v_cmp=kv_session.v_cmp64_cache if cmp_on else None,
+                blk64_tag=None,
+                cmp_pack=cmp_pack,
+                is_paged=False,
+                output_lse=lse_slc,
+            )
+            pad_tail = (16 - (seq_len % 16)) % 16 if plan.tail_pages16 > 0 else 0
+            slc_est = min(seq_len, plan.total_slc_pages16 * 16 - pad_tail)
+            cmp_est = plan.cmp_total_blocks if cmp_on else 0
+            slc_tok_t = torch.full((bsz, h_kv), slc_est, dtype=torch.int32, device=device)
+            cmp_blk_t = torch.full((bsz, h_kv), cmp_est, dtype=torch.int32, device=device)
+            return HNSARv3ForwardResult(
+                u_fused=u_fused,
+                u_slc=u_fused if not cmp_on else torch.empty((0,), dtype=u_fused.dtype, device=device),
+                u_cmp=torch.empty((0,), dtype=u_fused.dtype, device=device),
+                lse_slc=lse_slc,
+                lse_cmp=torch.full_like(lse_slc, float("-inf")),
+                lambda_cmp=torch.zeros_like(lse_slc),
+                lambda_slc=torch.ones_like(lse_slc),
+                n_rem=torch.zeros((bsz, h_kv, 0), dtype=torch.int32, device=device),
+                budget_plan=plan,
+                selected_pages_mask=torch.empty((0,), dtype=torch.bool, device=device),
+                slc_active_tokens_per_kv=slc_tok_t,
+                cmp_active_blocks_per_kv=cmp_blk_t,
+                total_active_tokens_per_kv=slc_tok_t + cmp_blk_t,
+            )
 
         num_pages = (seq_len + 15) // 16
         num_full_pages = seq_len // 16

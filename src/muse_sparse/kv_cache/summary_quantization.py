@@ -552,7 +552,7 @@ class QuantizedSummaryTensor:
         if self.mode == "fp8_e4m3":
             assert self.scales is not None
             q_fp8, s_f32 = quantize_fp8_e4m3_per_vector(vals)
-            self.data.index_copy_(dim, idx, q_fp8)
+            self.data.view(torch.uint8).index_copy_(dim, idx, q_fp8.view(torch.uint8))
             self.scales.index_copy_(dim, idx, s_f32)
             return
         if self.mode == "q4_0":
@@ -564,7 +564,7 @@ class QuantizedSummaryTensor:
         assert self.scales is not None
         p_u8, s_fp8 = quantize_nvfp4_unit_scale(vals)
         self.data.index_copy_(dim, idx, p_u8)
-        self.scales.index_copy_(dim, idx, s_fp8)
+        self.scales.view(torch.uint8).index_copy_(dim, idx, s_fp8.view(torch.uint8))
 
     def read_index(
         self,

@@ -21,6 +21,7 @@ from muse_sparse.attention import (  # noqa: E402
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
     NoPEIndexerConfig,
     NoPEIndexerCore,
+    NoPEIndexerKVSession,
     build_13_layer_nope_indexer_cores,
     compute_nope_indexer_budget_plan,
     load_nope_indexer_checkpoint,
@@ -278,6 +279,94 @@ class TestNoPEIndexerCoreAndExport(unittest.TestCase):
             GLOBAL_NOPE_LAYER_INDICES,
         )
         self.assertEqual(payload["metadata"]["storage_dtype"], "float8_e4m3fn")
+
+    def test_08_forward_decode_paged_4bit_bg_on_and_off_parity(self) -> None:
+        """Verify NoPEIndexerCore.forward_decode_paged across nvfp4/q4_0/bf16 and BG ON/OFF."""
+        use_cuda = torch.cuda.is_available()
+        device = torch.device("cuda" if use_cuda else "cpu")
+        h_dim = 128 if use_cuda else 32
+        n_q = 32 if use_cuda else 8
+        seq_len = 2573 if use_cuda else 141  # includes non-aligned partial tail page
+        budget = 1024 if use_cuda else 64
+
+        for mode in ("nvfp4", "q4_0", "bfloat16"):
+            for enable_cmp in (True, False):
+                torch.manual_seed(202637)
+                cfg = NoPEIndexerConfig(
+                    hidden_size=256 if use_cuda else 64,
+                    num_qo_heads=n_q,
+                    num_kv_heads=2,
+                    head_dim=h_dim,
+                    num_indexer_q_heads_per_kv=4 if use_cuda else 2,
+                    indexer_head_dim=h_dim,
+                    subblock_size=4,
+                    page_size=16,
+                    q_tile_size=16,
+                    enable_cmp=enable_cmp,
+                    include_cmp_modules=True,
+                    summary_kv_mode=mode,
+                    prefill_backend="reference",
+                )
+                core_ref = NoPEIndexerCore(cfg).to(device=device).eval()
+                h_ctx = torch.randn(1, seq_len, cfg.hidden_size, device=device, dtype=torch.bfloat16) * 0.3
+                k_ctx = torch.randn(1, 2, seq_len, h_dim, device=device, dtype=torch.bfloat16) * 0.3
+                v_ctx = torch.randn(1, 2, seq_len, h_dim, device=device, dtype=torch.bfloat16) * 0.3
+                q_tok = torch.randn(1, n_q, h_dim, device=device, dtype=torch.bfloat16) * 0.3
+                g_tok = torch.sigmoid(torch.randn(1, n_q, h_dim, device=device, dtype=torch.bfloat16))
+                h_tok = h_ctx[:, -1:, :]
+
+                sess = NoPEIndexerKVSession(
+                    batch_size=1,
+                    max_seq_len=seq_len + 64,
+                    summary_kv_mode=mode,
+                    enable_cmp=enable_cmp,
+                    store_kv=False,
+                    num_qo_heads=n_q,
+                    num_kv_heads=2,
+                    head_dim=h_dim,
+                    indexer_head_dim=h_dim,
+                    device=device,
+                )
+                sess.append(h_ctx, k_ctx, v_ctx, core_ref)
+
+                with torch.no_grad():
+                    res_ref = core_ref.forward_decode_paged(
+                        hidden_states_q=h_tok,
+                        q_tilde_bhd=q_tok,
+                        gate_bhd=g_tok,
+                        kv_session=sess,
+                        k_full_bhsd=k_ctx,
+                        v_full_bhsd=v_ctx,
+                        budget_cap=budget,
+                        enable_cmp=enable_cmp,
+                    )
+                self.assertEqual(tuple(res_ref.u_fused.shape), (1, n_q, h_dim))
+                self.assertTrue(bool(torch.isfinite(res_ref.u_fused).all().item()))
+
+                if use_cuda:
+                    core_ref.config.prefill_backend = "triton"
+                    with torch.no_grad():
+                        res_tri = core_ref.forward_decode_paged(
+                            hidden_states_q=h_tok,
+                            q_tilde_bhd=q_tok,
+                            gate_bhd=g_tok,
+                            kv_session=sess,
+                            k_full_bhsd=k_ctx,
+                            v_full_bhsd=v_ctx,
+                            budget_cap=budget,
+                            enable_cmp=enable_cmp,
+                        )
+                    cos = float(
+                        F.cosine_similarity(
+                            res_ref.u_fused.float().reshape(1, -1),
+                            res_tri.u_fused.float().reshape(1, -1),
+                        ).item()
+                    )
+                    self.assertGreaterEqual(
+                        cos,
+                        0.9995,
+                        f"forward_decode_paged parity failed for mode={mode}, enable_cmp={enable_cmp}: cos={cos:.6f}",
+                    )
 
 
 if __name__ == "__main__":
