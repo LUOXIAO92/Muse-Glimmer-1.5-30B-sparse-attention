@@ -115,7 +115,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
   --gguf-path ./exports/muse-glimmer-1.5-30b-nope-indexer-q8_0.gguf
 ```
 
-- **GGUF ランタイムに関する注記**：第 1 節の `GGUF Q4_K_M` + `INT4 (Q4_0) Index Cache` ベンチマークは、読み取り専用の公式 Meta `BF16` チェックポイントからオンメモリ量子化した当社のビット厳密 PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` エンジン（[`src/muse_sparse/runtime/q4_gguf_model.py`](src/muse_sparse/runtime/q4_gguf_model.py)）上で計測し、あわせて上記の検証済み `GGUF v3` バイナリエクスポーターを提供しています（上流 `llama.cpp` C++ にはまだネイティブの `Muse-Glimmer-1.5` 実装は含まれていません）。
+- **GGUF ランタイムに関する注記**：第 1 節の `GGUF Q4_K_M` + `INT4 (Q4_0) Index Cache` ベンチマークは、読み取り専用の公式 Meta `BF16` チェックポイントからオンメモリ量子化した当社のビット厳密 PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` エンジン（[`src/muse_sparse/runtime/q4_gguf_model.py`](src/muse_sparse/runtime/q4_gguf_model.py)）上で計測し、あわせて上記の検証済み `GGUF v3` バイナリエクスポーターを提供しています（最新版の上流 `llama.cpp` は稠密 `muse-glimmer` アーキテクチャをネイティブサポートし同名の `blk.{bid}.indexer.*` / `{arch}.attention.indexer.*` GGUF スロットを定義済みですが、`muse-glimmer.cpp` への `NoPE-Indexer` スパースルーティング演算子の接続は未実装です）。
 
 ---
 

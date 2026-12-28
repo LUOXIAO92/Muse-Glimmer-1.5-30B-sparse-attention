@@ -115,7 +115,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
   --gguf-path ./exports/muse-glimmer-1.5-30b-nope-indexer-q8_0.gguf
 ```
 
-- **GGUF Runtime Note**: All `GGUF Q4_K_M` + `INT4 (Q4_0) Index Cache` benchmarks in Section 1 were executed on our bit-exact PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` engine ([`src/muse_sparse/runtime/q4_gguf_model.py`](src/muse_sparse/runtime/q4_gguf_model.py)), constructed in-memory from the read-only official Meta `BF16` checkpoint alongside our verified `GGUF v3` binary exporter above; upstream `llama.cpp` C++ does not yet include native `Muse-Glimmer-1.5` architecture support.
+- **GGUF Runtime Note**: All `GGUF Q4_K_M` + `INT4 (Q4_0) Index Cache` benchmarks in Section 1 were executed on our bit-exact PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` engine ([`src/muse_sparse/runtime/q4_gguf_model.py`](src/muse_sparse/runtime/q4_gguf_model.py)), constructed in-memory from the read-only official Meta `BF16` checkpoint alongside our verified `GGUF v3` binary exporter above; upstream latest `llama.cpp` natively supports dense `muse-glimmer` and defines matching `blk.{bid}.indexer.*` / `{arch}.attention.indexer.*` GGUF slots, while `NoPE-Indexer` sparse routing kernels are not yet wired into upstream `muse-glimmer.cpp`.
 
 ---
 

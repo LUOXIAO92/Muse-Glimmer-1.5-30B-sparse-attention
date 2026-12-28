@@ -1,4 +1,4 @@
-FROM vllm/vllm-openai:nightly
+FROM vllm/vllm-openai:latest
 
 LABEL org.opencontainers.image.title="muse-glimmer-sparse-vllm" \
       org.opencontainers.image.description="One-click vLLM OpenAI-compatible NoPE-Indexer sparse-attention server for Muse-Glimmer-1.5-30B-NVFP4"

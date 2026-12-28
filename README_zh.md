@@ -115,7 +115,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
   --gguf-path ./exports/muse-glimmer-1.5-30b-nope-indexer-q8_0.gguf
 ```
 
-- **GGUF 运行时说明**：第 1 节所有 `GGUF Q4_K_M` + `INT4 (Q4_0) Index Cache` 实测结果均运行在我们的按位精确 PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` 推理引擎（[`src/muse_sparse/runtime/q4_gguf_model.py`](src/muse_sparse/runtime/q4_gguf_model.py)）之上——从只读官方 `BF16` 权重按 `llama.cpp` 规范实时量化构建，并配套上述通过往返校验的 `GGUF v3` 导出器；上游 `llama.cpp` C++ 尚未内置原生 `Muse-Glimmer-1.5` 架构支持。
+- **GGUF 运行时说明**：第 1 节所有 `GGUF Q4_K_M` + `INT4 (Q4_0) Index Cache` 实测结果均运行在我们的按位精确 PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` 推理引擎（[`src/muse_sparse/runtime/q4_gguf_model.py`](src/muse_sparse/runtime/q4_gguf_model.py)）之上——从只读官方 `BF16` 权重按 `llama.cpp` 规范实时量化构建，并配套上述通过往返校验的 `GGUF v3` 导出器；上游最新版 `llama.cpp` 已原生支持稠密 `muse-glimmer` 架构并预留了同名 `blk.{bid}.indexer.*` / `{arch}.attention.indexer.*` GGUF 槽位，但尚未在 `muse-glimmer.cpp` 中接入 `NoPE-Indexer` 稀疏路由算子。
 
 ---
 
