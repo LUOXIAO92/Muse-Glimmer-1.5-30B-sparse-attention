@@ -12,7 +12,17 @@ from .background_summary import (
     build_flex_block_mask_from_2kv,
     count_trainable_parameters,
 )
+from .experimental_bg_summary_v2 import (
+    DEFAULT_BG_BUDGET_RATIO,
+    AdditiveBGBudgetPlan,
+    BlockSummaryV2Cache,
+    ExperimentalBackgroundSummaryV2,
+    ExperimentalBGv2Config,
+    ExperimentalBGv2Result,
+    compute_additive_bg_budget_plan,
+)
 from .nope_indexer import (
+    BGVersion,
     HNSAR_V3_SCHEMA_VERSION,
     DecoupledNoPEPageIndexer,
     NoPEIndexerBudgetPlan,
@@ -30,17 +40,25 @@ from .nope_indexer import (
     compute_nope_indexer_budget_plan,
     expected_indexer_params_per_layer,
     load_nope_indexer_checkpoint,
+    normalize_bg_version,
     save_nope_indexer_checkpoint,
 )
 
 NOPE_INDEXER_SCHEMA_VERSION = HNSAR_V3_SCHEMA_VERSION
 
 __all__ = [
+    "AdditiveBGBudgetPlan",
+    "BGVersion",
     "BackgroundSummaryBranch",
+    "BlockSummaryV2Cache",
     "BranchFusionResult",
+    "DEFAULT_BG_BUDGET_RATIO",
     "DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST",
     "DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS",
     "DecoupledNoPEPageIndexer",
+    "ExperimentalBGv2Config",
+    "ExperimentalBGv2Result",
+    "ExperimentalBackgroundSummaryV2",
     "FusionMode",
     "NOPE_INDEXER_SCHEMA_VERSION",
     "NoPEIndexerBudgetPlan",
@@ -57,9 +75,11 @@ __all__ = [
     "build_13_layer_nope_indexer_cores",
     "build_flex_block_mask_from_2kv",
     "build_prefill_tile_page16_mask",
+    "compute_additive_bg_budget_plan",
     "compute_nope_indexer_budget_plan",
     "count_trainable_parameters",
     "expected_indexer_params_per_layer",
     "load_nope_indexer_checkpoint",
+    "normalize_bg_version",
     "save_nope_indexer_checkpoint",
 ]

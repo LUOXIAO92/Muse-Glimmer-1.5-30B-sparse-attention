@@ -120,6 +120,8 @@ class PairedComparisonStats:
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if not math.isfinite(float(d["variance_reduction_factor"])):
+            d["variance_reduction_factor"] = None
         d["sign_test"] = self.sign_test.to_dict()
         d["wilcoxon"] = self.wilcoxon.to_dict()
         return d

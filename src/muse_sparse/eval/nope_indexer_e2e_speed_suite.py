@@ -113,22 +113,8 @@ FIVE_MODE_SPECS: tuple[dict[str, Any], ...] = (
         "vllm_env": {"MUSE_SPARSE_ENABLE": "0"},
     },
     {
-        "tag": "nope_indexer_4k_bg_on",
-        "label": "NoPE-Indexer @ 4,096 (Default, Background ON)",
-        "kind": "nope_indexer",
-        "budget": 4096,
-        "background_summary": True,
-        "vllm_env": {
-            "MUSE_SPARSE_ENABLE": "1",
-            "MUSE_SPARSE_MODE": "nope_indexer",
-            "MUSE_SPARSE_BUDGET": "4096",
-            "MUSE_SPARSE_BACKGROUND_SUMMARY": "1",
-            "MUSE_SPARSE_INDEX_CACHE": "fp4",
-        },
-    },
-    {
         "tag": "nope_indexer_4k_bg_off",
-        "label": "NoPE-Indexer @ 4,096 (Background OFF)",
+        "label": "NoPE-Indexer @ 4,096 (Default INT4, Background OFF)",
         "kind": "nope_indexer",
         "budget": 4096,
         "background_summary": False,
@@ -137,26 +123,12 @@ FIVE_MODE_SPECS: tuple[dict[str, Any], ...] = (
             "MUSE_SPARSE_MODE": "nope_indexer",
             "MUSE_SPARSE_BUDGET": "4096",
             "MUSE_SPARSE_BACKGROUND_SUMMARY": "0",
-            "MUSE_SPARSE_INDEX_CACHE": "fp4",
-        },
-    },
-    {
-        "tag": "nope_indexer_1k_bg_on",
-        "label": "NoPE-Indexer @ 1,024 (Extreme, Background ON)",
-        "kind": "nope_indexer",
-        "budget": 1024,
-        "background_summary": True,
-        "vllm_env": {
-            "MUSE_SPARSE_ENABLE": "1",
-            "MUSE_SPARSE_MODE": "nope_indexer",
-            "MUSE_SPARSE_BUDGET": "1024",
-            "MUSE_SPARSE_BACKGROUND_SUMMARY": "1",
-            "MUSE_SPARSE_INDEX_CACHE": "fp4",
+            "MUSE_SPARSE_INDEX_CACHE": "int4",
         },
     },
     {
         "tag": "nope_indexer_1k_bg_off",
-        "label": "NoPE-Indexer @ 1,024 (Extreme, Background OFF)",
+        "label": "NoPE-Indexer @ 1,024 (Extreme INT4, Background OFF)",
         "kind": "nope_indexer",
         "budget": 1024,
         "background_summary": False,
@@ -165,7 +137,43 @@ FIVE_MODE_SPECS: tuple[dict[str, Any], ...] = (
             "MUSE_SPARSE_MODE": "nope_indexer",
             "MUSE_SPARSE_BUDGET": "1024",
             "MUSE_SPARSE_BACKGROUND_SUMMARY": "0",
-            "MUSE_SPARSE_INDEX_CACHE": "fp4",
+            "MUSE_SPARSE_INDEX_CACHE": "int4",
+        },
+    },
+    {
+        "tag": "nope_indexer_4k_bg_on",
+        "label": "NoPE-Indexer @ 4,096 ([Experimental] BG v2 +12.5%, INT4)",
+        "kind": "nope_indexer",
+        "budget": 4096,
+        "background_summary": True,
+        "bg_version": "v2",
+        "bg_budget_ratio": 0.125,
+        "vllm_env": {
+            "MUSE_SPARSE_ENABLE": "1",
+            "MUSE_SPARSE_MODE": "nope_indexer",
+            "MUSE_SPARSE_BUDGET": "4096",
+            "MUSE_SPARSE_BACKGROUND_SUMMARY": "1",
+            "MUSE_SPARSE_BG_VERSION": "v2",
+            "MUSE_SPARSE_BG_BUDGET_RATIO": "0.125",
+            "MUSE_SPARSE_INDEX_CACHE": "int4",
+        },
+    },
+    {
+        "tag": "nope_indexer_1k_bg_on",
+        "label": "NoPE-Indexer @ 1,024 ([Experimental] BG v2 +12.5%, INT4)",
+        "kind": "nope_indexer",
+        "budget": 1024,
+        "background_summary": True,
+        "bg_version": "v2",
+        "bg_budget_ratio": 0.125,
+        "vllm_env": {
+            "MUSE_SPARSE_ENABLE": "1",
+            "MUSE_SPARSE_MODE": "nope_indexer",
+            "MUSE_SPARSE_BUDGET": "1024",
+            "MUSE_SPARSE_BACKGROUND_SUMMARY": "1",
+            "MUSE_SPARSE_BG_VERSION": "v2",
+            "MUSE_SPARSE_BG_BUDGET_RATIO": "0.125",
+            "MUSE_SPARSE_INDEX_CACHE": "int4",
         },
     },
 )
@@ -782,11 +790,15 @@ def _configure_standalone_mode(
         return None
     b_cap = int(mode_spec["budget"])
     bg_on = bool(mode_spec["background_summary"])
+    bg_ver = str(mode_spec.get("bg_version", "v2"))
+    bg_rat = float(mode_spec.get("bg_budget_ratio", 0.125))
     if installed is None:
         installed, _ = attach_nope_indexer_to_model(
             model,
             checkpoint_path=indexer_path,
             background_summary=bg_on,
+            bg_version=bg_ver,  # type: ignore[arg-type]
+            bg_budget_ratio=bg_rat,
             index_cache_mode=index_cache_mode,
             budget_cap=b_cap,
             q_tile_size=16,
@@ -797,6 +809,8 @@ def _configure_standalone_mode(
             installed,
             budget_cap=b_cap,
             background_summary=bg_on,
+            bg_version=bg_ver,  # type: ignore[arg-type]
+            bg_budget_ratio=bg_rat,
             index_cache_mode=index_cache_mode,
         )
     return installed
@@ -1050,7 +1064,7 @@ def run_suite_b_single_backbone(
             release_nope_indexer_caches(model)
 
     try:
-        for ms in FIVE_MODE_SPECS:
+        for ms in selected_specs:
             mtag = str(ms["tag"])
             data["modes"].setdefault(mtag, {})
             missing_h = [int(h) for h in horizons if f"{int(h) // 1024}k" not in data["modes"][mtag]]
@@ -1166,6 +1180,7 @@ def run_suite_c_gguf_q4_cudagraph_1k_256k(
     warmup_decode_tokens: int = 3,
     timed_decode_tokens: int = 32,
     repeats: int = 2,
+    configs_filter: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """End-to-End ONLY GGUF Q4_K_M (`1k -> 256k`) Static-KV Prefill + 52-Layer CUDAGraph Truncated Decode."""
     ckpt_path = checkpoint_dir / "gguf_q4_cudagraph_1k_256k.json"
@@ -1191,14 +1206,19 @@ def run_suite_c_gguf_q4_cudagraph_1k_256k(
             "modes": {},
         }
 
+    selected_specs = (
+        [ms for ms in FIVE_MODE_SPECS if ms["tag"] in set(configs_filter)]
+        if configs_filter
+        else list(FIVE_MODE_SPECS)
+    )
     # Check if every (mode, horizon) cell is already completed:
     all_done = all(
         f"{h // 1024}k" in data["modes"].get(str(ms["tag"]), {})
-        for ms in FIVE_MODE_SPECS
+        for ms in selected_specs
         for h in VLLM_C1_HORIZONS
     )
     if all_done:
-        print("[Suite C GGUF Q4_K_M CUDAGraph] All 5 modes x 9 horizons already checkpointed.", flush=True)
+        print("[Suite C GGUF Q4_K_M CUDAGraph] All selected modes x 9 horizons already checkpointed.", flush=True)
         return data
 
     print("[Suite C GGUF Q4_K_M CUDAGraph] Loading MuseGlimmerGGUFQ4CausalLM (in-memory Q4_K_M)...", flush=True)
@@ -1215,6 +1235,8 @@ def run_suite_c_gguf_q4_cudagraph_1k_256k(
         checkpoint_path=indexer_path,
         budget_cap=4096,
         background_summary=True,
+        bg_version="v2",
+        bg_budget_ratio=0.125,
         index_cache_mode="int4",
         prefill_backend="triton",
     )
@@ -1227,7 +1249,7 @@ def run_suite_c_gguf_q4_cudagraph_1k_256k(
     _atomic_write_json(ckpt_path, data)
 
     try:
-        for ms in FIVE_MODE_SPECS:
+        for ms in selected_specs:
             tag = str(ms["tag"])
             mode_cells = data["modes"].setdefault(tag, {})
             missing = [h for h in VLLM_C1_HORIZONS if f"{h // 1024}k" not in mode_cells]
@@ -1237,11 +1259,13 @@ def run_suite_c_gguf_q4_cudagraph_1k_256k(
 
             is_sparse = ms["kind"] == "nope_indexer"
             budget_cap = int(ms.get("budget", 4096))
-            enable_cmp = bool(ms.get("background_summary", True)) if is_sparse else False
+            enable_cmp = bool(ms.get("background_summary", False)) if is_sparse else False
+            bg_ver = str(ms.get("bg_version", "v2"))
+            bg_rat = float(ms.get("bg_budget_ratio", 0.125))
 
             print(
                 f"\n[Suite C GGUF Q4_K_M] Configuring {tag} "
-                f"(sparse={is_sparse}, budget={budget_cap}, bg_summary={enable_cmp})...",
+                f"(sparse={is_sparse}, budget={budget_cap}, bg_summary={enable_cmp}, ver={bg_ver}, ratio={bg_rat})...",
                 flush=True,
             )
             runner.configure_mode(
@@ -1249,6 +1273,8 @@ def run_suite_c_gguf_q4_cudagraph_1k_256k(
                 installed_global=installed if is_sparse else None,
                 budget_cap=budget_cap,
                 enable_cmp=enable_cmp,
+                bg_version=bg_ver,  # type: ignore[arg-type]
+                bg_budget_ratio=bg_rat,
             )
 
             # Warm up prefill kernels on a tiny 1k prompt & capture ONE reusable 52-layer CUDAGraph:
@@ -1565,6 +1591,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="flash_attention_2",
         help="Attention backend for standalone Suite B models (default: flash_attention_2).",
     )
+    parser.add_argument(
+        "--gguf-modes",
+        nargs="*",
+        default=None,
+        help="Optional subset of mode tags to run for Suite C GGUF Q4_K_M CUDAGraph.",
+    )
     args = parser.parse_args(argv)
     ckpt_dir = assert_not_inside_readonly_models(Path(args.checkpoint_dir))
 
@@ -1607,6 +1639,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             checkpoint_dir=ckpt_dir,
             corpus=corpus_256k,
             attn_implementation=args.attn_impl,
+            configs_filter=args.gguf_modes,
         )
 
     if args.suite in ("all", "gguf_cudagraph", "assemble"):

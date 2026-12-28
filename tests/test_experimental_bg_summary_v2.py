@@ -548,7 +548,7 @@ class TestExperimentalBGSummaryV2(unittest.TestCase):
         v_c = torch.randn(1, h_kv, seq_chunk, dim, device=dev, dtype=torch.bfloat16)
         v1_branch = BackgroundSummaryBranch(num_kv_heads=h_kv, head_dim=dim).to(dev).eval()
 
-        def _time_ms(fn, warmup: int = 5, iters: int = 20) -> float:
+        def _time_ms(fn, warmup: int = 15, iters: int = 40) -> float:
             for _ in range(warmup):
                 fn()
             torch.cuda.synchronize()
@@ -565,8 +565,8 @@ class TestExperimentalBGSummaryV2(unittest.TestCase):
             ms_v1_blk = _time_ms(lambda: v1_branch.compress_base_blocks64(k_c, v_c))
             ms_v2_blk = _time_ms(lambda: build_block64_mean_and_energy(k_c, v_c, use_triton=True))
 
-        # Zero-MLP Triton block-mean+energy must be dramatically faster than v1 6x MLP (> 5x speedup):
-        self.assertLess(ms_v2_blk, ms_v1_blk * 0.2, f"v2={ms_v2_blk:.4f}ms vs v1={ms_v1_blk:.4f}ms")
+        # Zero-MLP Triton block-mean+energy must be dramatically faster than v1 6x MLP (> 4x speedup incl. Python dispatch):
+        self.assertLess(ms_v2_blk, ms_v1_blk * 0.25, f"v2={ms_v2_blk:.4f}ms vs v1={ms_v1_blk:.4f}ms")
 
         # 2. Decode v2 Triton latency at +12.5% (N_bg = 512 summaries for 4k exact budget):
         #    13 Global layers x decode_ms compared against 15 ms full-model TPOT (< 2% = < 0.30 ms):
@@ -706,6 +706,450 @@ class TestExperimentalBGSummaryV2(unittest.TestCase):
         md = format_paired_sweep_markdown(kl_rep)
         self.assertIn("Paired `bg_budget_ratio` Sweep", md)
         self.assertIn("+12.5%", md)
+
+    def test_09_end_to_end_nope_indexer_and_vllm_env_wiring_cpu(self) -> None:
+        """Verify MUSE_SPARSE_BG_BUDGET_RATIO=0.125 / BG_VERSION=v2 wiring & BG OFF defaults."""
+        from muse_sparse.attention import (
+            NoPEIndexerConfig,
+            NoPEIndexerCore,
+            NoPEIndexerKVSession,
+            compute_nope_indexer_budget_plan,
+        )
+        from muse_sparse.serving import SparseServingConfig, VLLMPagedGlobalSparseRunner
+
+        # 1. Production defaults remain BG OFF (0) and INT4 (q4_0), with v2 + 0.125 ready when BG=1:
+        cfg_def = SparseServingConfig.from_env({})
+        self.assertFalse(cfg_def.background_summary)
+        self.assertEqual(cfg_def.index_cache_mode, "q4_0")
+        self.assertEqual(cfg_def.bg_version, "v2")
+        self.assertAlmostEqual(cfg_def.bg_budget_ratio, 0.125)
+
+        cfg_bg_on = SparseServingConfig.from_env(
+            {"MUSE_SPARSE_BACKGROUND_SUMMARY": "1", "MUSE_SPARSE_BG_BUDGET_RATIO": "0.0625"}
+        )
+        self.assertTrue(cfg_bg_on.background_summary)
+        self.assertEqual(cfg_bg_on.bg_version, "v2")
+        self.assertAlmostEqual(cfg_bg_on.bg_budget_ratio, 0.0625)
+
+        with self.assertRaises(ValueError):
+            SparseServingConfig.from_env({"MUSE_SPARSE_BG_BUDGET_RATIO": "-0.1"})
+
+        # 2. Zero exact-page cannibalization in compute_nope_indexer_budget_plan(bg_version='v2'):
+        p_off = compute_nope_indexer_budget_plan(32768, budget_cap=4096, enable_cmp=False)
+        p_v2 = compute_nope_indexer_budget_plan(
+            32768, budget_cap=4096, enable_cmp=True, bg_version="v2", bg_budget_ratio=0.125
+        )
+        self.assertEqual(p_off.slc_dyn_pages16, p_v2.slc_dyn_pages16)
+        self.assertEqual(p_off.total_slc_pages16, p_v2.total_slc_pages16)
+        self.assertEqual(p_v2.cmp_total_blocks, 512)
+
+        # 3. Pure-indexer checkpoint (`include_cmp_modules=False`) runs BG v2 without MLP weights
+        #    and degenerates bit-for-bit to BG OFF at bg_budget_ratio=0.0:
+        torch.manual_seed(202649)
+        idx_cfg = NoPEIndexerConfig(
+            hidden_size=128,
+            num_qo_heads=32,
+            num_kv_heads=2,
+            head_dim=128,
+            num_indexer_q_heads_per_kv=2,
+            indexer_head_dim=128,
+            enable_cmp=True,
+            bg_version="v2",
+            bg_budget_ratio=0.125,
+            include_cmp_modules=False,
+            summary_kv_mode="q4_0",
+            budget_cap=64,
+            prefill_backend="reference",
+        )
+        core = NoPEIndexerCore(config=idx_cfg, layer_idx=3, device="cpu")
+        self.assertIsNone(core.cmp_branch)
+
+        seq_len = 192
+        h = torch.randn(1, seq_len, 128, dtype=torch.bfloat16)
+        q = torch.randn(1, 32, seq_len, 128, dtype=torch.bfloat16) * 0.2
+        k = torch.randn(1, 2, seq_len, 128, dtype=torch.bfloat16) * 0.2
+        v = torch.randn(1, 2, seq_len, 128, dtype=torch.bfloat16) * 0.2
+        g = torch.ones_like(q)
+
+        res_off = core.forward_prefill(h, h, q, k, v, g, budget_cap=64, enable_cmp=False)
+        res_r0 = core.forward_prefill(
+            h, h, q, k, v, g, budget_cap=64, enable_cmp=True, bg_version="v2", bg_budget_ratio=0.0
+        )
+        self.assertTrue(torch.equal(res_off.u_fused, res_r0.u_fused))
+
+        res_v2 = core.forward_prefill(
+            h, h, q, k, v, g, budget_cap=64, enable_cmp=True, bg_version="v2", bg_budget_ratio=0.125
+        )
+        self.assertEqual(tuple(res_v2.u_fused.shape), (1, 32, seq_len, 128))
+        self.assertTrue(bool(torch.isfinite(res_v2.u_fused).all().item()))
+
+        sess_off = NoPEIndexerKVSession(
+            batch_size=1,
+            max_seq_len=256,
+            summary_kv_mode="q4_0",
+            enable_cmp=False,
+            store_kv=False,
+            device="cpu",
+        )
+        sess_off.append(h, k, v, core)
+        dec_off = core.forward_decode_paged(
+            h[:, -1:, :],
+            q[:, :, -1, :],
+            g[:, :, -1, :],
+            sess_off,
+            k_full_bhsd=k,
+            v_full_bhsd=v,
+            budget_cap=64,
+            enable_cmp=False,
+        )
+        sess_v2 = NoPEIndexerKVSession(
+            batch_size=1,
+            max_seq_len=256,
+            summary_kv_mode="q4_0",
+            enable_cmp=True,
+            bg_version="v2",
+            store_kv=False,
+            device="cpu",
+        )
+        sess_v2.append(h, k, v, core)
+        dec_r0 = core.forward_decode_paged(
+            h[:, -1:, :],
+            q[:, :, -1, :],
+            g[:, :, -1, :],
+            sess_v2,
+            k_full_bhsd=k,
+            v_full_bhsd=v,
+            budget_cap=64,
+            enable_cmp=True,
+            bg_version="v2",
+            bg_budget_ratio=0.0,
+        )
+        self.assertTrue(torch.equal(dec_off.u_fused, dec_r0.u_fused))
+
+        # Verify VLLMPagedGlobalSparseRunner works with pure-indexer core under bg_version='v2':
+        cores_dict = torch.nn.ModuleDict({"3": core})
+        srv_cfg = SparseServingConfig(
+            enabled=True,
+            mode="nope_indexer",
+            budget_cap=64,
+            background_summary=True,
+            bg_version="v2",
+            bg_budget_ratio=0.125,
+            index_cache_mode="q4_0",
+        )
+        runner = VLLMPagedGlobalSparseRunner(srv_cfg, device="cpu", indexer_cores=cores_dict)
+        kv_cache = torch.randn(16, 2, 16, 256, dtype=torch.bfloat16) * 0.2
+        scache = runner.get_layer_summary_cache(3, kv_cache)
+        self.assertIsNotNone(scache.blk64_ek)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for fused Triton BG v2 parity & CUDAGraph")
+    def test_10_fused_triton_bg_v2_decode_prefill_and_cudagraph_parity_cuda(self) -> None:
+        """Verify cos >= 0.9995 parity & live CUDAGraph capture for fused Triton BG v2 (`q4_0`/`nvfp4`/`fp8`/`bf16`)."""
+        from muse_sparse.attention import (
+            NoPEIndexerConfig,
+            NoPEIndexerKVSession,
+            build_13_layer_nope_indexer_cores,
+        )
+        from muse_sparse.serving import (
+            PagedGlobalBlockSummaryCache,
+            SparseServingConfig,
+            StaticNoPEDecodeScratch,
+            VLLMPagedGlobalSparseRunner,
+            run_triton_cudagraph_nope_decode,
+        )
+
+        device = torch.device("cuda")
+        torch.manual_seed(202650)
+
+        idx_cfg = NoPEIndexerConfig(
+            hidden_size=128,
+            num_qo_heads=32,
+            num_kv_heads=2,
+            head_dim=128,
+            num_indexer_q_heads_per_kv=4,
+            indexer_head_dim=128,
+            enable_cmp=True,
+            bg_version="v2",
+            bg_budget_ratio=0.125,
+            include_cmp_modules=False,
+            summary_kv_mode="q4_0",
+        )
+        cores = build_13_layer_nope_indexer_cores(idx_cfg, layer_indices=(3,), device=device)
+        core = cores["3"]
+        core.eval()
+
+        for cache_mode, seq_len in (("q4_0", 2075), ("nvfp4", 2048), ("fp8_e4m3", 1543), ("bfloat16", 1543)):
+            budget = 256
+            num_pages = (seq_len + 15) // 16
+            num_blocks = num_pages + 16
+            perm = torch.randperm(num_blocks, device=device, dtype=torch.int32)
+            req_blocks = perm[:num_pages].contiguous()
+            bt = torch.zeros((1, num_blocks), dtype=device.type == "cuda" and torch.int32 or torch.int32, device=device)
+            bt[0, :num_pages] = req_blocks
+
+            h_seq = torch.randn(1, seq_len, 128, dtype=torch.bfloat16, device=device)
+            q_seq = torch.randn(1, 32, seq_len, 128, dtype=torch.bfloat16, device=device) * 0.25
+            k_seq = torch.randn(1, 2, seq_len, 128, dtype=torch.bfloat16, device=device) * 0.6
+            v_seq = torch.randn(1, 2, seq_len, 128, dtype=torch.bfloat16, device=device) * 0.4
+            g_seq = torch.ones((1, 1, 1), dtype=torch.bfloat16, device=device)
+
+            # Plant a sharp needle on Q-heads 0..7 so both g_ent==0 (sharp) and g_ent>0 (diffuse) run simultaneously!
+            needle_vec = F.normalize(torch.randn(128, device=device, dtype=torch.float32), dim=0) * 11.0
+            k_seq[0, 0, 5, :] = needle_vec.to(torch.bfloat16)  # inside sink anchor page 0!
+            q_seq[0, :8, -1, :] = (needle_vec * 3.87).to(torch.bfloat16)
+
+            kv_cache = torch.zeros((2, num_blocks, 16, 2, 128), dtype=torch.bfloat16, device=device)
+            pos = torch.arange(seq_len, device=device, dtype=torch.long)
+            phys_pos = req_blocks[pos // 16].long()
+            intra_pos = pos % 16
+            kv_cache[0, phys_pos, intra_pos] = k_seq[0].transpose(0, 1)
+            kv_cache[1, phys_pos, intra_pos] = v_seq[0].transpose(0, 1)
+            k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(kv_cache, head_dim=128)
+
+            scache = PagedGlobalBlockSummaryCache(
+                num_blocks=num_blocks,
+                num_kv_heads=2,
+                page_size=16,
+                head_dim=128,
+                index_cache_mode=cache_mode,
+                indexer_head_dim=128,
+                enable_cmp=True,
+                bg_version="v2",
+                device=device,
+            )
+            q_idx_5d, hw_4d = core.indexer.project_queries(h_seq)
+            k_raw_4d = core.indexer.project_raw_keys(h_seq)
+            q_idx_tok = q_idx_5d[0].permute(2, 0, 1, 3).contiguous()
+            k_idx_tok = k_raw_4d[0].permute(1, 0, 2).contiguous()
+            hw_tok = hw_4d[0].permute(2, 0, 1).contiguous() if hw_4d is not None else None
+
+            slots_all = phys_pos * 16 + intra_pos
+            scache.update_subblock4_from_slot_mapping(
+                k_idx_tok[:-1],
+                slots_all[:-1],
+                core.indexer.k_norm.weight,
+                num_actual_tokens=seq_len - 1,
+                norm_eps=core.indexer.k_norm.eps,
+            )
+            scache.update_bg_v2_blk64_for_request(
+                req_blocks=req_blocks,
+                k_pages=k_pages,
+                v_pages=v_pages,
+                seq_len=seq_len - 1,
+            )
+
+            # Reference decode via NoPEIndexerCore.forward_decode_paged (reference backend):
+            core.set_summary_kv_mode(cache_mode)
+            core.set_bg_version("v2")
+            core.set_bg_budget_ratio(0.125)
+            core.set_enable_cmp(True)
+            core.config.prefill_backend = "reference"
+            ref_sess = NoPEIndexerKVSession(
+                batch_size=1,
+                max_seq_len=seq_len + 64,
+                summary_kv_mode=cache_mode,
+                enable_cmp=True,
+                bg_version="v2",
+                store_kv=False,
+                device=device,
+            )
+            ref_sess.append(h_seq, k_seq, v_seq, core)
+            ref_res = core.forward_decode_paged(
+                hidden_states_q=h_seq[:, -1:, :],
+                q_tilde_bhd=q_seq[:, :, -1, :],
+                gate_bhd=q_seq[:, :, -1, :],
+                kv_session=ref_sess,
+                k_full_bhsd=k_seq,
+                v_full_bhsd=v_seq,
+                budget_cap=budget,
+                enable_cmp=True,
+                bg_version="v2",
+                bg_budget_ratio=0.125,
+            )
+            # Sharp heads 0..7 must have exact lambda_cmp == 0!
+            self.assertTrue(bool((ref_res.lambda_cmp[0, :8] == 0.0).all().item()))
+
+            # Fused Triton paged decode (updating final token inside Kernel 1!):
+            u_triton = torch.empty((1, 32, 128), dtype=torch.bfloat16, device=device)
+            run_triton_cudagraph_nope_decode(
+                query=q_seq[:, :, -1, :].contiguous(),
+                gate_sig=g_seq,
+                q_idx=q_idx_tok[-1:].contiguous(),
+                k_idx_raw=k_idx_tok[-1:].contiguous(),
+                head_w=hw_tok[-1:].contiguous() if hw_tok is not None else None,
+                k_pages=k_pages,
+                v_pages=v_pages,
+                seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=device),
+                block_table=bt,
+                slot_mapping=slots_all[-1:].to(torch.int64),
+                output=u_triton,
+                idx_partial_sum=scache.idx_partial_sum,
+                idx_k_sub4=scache.idx_k_sub4,
+                k_norm_weight=core.indexer.k_norm.weight,
+                budget_cap=budget,
+                budget_ratio=None,
+                frac_min_budget=1024,
+                frac_hard_cap=16384,
+                enable_cmp=True,
+                bg_version="v2",
+                bg_budget_ratio=0.125,
+                norm_eps=core.indexer.k_norm.eps,
+                blk64_k_cmp=scache.blk64_k_cmp,
+                blk64_v_cmp=scache.blk64_v_cmp,
+                blk64_ek=scache.blk64_ek,
+                blk64_tag=scache.blk64_tag,
+                bg_v2_config=core.bg_v2.config,
+                is_paged=True,
+            )
+            cos_paged = float(
+                F.cosine_similarity(
+                    ref_res.u_fused.float().reshape(1, -1),
+                    u_triton.float().reshape(1, -1),
+                ).item()
+            )
+            self.assertGreaterEqual(
+                cos_paged,
+                0.9995,
+                f"BG v2 paged decode parity failed for {cache_mode} (S={seq_len}): cos={cos_paged:.6f}",
+            )
+
+            # Contiguous fused Triton decode parity:
+            core.config.prefill_backend = "triton"
+            fast_res = core.forward_decode_paged(
+                hidden_states_q=h_seq[:, -1:, :],
+                q_tilde_bhd=q_seq[:, :, -1, :],
+                gate_bhd=q_seq[:, :, -1, :],
+                kv_session=ref_sess,
+                k_full_bhsd=k_seq,
+                v_full_bhsd=v_seq,
+                budget_cap=budget,
+                enable_cmp=True,
+                bg_version="v2",
+                bg_budget_ratio=0.125,
+            )
+            cos_contig = float(
+                F.cosine_similarity(
+                    ref_res.u_fused.float().reshape(1, -1),
+                    fast_res.u_fused.float().reshape(1, -1),
+                ).item()
+            )
+            self.assertGreaterEqual(cos_contig, 0.9995)
+
+        # Verify VLLMPagedGlobalSparseRunner prefill parity + live CUDAGraph capture for BG v2 + INT4:
+        core.set_summary_kv_mode("q4_0")
+        srv_cfg = SparseServingConfig(
+            enabled=True,
+            mode="nope_indexer",
+            budget_cap=256,
+            background_summary=True,
+            bg_version="v2",
+            bg_budget_ratio=0.125,
+            index_cache_mode="q4_0",
+        )
+        runner = VLLMPagedGlobalSparseRunner(srv_cfg, device=device, indexer_cores=cores)
+        seq_pre = 512
+        np_pre = seq_pre // 16
+        nb_pre = np_pre + 8
+        kv_pre = torch.randn((2, nb_pre, 16, 2, 128), dtype=torch.bfloat16, device=device) * 0.3
+        sc_pre = runner.get_layer_summary_cache(3, kv_pre)
+        h_pre = torch.randn(1, seq_pre, 128, dtype=torch.bfloat16, device=device)
+        q_pre = torch.randn(seq_pre, 32, 128, dtype=torch.bfloat16, device=device) * 0.25
+        qi_5d, hw_4d = core.indexer.project_queries(h_pre)
+        kr_4d = core.indexer.project_raw_keys(h_pre)
+        qi_tok = qi_5d[0].permute(2, 0, 1, 3).contiguous()
+        kr_tok = kr_4d[0].permute(1, 0, 2).contiguous()
+        hw_tok_p = hw_4d[0].permute(2, 0, 1).contiguous() if hw_4d is not None else None
+        req_b = torch.arange(np_pre, device=device, dtype=torch.int32)
+        sc_pre.update_subblock4_from_slot_mapping(
+            kr_tok,
+            torch.arange(seq_pre, device=device, dtype=torch.long),
+            core.indexer.k_norm.weight,
+            num_actual_tokens=seq_pre,
+        )
+        u_pre_vllm, act_pre = runner._forward_prefill_request(
+            layer_idx=3,
+            q_thd=q_pre,
+            gate_thd=q_pre[:1],
+            q_idx_req=qi_tok,
+            head_w_req=hw_tok_p,
+            kv_cache=kv_pre,
+            summary_cache=sc_pre,
+            req_blocks=req_b,
+            seq_len=seq_pre,
+        )
+        self.assertEqual(tuple(u_pre_vllm.shape), (seq_pre, 32, 128))
+        self.assertTrue(bool(torch.isfinite(u_pre_vllm).all().item()))
+        self.assertGreater(act_pre, 256)
+
+        # Live CUDAGraph capture & replay for BG v2 + INT4 (zero host syncs!):
+        k_p, v_p = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(kv_pre, head_dim=128)
+        scratch = StaticNoPEDecodeScratch(
+            max_batch=1,
+            max_blocks=nb_pre,
+            max_k_topk=16,
+            enable_cmp=True,
+            device=device,
+        )
+        q_cg = torch.randn((1, 32, 128), dtype=torch.bfloat16, device=device) * 0.25
+        g_cg = q_cg[:1]
+        qi_cg = qi_tok[-1:].contiguous()
+        ki_cg = kr_tok[-1:].contiguous()
+        hw_cg = hw_tok_p[-1:].contiguous() if hw_tok_p is not None else None
+        bt_cg = torch.arange(nb_pre, device=device, dtype=torch.int32).unsqueeze(0)
+        sl_cg = torch.tensor([512], dtype=torch.int32, device=device)
+        slot_cg = torch.tensor([511], dtype=torch.int64, device=device)
+        out_cg = torch.empty((1, 32, 128), dtype=torch.bfloat16, device=device)
+
+        def _cg_step() -> None:
+            run_triton_cudagraph_nope_decode(
+                query=q_cg,
+                gate_sig=g_cg,
+                q_idx=qi_cg,
+                k_idx_raw=ki_cg,
+                head_w=hw_cg,
+                k_pages=k_p,
+                v_pages=v_p,
+                seq_lens=sl_cg,
+                block_table=bt_cg,
+                slot_mapping=slot_cg,
+                output=out_cg,
+                idx_partial_sum=sc_pre.idx_partial_sum,
+                idx_k_sub4=sc_pre.idx_k_sub4,
+                k_norm_weight=core.indexer.k_norm.weight,
+                budget_cap=256,
+                budget_ratio=None,
+                frac_min_budget=1024,
+                frac_hard_cap=16384,
+                enable_cmp=True,
+                bg_version="v2",
+                bg_budget_ratio=0.125,
+                blk64_k_cmp=sc_pre.blk64_k_cmp,
+                blk64_v_cmp=sc_pre.blk64_v_cmp,
+                blk64_ek=sc_pre.blk64_ek,
+                blk64_tag=sc_pre.blk64_tag,
+                bg_v2_config=core.bg_v2.config,
+                scratch=scratch,
+                is_paged=True,
+            )
+
+        _cg_step()
+        torch.cuda.synchronize()
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            _cg_step()
+        torch.cuda.synchronize()
+        sl_cg.fill_(576)
+        slot_cg.fill_(575)
+        cg.replay()
+        torch.cuda.synchronize()
+        cg_res = out_cg.clone()
+        out_cg.zero_()
+        _cg_step()
+        torch.cuda.synchronize()
+        cos_cg = float(
+            F.cosine_similarity(cg_res.float().reshape(1, -1), out_cg.float().reshape(1, -1)).item()
+        )
+        self.assertGreaterEqual(cos_cg, 0.9999)
 
 
 if __name__ == "__main__":

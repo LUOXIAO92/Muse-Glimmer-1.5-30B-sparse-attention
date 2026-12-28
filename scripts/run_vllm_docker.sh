@@ -25,6 +25,8 @@ Environment overrides:
   MUSE_SPARSE_MODE                nope_indexer (default, auto-loads weights/nope_indexer_fp8.safetensors)
   MUSE_SPARSE_BUDGET              4096 (default) | 1024 (extreme) | 2048 | 8192 | 16384 | top_2pct | top_1pct
   MUSE_SPARSE_BACKGROUND_SUMMARY  0 (default, OFF) | 1 ([Experimental] Background Summary ON)
+  MUSE_SPARSE_BG_VERSION          v2 (default, additive +r_bg entropy-gated summary) | v1 (legacy)
+  MUSE_SPARSE_BG_BUDGET_RATIO     0.125 (default, +12.5% additive extra summary slots when BG ON)
   MUSE_SPARSE_INDEX_CACHE         int4 (default, 4-bit INT4 Q4_0 72 B/vec) | fp4 | fp8 | bf16
   LANGUAGE_MODEL_ONLY             0 (default, full Vision + Text multimodal) | 1 (text-only)
   MAX_MODEL_LEN                   Maximum context length (default: 65536)

@@ -4,11 +4,11 @@
 
 **English** | **[简体中文](README_zh.md)** | **[日本語](README_ja.md)**
 
-**`NoPE-Indexer`** is a drop-in sparse-attention module, fused Triton prefill/decode runtime, one-click multimodal `vLLM` Docker server, and zero-dequantization `GGUF v3` injector/exporter for Meta's **`Muse-Glimmer-1.5-30B`**. It routes only the **13 Global NoPE layers** while keeping **100% of the `30.5B` language backbone (`39` local `SWA-2048` layers, `78 MiB` fixed KV) and `1.8B ViT-G/14` vision encoder strictly frozen** (zero LoRA, zero short-context drift whenever `seq_len <= budget`), transferring zero-shot (`0` retraining steps) from a single **`68.38 MiB` `FP8` checkpoint** directly onto **4-bit `NVFP4` and `GGUF Q4_K_M`** on one 32 GB GPU.
+**`NoPE-Indexer`** is a drop-in sparse-attention module, zero-sync fused Triton prefill/decode runtime (`vLLM 0.36.0` + `GGUF Q4_K_M`), native C++/CUDA `llama.cpp` backend (`Q4_0 __dp4a` + FP16 `WMMA` TensorCores), one-click multimodal Docker server, and zero-dequantization `GGUF v3` injector/exporter for Meta's **`Muse-Glimmer-1.5-30B`**. It routes only the **13 Global NoPE layers** while keeping **100% of the `30.5B` language backbone (`39` local `SWA-2048` layers, `78 MiB` fixed KV) and `1.8B ViT-G/14` vision encoder strictly frozen** (zero LoRA, zero short-context drift whenever `seq_len <= budget`), transferring zero-shot (`0` retraining steps) from a single **`68.38 MiB` `FP8` checkpoint** directly onto **4-bit `NVFP4` and `GGUF Q4_K_M`** with a universal default **`INT4` (`GGML Q4_0`, `72 B/vec`) `4-Bit Index Cache`** on one 32 GB GPU.
 
 - **HuggingFace Weights (`safetensors` & Companion `GGUF v3`)**: [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
-- **Full End-to-End Speed (`1k–256k`), `39-SWA` Breakdown, & Quantized Benchmarks (`±1σ` SE)**: [`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md) ([`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json), [`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json))
-- **Complete Serving Configuration & `BF16 / GGUF v3` Export Reference**: [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)
+- **Full End-to-End Speed (`1k–256k`), Native `llama.cpp`, `n=233` Paired `bg_ratio` Sweep, & Quantized Benchmarks (`±1σ` SE)**: [`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md) ([`results/int4_operator_fusion_and_bg_ratio_benchmarks.json`](results/int4_operator_fusion_and_bg_ratio_benchmarks.json), [`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json), [`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json))
+- **Serving Configuration, `BF16 / GGUF v3` Export, & Native C++/CUDA `llama.cpp` Guide**: [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) and [`llama_cpp/README.md`](llama_cpp/README.md)
 
 ---
 
@@ -16,10 +16,10 @@
 
 - [1. Benchmarks & End-to-End Speed (1k–256k)](#1-benchmarks--end-to-end-speed-1k256k)
 - [2. Quickstart: One-Click Multimodal vLLM Docker Serving](#2-quickstart-one-click-multimodal-vllm-docker-serving)
-- [3. One-Click Community Quantized GGUF Fusion & GGUF v3 Export](#3-one-click-community-quantized-gguf-fusion--gguf-v3-export)
+- [3. Community Quantized GGUF Fusion, GGUF v3 Export & Native C++/CUDA llama.cpp](#3-community-quantized-gguf-fusion-gguf-v3-export--native-ccuda-llamacpp)
 - [4. Technical Reference: Architecture, Background Summary Math & Paper Provenance](#4-technical-reference-architecture-background-summary-math--paper-provenance)
   - [4.1 Decoupled Pure-NoPE 4×4 → P=16 Page Indexer](#41-decoupled-pure-nope-44--p16-page-indexer)
-  - [4.2 Adaptive Background Summary & Zero-Double-Counting Online-LSE Merge](#42-adaptive-background-summary--zero-double-counting-online-lse-merge)
+  - [4.2 Experimental Background Summary v2 & Zero-Double-Counting Online-LSE Merge](#42-experimental-background-summary-v2--zero-double-counting-online-lse-merge)
   - [4.3 Literature & Theoretical Provenance](#43-literature--theoretical-provenance)
 - [5. Repository Layout & Bundled Weights](#5-repository-layout--bundled-weights)
 - [6. License](#6-license)
@@ -34,20 +34,21 @@
 
 > **Proportional Linear-X (`0→256k` / `0→128k`) Visual Comparison**: [`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](assets/nope_indexer_e2e_speed_linear_x_comparison.png) — companion all-linear X & Y view showing `≥64k` spans `75%` of the `0–256k` token axis (`O(N)` rays vs. `O(N²)` parabolas).
 
-- **Controlled Zero-Shot Setup & `4-Bit Index Cache` (`72 B/vec`)**: Both 4-bit engines load the **identical `68.38 MiB` `FP8` `NoPE-Indexer` checkpoint** ([`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors), `0` retraining steps, unpacked to `FP32` compute), **identical uncompressed `BF16` Main Attention KV Caches** (`1,664 MiB` @ `128k`, `3,328 MiB` @ `256k` across 13 Global layers, plus **`78 MiB`** bounded `SWA-2048` across 39 local layers), and **identical `72 B/vec` `4-Bit Index Cache`** (**`58.5 MiB`** @ `128k`, `117.0 MiB` @ `256k`, `3.56×` smaller than `BF16`: `FP4` on `NVFP4`, `INT4` on `GGUF Q4_K_M`). Every speed and layer-breakdown panel uses a **strictly linear Y-axis** with **`±1σ`** standard error (SE) bars.
-- **All-Linear `1k → 256k` End-to-End `TTFT` & `Prefilling Throughput` (Single 32 GB GPU)**:
-  - **Production `vLLM V1 + FULL CUDAGraph` (`NVFP4`, `14.59 GiB` weights, `0%` prefix cache)**: `Full Attention` prefill collapses **`-64.6%`** (`11,238 → 3,977 tok/s`), pushing `256k` TTFT to **`65.9 ± 0.10 s`**. `NoPE-Indexer` holds a flat `7,765–8,757 tok/s` plateau at `256k`, cutting TTFT to **`33.8 ± 0.08 s` (`4k` default, `1.95×`)**, **`30.9 ± 0.06 s` (`4k BG OFF`, `2.13×`)**, and **`29.9 ± 0.13 s` (`1k BG OFF`, `2.20×`)** — saving **`32.2–36.0 s`** per request.
-  - **`GGUF Q4_K_M` Static-KV + 52-Layer `CUDAGraph` (`15.74 GiB` weights, Peak `21.66 GiB` @ `256k`)**: `Full Attention` drops **`-31.5%`** (`3,567 → 2,444 tok/s`, **`107.2 ± 0.06 s`** TTFT @ `256k`). `NoPE-Indexer` holds flat at **`3,298–3,369 tok/s`**, cutting `256k` TTFT to **`79.5 ± 0.02 s` (`4k` default, `1.35×`)**, **`78.9 ± 0.00 s` (`4k BG OFF`, `1.36×`)**, and **`77.8 ± 0.01 s` (`1k BG OFF`, `1.38×`)**.
-- **`1k → 256k` `CUDAGraph Decode TPS` (Single-Stream & Concurrent)**: After the `1k → 2k` step where all 39 `SWA-2048` layers saturate their `2,048`-token window (`75.1 → 68.8 tok/s` on `vLLM`; `56.1 → 55.0 tok/s` on `GGUF Q4_K_M`), fused 4-bit `NoPE-Indexer` overtakes `Full Attention` at long horizons — raising `256k` `c=1` Decode TPS from `58.3` to **`63.8–64.8 tok/s` (`+9.4%..+11.1%`) on `vLLM`** and from `49.1` to **`51.8–52.2 tok/s` (`+5.5%..+6.3%`) on `GGUF Q4_K_M`**, plus **`+3.7%..+5.5%` at `64k (c=4)`** (`243.2–247.4 vs. 234.4 tok/s`) and **`+4.5%..+6.5%` at `128k (c=2)`** (`123.4–125.8 vs. 118.1 tok/s`).
+- **Universal Default `INT4` `4-Bit Index Cache` (`72 B/vec`) & Strict Production Defaults**: All three runtimes (`vLLM 0.36.0 NVFP4`, native C++/CUDA `llama.cpp Q4_K_M`, and in-repo `GGUF Q4_K_M`) load the **identical `68.38 MiB` `FP8` `NoPE-Indexer` checkpoint** ([`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors), `0` retraining steps), **identical uncompressed `BF16` / `F16` Main Attention KV Caches** (`1,664 MiB` @ `128k`, `3,328 MiB` @ `256k` across 13 Global layers, plus **`78 MiB`** bounded `SWA-2048` across 39 local layers), and **identical default `INT4` (`GGML Q4_0`, `72 B/vec`) `4-Bit Index Cache`** (**`58.5 MiB`** @ `128k`, `117.0 MiB` @ `256k`, `3.56×` smaller than `BF16`; `MUSE_SPARSE_INDEX_CACHE=int4`, `MUSE_SPARSE_BACKGROUND_SUMMARY=0` default `OFF`). Every speed and layer-breakdown panel uses a **strictly linear Y-axis** with **`±1σ`** standard error (SE) bars.
+- **All-Linear `1k → 256k` End-to-End `TTFT` & `Prefilling Throughput` (Single 32 GB RTX 5090, Sequential Zero-Contention)**:
+  - **Production `vLLM 0.36.0` + Fused Zero-Sync Triton (`NVFP4` + Default `INT4`, `0%` prefix cache)**: `Full Attention` (`MUSE_SPARSE_ENABLE=0`) collapses **`-64.9%`** (`11,003 → 3,863 tok/s`), pushing `256k` TTFT to **`67.9 ± 0.08 s`**. Fused zero-sync `NoPE-Indexer` eliminates `98%+` of short-context prefill tax (`1k`: `0.0939 s` vs. `0.0941 s` Full, `-0.21%`; `4k`: `0.3730 s` vs. `0.3723 s`, `+0.19%`) and holds a flat **`9,136–10,197 tok/s`** plateau to `256k`, cutting `256k` TTFT to **`26.6 ± 0.05 s` (`4k` Default `INT4, BG OFF`, `2.55×`, saving `41.3 s`)**, **`25.7 ± 0.06 s` (`1k` Extreme `INT4, BG OFF`, `2.64×`, saving `42.1 s`)**, and **`28.7 ± 0.00 s` (`4k` `[Experimental]` `BG v2 +12.5%`, `2.36×`)**.
+  - **Native C++/CUDA `llama.cpp` (`Q4_K_M`, `17.37 GiB` GGUF, `Q4_0 __dp4a` + FP16 `WMMA` TensorCores, Peak `22.07 GiB` @ `256k`)**: `Full Attention` (`LLAMA_NOPE_INDEXER_TOPK=0`) drops from `4,904` to `2,956 tok/s`, reaching **`88.7 ± 0.09 s`** TTFT at `256k`. Native C++/CUDA `NoPE-Indexer` crosses over by `32k–64k` and holds `3,914–4,156 tok/s` at `256k`, cutting `256k` TTFT to **`67.0 ± 0.00 s` (`4k` Default `INT4`, `1.32×`, saving `21.7 s`)** and **`63.1 ± 0.03 s` (`1k` Extreme `INT4`, `1.41×`, saving `25.6 s`)**.
+  - **In-Repo `GGUF Q4_K_M` Static-KV + 52-Layer `CUDAGraph` (`15.74 GiB` weights, Peak `21.27 GiB` @ `256k`)**: `Full Attention` drops `-31.5%` (`3,567 → 2,444 tok/s`, **`107.3 ± 0.03 s`** TTFT @ `256k`), while fused `INT4` `NoPE-Indexer` holds `3,382–3,459 tok/s`, cutting `256k` TTFT to **`76.7 ± 0.00 s` (`4k` Default `INT4, BG OFF`, `1.40×`)**, **`75.8 ± 0.01 s` (`1k` Extreme `INT4, BG OFF`, `1.42×`)**, and **`77.5 ± 0.01 s` (`4k` `[Experimental]` `BG v2 +12.5%`, `1.38×`)**.
+- **`1k → 256k` `Decode TPS` (Single-Stream & Concurrent)**: After the `1k → 2k` step where all 39 `SWA-2048` layers fill their `2,048`-token window, fused `INT4` `NoPE-Indexer` overtakes `Full Attention` from `16k` onward on `vLLM 0.36.0` — lifting `256k` `c=1` Decode TPS from `56.6` to **`64.5 ± 0.07 tok/s` (`4k` Default, `+13.9%`)** and **`65.2 ± 0.00 tok/s` (`1k` Extreme, `+15.3%`)** (`64.0 tok/s` `+13.1%` with `4k BG v2`), lifting concurrent `vLLM` Decode TPS to **`260.6 vs. 225.0 tok/s` (`+15.8%`) at `64k (c=4)`** and **`130.1 vs. 115.0 tok/s` (`+13.2%`) at `128k (c=2)`**, lifting native C++/CUDA `llama.cpp` `256k` Decode TPS from `61.9` to **`64.5–65.3 tok/s` (`+4.3%..+5.6%`)**, and lifting in-repo `GGUF Q4_K_M` `256k` Decode TPS from `49.1` to **`53.4 tok/s` (`+8.8%..+8.9%`)**.
 - **`39-Layer SWA-2048` vs. `13-Layer Global` vs. `52-Layer MLP` Breakdown (`1k → 128k`)**: All 39 `SWA-2048` layers scale strictly linearly (`86.7 ms → 5.68 s`), whereas just 13 Global Full-Attention layers tie all 39 SWA layers at `64k` (`2.83 s` each, `26.8%`) and overtake both `39-SWA` (`22.4%`) and `52-MLP` (`38.5%`) as the `#1` bottleneck at `128k` (`9.95 s`, **`39.2%`** on `NVFP4`). `NoPE-Indexer` shrinks `13-Global` by **`2.63×–3.63×` (`NVFP4`)** and **`2.69×–3.57×` (`GGUF Q4_K_M`)**, pulling them back below `39-SWA` (while Amdahl's Law explains the E2E ratio: hardware `W4A4` `NVFP4` spends `38.5%` in `52-MLP` vs. `65.0%` in software-dequantized `GGUF Q4_K_M`).
-- **Statistical Parity with `BF16 Full Attention` (`±1σ` SE)**: At the **`4,096` default budget** (`32×` compression @ `128k`), `NVFP4` and `GGUF Q4_K_M` achieve **`99.0 ± 0.8%`** and **`98.5 ± 1.1%`** (`99.4 ± 0.6%` `BG OFF`) across 4-horizon `RULER` (`16k–128k`, `n=52`; `128k`: `99.2 ± 0.8%` & `96.2 ± 3.9%` vs. `BF16 Full` `100.0%`), and overlap **`BF16 Full Attention`** within `±1–1.5σ` across `MLCR 94.4k` (`n=28`: `75.0 ± 8.2%` & `71.4 ± 8.5%` vs. `78.6 ± 7.8%`), `MMMU Pro` (`n=60`: `63.3 ± 6.2%` & `71.7 ± 5.8%` vs. `61.7 ± 6.3%`), and `ScreenSpot-Pro` (`n=48`: `64.6 ± 6.9%` & `66.7 ± 6.8%` vs. `62.5 ± 7.0%`) — establishing **statistically indistinguishable parity** under finite-sample binomial variance rather than claiming 4-bit quantization exceeds `BF16`.
-- **`262,144`-Token `32k` KL & Extreme `1k` `Background Summary ON` vs. `OFF`**: Over `n=8` held-out `32k` trajectories (`262,144` tokens), `GGUF Q4_K_M`'s dense quantization floor vs. `BF16 Full` is **`0.0556 ± 0.0290`** — **`3.10×` lower** than `NVFP4`'s **`0.1724 ± 0.1490`** (`4k`/`1k` intra-backbone sparse KL `0.0174`/`0.0538` vs. `0.0425`/`0.0896`), isolating **`W4A16 + Q6_K`** smooth activations vs. **`W4A4`** dynamic 4-bit MLP quantization. At extreme `1,024` (`1k`) budget, `MUSE_SPARSE_BACKGROUND_SUMMARY=1` (`ON`) cuts `32k` diffuse-document KL by **`-3.1%` (`NVFP4`) / `-8.7%` (`GGUF Q4_K_M`)** and aids `MMMU Pro @ 1k` (`65.0%` / `66.7%`), whereas `=0` (`OFF`) routes `100%` of the `1,024` tokens to exact `16`-token pages for `2.20×` `256k` TTFT and sharper localized grounding (`ScreenSpot-Pro @ 1k`: `64.6%` vs. `60.4%`).
+- **Zero-Shot `INT4` Accuracy & Statistical Parity with `BF16 Full Attention` (`±1σ` SE)**: Switching `NVFP4` to the universal default **`INT4` (`Q4_0`, `72 B/vec`) `4-Bit Index Cache`** achieves **`99.62 ± 0.38%`** (`4k` Default `BG OFF`; `16k/32k/64k`: `100.0%`, `128k`: `98.5 ± 1.5%`, **`100.0%` NIAH at all 4 horizons**) and **`99.42 ± 0.43%`** (`4k` `[Experimental]` `BG v2 +12.5%`, **`100.0%` NIAH at all 4 horizons** — zero needle dilution!) across 4-horizon `RULER` (`16k–128k`, `n=52`), matching `GGUF Q4_K_M` (`99.4 ± 0.6%` `BG OFF`) and `BF16 Full Attention` (`100.0%`), while at extreme `1,024` (`1k`) budget `BG v2 +12.5%` raises 4-length `RULER` from `91.92 ± 3.47%` (`1k BG OFF`) to **`95.77 ± 2.30%`** (`+3.85 pp`; `128k`: `96.92%` vs. `88.46%`). Across `MLCR 94.4k` (`n=28`: `75.0 ± 8.2%` & `71.4 ± 8.5%` vs. `78.6 ± 7.8%`), `MMMU Pro` (`n=60`: `63.3 ± 6.2%` & `71.7 ± 5.8%` vs. `61.7 ± 6.3%`), and `ScreenSpot-Pro` (`n=48`: `64.6 ± 6.9%` & `66.7 ± 6.8%` vs. `62.5 ± 7.0%`), both 4-bit engines overlap **`BF16 Full Attention`** within `±1–1.5σ` binomial variance.
+- **`262,144`-Token `32k` KL & `n = 233` Paired `[Experimental]` `bg_budget_ratio` Sweep**: Over `n=8` held-out `32k` trajectories (`262,144` tokens), `GGUF Q4_K_M`'s dense quantization floor vs. `BF16 Full` is **`0.0556 ± 0.0290`** — **`3.10×` lower** than `NVFP4`'s **`0.1724 ± 0.1490`**, isolating **`W4A16 + Q6_K`** smooth activations vs. **`W4A4`** dynamic 4-bit MLP quantization. On `NVFP4` (`INT4` cache), `[Experimental]` `BG v2 +12.5%` (`MUSE_SPARSE_BG_BUDGET_RATIO=0.125`) lowers intra-backbone `32k` KL across **every** budget (`4k`: `0.0452 → 0.0427`, `-5.7%`; `1k`: `0.0920 → 0.0843`, `-8.4%`). In a high-power **`n = 233` paired sweep** (`168` diffuse `32k` windows + `65` `RULER` items across `r_bg` in `{0%, +3.125%, +6.25%, +12.5%, +25%}`, `10,000` bootstrap resamples), `4k` softcapped KL decreases strictly monotonically (`0.03500 → 0.03476 → 0.03432 → 0.03328 → 0.03291`), hitting its optimal knee at **`+12.5%` (`Δ = -0.00173 ± 0.00074`, `95%` CI `[-0.00327, -0.00037]`, Wilcoxon `p = 1.87e-3`, `138` wins / `95` losses, zero needle regression: `RULER` KL `0.00130 → 0.00094`)** and `-15.5%..−29.6%` KL reduction at `1k` (`0.1168 → 0.0823..0.0987`). We keep `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) as the production default because it delivers `26.6 s` vs. `28.7 s` `256k` `vLLM` TTFT (`0%` `1k` tax) and avoids tail-smoothing NLL shifts on unguessable random hex-UUID token continuations (`2.295 vs. 2.323` nats at `4k`).
 
 ---
 
 ## 2. Quickstart: One-Click Multimodal vLLM Docker Serving
 
-Deploy Meta's read-only `Muse-Glimmer-1.5-30B-NVFP4` checkpoint with `NoPE-Indexer` enabled across both **Vision + Text** (`LANGUAGE_MODEL_ONLY=0` default) via Docker Compose:
+Deploy Meta's read-only `Muse-Glimmer-1.5-30B-NVFP4` checkpoint with `NoPE-Indexer` (`vLLM 0.36.0` + fused zero-sync `INT4` Triton kernels) across both **Vision + Text** (`LANGUAGE_MODEL_ONLY=0` default) via Docker Compose:
 
 ```bash
 cp .env.example .env
@@ -55,8 +56,9 @@ cp .env.example .env
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 docker compose up -d
 ```
 
-- **Default Settings**: `MUSE_SPARSE_MODE=nope_indexer`, `MUSE_SPARSE_BUDGET=4096`, `MUSE_SPARSE_BACKGROUND_SUMMARY=1`, `MUSE_SPARSE_INDEX_CACHE=fp4`, `LANGUAGE_MODEL_ONLY=0`, `LIMIT_MM_PER_PROMPT='{"image":8,"video":0}'`.
-- **Extreme `1k` Budget (`Background Summary OFF`)**: Override `MUSE_SPARSE_BUDGET=1024 MUSE_SPARSE_BACKGROUND_SUMMARY=0 docker compose up -d`.
+- **Production Default Settings**: `MUSE_SPARSE_MODE=nope_indexer`, `MUSE_SPARSE_BUDGET=4096`, `MUSE_SPARSE_INDEX_CACHE=int4`, `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`), `LANGUAGE_MODEL_ONLY=0`, `LIMIT_MM_PER_PROMPT='{"image":8,"video":0}'`.
+- **Extreme `1k` Budget (`25.7 s` `256k` TTFT, `2.64×`)**: Override `MUSE_SPARSE_BUDGET=1024 docker compose up -d`.
+- **`[Experimental]` Background Summary v2 (`+12.5%` Additive Extra Summaries, Zero Exact-Page Deduction)**: Opt in via `MUSE_SPARSE_BACKGROUND_SUMMARY=1 MUSE_SPARSE_BG_BUDGET_RATIO=0.125 docker compose up -d` (supports any ratio in `0.03125..0.25`; legacy `v1` retained via `MUSE_SPARSE_BG_VERSION=v1`).
 - **Optional Text-Only Mode**: Set `LANGUAGE_MODEL_ONLY=1` to skip loading the `1.8B ViT-G/14` vision tower.
 - **Verify Live Endpoints (`/health`, `/v1/models`, `/v1/chat/completions`, Needle & Multimodal)**:
 
@@ -64,11 +66,11 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 docker compose up -d
 python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test --multimodal-test
 ```
 
-Full 19-variable Docker & serving reference: [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md).
+Full serving & environment variable reference: [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md).
 
 ---
 
-## 3. One-Click Community Quantized GGUF Fusion & GGUF v3 Export
+## 3. Community Quantized GGUF Fusion, GGUF v3 Export & Native C++/CUDA llama.cpp
 
 ### Option A: One-Click Fusion with Pre-Quantized Community GGUFs (`inject-gguf` — Zero BF16 Required, Zero Re-Quantization)
 
@@ -81,12 +83,12 @@ python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
-# 2. Fuse into a multi-shard split community GGUF using local weights (auto-discovers shards 1..N; Q8_0 + Background Summary):
+# 2. Fuse into a multi-shard split community GGUF using local weights (auto-discovers shards 1..N; Q8_0):
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
   --indexer-path weights/nope_indexer_fp8.safetensors \
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
-  --indexer-type q8_0 --include-background-summary
+  --indexer-type q8_0
 
 # 3. Inspect backbone quantization histogram + injected NoPE-Indexer metadata & tensors:
 python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
@@ -95,7 +97,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 
 ### Option B: Frozen BF16 Packaging & Direct GGUF v3 Export (`merge-bf16` / `export-gguf`)
 
-When starting from a HuggingFace `BF16` directory, zero-copy link the strictly read-only base shards alongside the 13-layer `NoPE-Indexer` companion shard (`model-sparse-indexer.safetensors`) and stream standards-compliant **`GGUF v3`** binaries (`blk.{bid}.indexer.*` + `{arch}.attention.indexer.*` metadata; see [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) for `export-standalone-gguf` and `prepare-hf-release`):
+When starting from a HuggingFace `BF16` directory, zero-copy link the strictly read-only base shards alongside the 13-layer `NoPE-Indexer` companion shard (`model-sparse-indexer.safetensors`), stream standards-compliant **`GGUF v3`** binaries (`blk.{bid}.indexer.*` + `{arch}.attention.indexer.*` metadata), and optionally quantize to `Q4_K_M` while keeping the `127.4 MiB` indexer weights in `F16` (see [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)):
 
 ```bash
 # 1. Zero-copy package frozen BF16 base shards + NoPE-Indexer companion shard:
@@ -104,7 +106,7 @@ python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
   --indexer-path weights/nope_indexer_fp8.safetensors \
   --output-dir ./exports/muse-glimmer-1.5-30b-nope-indexer-bf16
 
-# 2. Export full streaming GGUF v3 binary (or compact standalone indexer GGUF v3):
+# 2. Export streaming GGUF v3 binary (or export --out-type f16 and run llama-quantize to Q4_K_M):
 python3 scripts/export_merged_bf16_and_gguf.py export-gguf \
   --merged-model-dir ./exports/muse-glimmer-1.5-30b-nope-indexer-bf16 \
   --output-gguf ./exports/muse-glimmer-1.5-30b-nope-indexer-q8_0.gguf \
@@ -115,7 +117,24 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
   --gguf-path ./exports/muse-glimmer-1.5-30b-nope-indexer-q8_0.gguf
 ```
 
-- **GGUF Runtime Note**: All `GGUF Q4_K_M` + `INT4 (Q4_0) Index Cache` benchmarks in Section 1 were executed on our bit-exact PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` engine ([`src/muse_sparse/runtime/q4_gguf_model.py`](src/muse_sparse/runtime/q4_gguf_model.py)), constructed in-memory from the read-only official Meta `BF16` checkpoint alongside our verified `GGUF v3` binary exporter above; upstream latest `llama.cpp` natively supports dense `muse-glimmer` and defines matching `blk.{bid}.indexer.*` / `{arch}.attention.indexer.*` GGUF slots, while `NoPE-Indexer` sparse routing kernels are not yet wired into upstream `muse-glimmer.cpp`.
+### Option C: Native C++/CUDA `llama.cpp` Execution (`Q4_0 __dp4a` + FP16 `WMMA` TensorCores) & In-Repo PyTorch+Triton GGUF Engine
+
+Both **native C++/CUDA `llama.cpp`** ([`llama_cpp/README.md`](llama_cpp/README.md)) and our **in-repo PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` `CUDAGraph` engine** ([`src/muse_sparse/runtime/q4_gguf_model.py`](src/muse_sparse/runtime/q4_gguf_model.py)) execute `NoPE-Indexer` GGUF models end-to-end up to `256k` on a single 32 GB GPU:
+
+```bash
+# 1. Build patched native C++/CUDA llama.cpp (one command; auto-detects GPU SM arch):
+bash llama_cpp/apply_and_build_cuda.sh --dir ./build_llama_cpp
+
+# 2. Quantize an F16 NoPE-Indexer GGUF to Q4_K_M while keeping blk.*.indexer.* in F16:
+./build_llama_cpp/build/bin/llama-quantize --leave-output-tensor \
+  --tensor-type 'blk\.\d+\.indexer\.=f16' \
+  ./Muse-Glimmer-1.5-30B-F16-NoPE-Indexer.gguf \
+  ./Muse-Glimmer-1.5-30B-Q4_K_M-NoPE-Indexer.gguf Q4_K_M
+
+# 3. Serve 256k context in native C++/CUDA llama.cpp (67.0 s vs. 88.7 s Full 256k TTFT, 22.07 GiB peak VRAM):
+LLAMA_NOPE_INDEXER_TOPK=4096 ./build_llama_cpp/build/bin/llama-server \
+  -m ./Muse-Glimmer-1.5-30B-Q4_K_M-NoPE-Indexer.gguf -ngl 999 -fa on -c 262144 -ub 2048 -b 2048
+```
 
 ---
 
@@ -127,11 +146,13 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 
 - **Decoupled From `k_proj`, Direct From Full `6,656`-Dim Hidden States**: `Muse-Glimmer-1.5-30B`'s 13 Global NoPE layers use `16:1` GQA (`32 Q : 2 KV`, `head_dim = 128`), compressing base keys down to `256` dimensions. `NoPE-Indexer` bypasses that bottleneck by projecting directly from the post-norm `6,656`-dim hidden state into dedicated Pure-NoPE (`rope_theta = 0`) indexer heads (`2 Q : 1 KV` per KV group, `d = 128`).
 - **Exact-Q `4×4 → P=16` Scoring (Zero Query Averaging, Zero Bounding-Box False Positives)**: Every token scores its own exact single-token query `q_t` against `4`-token linear-mean, unit-RMS normalized key summaries (`4` sub-blocks per `16`-token physical KV page). Page importance is the maximum across its `4` sub-blocks, and prefill coalesces `16`-token query tiles strictly *after* dot-product scoring via causal **tile-max** — eliminating query dilution and phantom distractor collisions.
-- **`4-Bit Index Cache` (`FP4` / `INT4`) with Unmodified `BF16` Main KV**: Storing `4`-token sub-block keys at `72 B/vec` takes `58.5 MiB` total across all 13 Global layers at `128k`, while main attention reads unmodified `BF16` physical KV pages.
+- **Universal Default `INT4` `4-Bit Index Cache` (`GGML Q4_0`, `72 B/vec`) with Unmodified `BF16` Main KV**: Storing `4`-token sub-block keys in `INT4` (`1` `FP16` scale + `16` nibbles per `32` dims = `72 B/vec`, with hardware `__dp4a` in C++/CUDA `llama.cpp` and fused zero-sync Split-K Triton kernels in `vLLM` / `GGUF`) takes **`58.5 MiB`** total across all 13 Global layers at `128k` (`117.0 MiB` at `256k`), while main attention reads unmodified `BF16` / `F16` physical KV pages (`FP4` remains selectable via `MUSE_SPARSE_INDEX_CACHE=fp4`).
 
-### 4.2 Adaptive Background Summary & Zero-Double-Counting Online-LSE Merge
+### 4.2 Experimental Background Summary v2 & Zero-Double-Counting Online-LSE Merge
 
 ![Global NoPE Layer Block Architecture with Switchable Background Summary](assets/nope_indexer_background_summary.svg)
+
+> **`[Experimental]` Feature Status**: Background Summary defaults to **`OFF` (`MUSE_SPARSE_BACKGROUND_SUMMARY=0`)** in production so `100%` of the active budget routes to exact `P = 16` pages at maximum throughput (`26.6 s` `256k` `vLLM` TTFT). Setting `MUSE_SPARSE_BACKGROUND_SUMMARY=1` activates **`Background Summary v2`** (`MUSE_SPARSE_BG_VERSION=v2`, default `MUSE_SPARSE_BG_BUDGET_RATIO=0.125` = `+12.5%` additive extra summaries; legacy `v1` slot-MLP mode remains available via `MUSE_SPARSE_BG_VERSION=v1`).
 
 Across each of the 13 Global NoPE layers (`[3, 7, 11, ..., 51]`, `32 Q : 2 KV` with GQA group $g = \lfloor h / 16 \rfloor$, head dimension $d = 128$, and `rope_theta = 0`), the frozen backbone maps post-norm hidden states $h _ t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries and keys, values, and pre-output sigmoid gates (`gate_proj`):
 
@@ -139,75 +160,76 @@ $$
 \tilde{q}_{t,h} = 3.87 \mathrm{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \mathrm{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
 $$
 
-Whenever sequence length $N > B _ {\text{eff}}$ and `MUSE_SPARSE_BACKGROUND_SUMMARY=1`, `NoPE-Indexer` selects exact `P = 16` pages $\mathcal{S} _ {t,g}$ (combining fixed sink/tail anchors $\mathcal{S} _ {\text{anc}}$ and top-K retrieved pages $\mathcal{S} _ {\text{topk}}$), while unselected past tokens are compressed and merged in four stages:
+Whenever sequence length $N > B _ {\text{exact}}$ and `MUSE_SPARSE_BACKGROUND_SUMMARY=1` with additive ratio $r _ {\text{bg}} > 0$ (`MUSE_SPARSE_BG_BUDGET_RATIO=0.125`), `Background Summary v2` eliminates all four bottlenecks of `v1` (exact-page cannibalization, `6×` FP32 `blk64` MLP overhead, unit-RMS key-mean norm collapse, and sharp-head needle dilution) in four zero-parameter stages:
 
-#### Stage 1 — 64-Token Value-Salience & Intra-Block Slot-Residual Pooling
+#### Stage 1 — Additive `+r_bg` Summary Budget (Zero Exact-Page Cannibalization)
 
-Every contiguous `64`-token block (`4` physical `P = 16` pages, valid token count $c _ n = \min(64, N - 64n)$) is pooled per KV head $g$ using value-salience weights $\pi _ {n,i}^{(g)}$ (masked to $-\infty$ for padded slots $i \ge c _ n$) and zero-initialized `SiLU` slot-residual MLPs with learnable intra-block slot embeddings $E _ K$ and $E _ V$ in $\mathbb{R}^{64 \times 128}$:
-
-$$
-\pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
-$$
+Exact `P = 16` page selection $\mathcal{S} _ {t,g}$ keeps its full budget $P _ {\text{exact}}$ (`256` exact pages at `4,096`; `64` exact pages at `1,024`) completely invariant to $r _ {\text{bg}}$, while unselected background tokens receive an **additive** cap $C _ {\text{bg}}$ (`+512` summaries at `4k` with `r_bg = 0.125`) and minimal integer dyadic level $m \ge 0$ (`B_bg = 64` at `32k`, `128` at `64k`, `256` at `128k`, `512` at `256k`):
 
 $$
-\bar{K}_n^{(0),(g)} = \sum_{i=0}^{c_n - 1} \pi_{n,i}^{(g)} \left(\tilde{K}_{n,i}^{(g)} + \phi_K^{(g)}\left(\tilde{K}_{n,i}^{(g)} + E_{K,i}^{(g)}\right)\right), \qquad \bar{V}_n^{(0),(g)} = \sum_{i=0}^{c_n - 1} \pi_{n,i}^{(g)} \left(V_{n,i}^{(g)} + \phi_V^{(g)}\left(V_{n,i}^{(g)} + E_{V,i}^{(g)}\right)\right)
+P_{\text{exact}} = \left\lfloor \frac{B_{\text{exact}}}{16} \right\rfloor, \qquad C_{\text{bg}} = \max\left(16, \mathrm{round}\left(B_{\text{exact}} \cdot r_{\text{bg}}\right)\right), \qquad B_{\text{bg}} = 64 \cdot 2^m, \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{bg}}
 $$
 
-#### Stage 2 — Parameter-Free Dyadic Pyramid & Active-Budget Conservation
+#### Stage 2 — Zero-MLP 64-Token Moments & Exact Dyadic Second-Moment Closure
 
-Bounded by the adaptive summary cap $C _ {\max}$ (`64` at `1k`, `128` at `2k`, `512` at `4k`, `1,024` at `8k+`), base summaries merge with **zero extra learned parameters** into dyadic super-blocks of span $B _ {\text{bg}} = 64 \cdot 2^m$ over group $\mathcal{G} _ b$, preventing summary slots $N _ {\text{bg}}$ from ever starving exact `P = 16` pages:
+Replacing `v1`'s `128×128` `SiLU` MLPs (`12.8×` faster extraction, `0` extra parameters), a single-pass streaming Triton kernel extracts per-`block64` mean key, mean value, and scalar squared key energy (`4 B` per `block64` per KV head = `208 KB` total across 13 layers at `128k`), which close **without approximation** under valid-count-weighted ($C _ b$) dyadic pooling over $\mathcal{G} _ b$ by the Law of Total Variance:
 
 $$
-C_{\text{eff}} = \min\left(\lceil N / 64 \rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}}\right), \qquad m = \max\left(0, \left\lceil \log_2\left(\frac{N}{64 \cdot C_{\text{eff}}}\right) \right\rceil\right), \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{eff}}
+\bar{k}_u^{(0),(g)} = \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} \tilde{k}_{j,g}, \qquad \bar{v}_u^{(0),(g)} = \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} v_{j,g}, \qquad e_{K,u}^{(0),(g)} = \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} \left\|\tilde{k}_{j,g}\right\|_2^2
 $$
 
 $$
-\bar{K}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u \bar{K}_u^{(0),(g)}}{\max\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad \bar{V}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u \bar{V}_u^{(0),(g)}}{\max\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad B_{\text{anc}} + B_{\text{dyn}} + N_{\text{bg}} \le B_{\text{eff}}
+\bar{k}_b^{(m),(g)} = \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \bar{k}_u^{(0),(g)}, \qquad \bar{v}_b^{(m),(g)} = \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \bar{v}_u^{(0),(g)}, \qquad e_{K,b}^{(m),(g)} = \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u e_{K,u}^{(0),(g)}
 $$
 
-#### Stage 3 — Disjoint Remainder Count & Zero-Double-Counting Log-Mass Bias
+#### Stage 3 — Disjoint Remainder Count & Second-Moment REM-Capped Log-Partition Score
 
-Over the physical `P = 16` pages $\mathcal{P} _ b$ inside super-block $b$ (each holding $v _ p = \mathrm{clamp}(N - 16p, 0, 16)$ valid tokens), pages already selected in $\mathcal{S} _ {t,g}$ are excluded from the remainder count $n _ {\text{rem},t,b}^{(g)}$ (zero double-counting), and any block overlapping or succeeding the active prefill query tile start $t _ {\text{start}}$ is masked out (zero future leakage), adding exact log-mass bias $+\ln n _ {\text{rem},t,b}^{(g)}$ only where $n _ {\text{rem},t,b}^{(g)} > 0$:
-
-$$
-n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \frac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
-$$
+Excluding already-selected exact pages $\mathcal{S} _ {t,g}$ from super-block $\mathcal{P} _ b$ (zero double-counting) and masking any block overlapping or succeeding the active prefill tile start $t _ {\text{start}}$ (zero future leakage) yields disjoint remainder count $n _ {\text{rem},t,b}^{(g)}$. Because averaging unit-RMS keys shrinks $\|\bar{k} _ b\|^2$ below $e _ K$, adding the trace-matched within-block logit variance $v _ {t,h,b}$ (`beta_var = 0.35` on 30B activations) under a smooth Random Energy Model (REM) upper envelope corrects Jensen log-partition collapse (`9.2×–43.3×` lower log-mass bias):
 
 $$
-L_{\text{bg},t}^{(h)} = \ln \sum_{b=0}^{N_{\text{bg}} - 1} \exp\left(s_{t,h,b}^{\text{bg}}\right), \qquad u_{\text{bg},t}^{(h)} = \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t}^{(h)}\right) \bar{V}_b^{(m),(g)}
+n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad v_{t,h,b} = \beta_{\text{var}} \frac{\left\|\tilde{q}_{t,h}\right\|_2^2}{d^2} \max\left(0, e_{K,b}^{(m),(g)} - \left\|\bar{k}_b^{(m),(g)}\right\|_2^2\right)
 $$
 
-#### Stage 4 — Calibrated Pre-Gate Online-LSE Partition Merge & Runtime Switch
-
-Combining exact selected-page attention output $u _ {\text{slc},t}^{(h)}$ and log-sum-exp $L _ {\text{slc},t}^{(h)}$ with horizon-remainder scaling $\gamma _ {\text{rem},t}^{(g)}$ (over total unselected tokens $N _ {\text{rem},t}^{(g)}$) and per-head query-gate calibration $\psi _ {t,h}$ fuses both partitions in $O(1)$ register space **strictly before** frozen multiplicative gating (`gate_proj`) and output projection (`o_proj`):
+$$
+\mu_{t,h,b} = \frac{\langle \tilde{q}_{t,h}, \bar{k}_b^{(m),(g)} \rangle}{\sqrt{d}}, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \mu_{t,h,b} + \ln n_{\text{rem},t,b}^{(g)} + \frac{1}{2} v_{t,h,b}, & n_{\text{rem},t,b}^{(g)} > 0 \land v_{t,h,b} \le 2 \ln n_{\text{rem},t,b}^{(g)} \\ \mu_{t,h,b} + \sqrt{2 \ln\left(n_{\text{rem},t,b}^{(g)}\right) \cdot v_{t,h,b}}, & n_{\text{rem},t,b}^{(g)} > 0 \land v_{t,h,b} > 2 \ln n_{\text{rem},t,b}^{(g)} \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
+$$
 
 $$
-\gamma_{\text{rem},t}^{(g)} = \min\left(1, \frac{B_{\text{slc}}}{\max\left(1, N_{\text{rem},t}^{(g)}\right)}\right), \qquad \psi_{t,h} = \delta_h + \left\langle w_{\psi,h}, [\tilde{q}_{t,h} ; g_{t,h}] \right\rangle, \qquad \lambda_{\text{bg},t}^{(h)} = \sigma\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right)
+L_{\text{bg},t}^{(h)} = \ln \sum_{b=0}^{N_{\text{bg}} - 1} \exp\left(s_{t,h,b}^{\text{bg}}\right), \qquad u_{\text{bg},t}^{(h)} = \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t}^{(h)}\right) \bar{v}_b^{(m),(g)}
+$$
+
+#### Stage 4 — Selected-Page Concentration Hard Gate (`p_max`) & Pre-Gate Online-LSE Merge
+
+Exporting the running selected-page maximum logit $s _ {\max,\text{slc}}$ alongside $L _ {\text{slc}}$ from the exact sparse kernel yields peak selected probability mass $p _ {\max,t}^{(h)}$ in $O(1)$ registers. A piecewise-linear ReLU concentration gate (`tau_sharp = 0.25`, `m_sharp = 0.15`, `delta_bg = -1.25`) forces **exact IEEE-754 zero** ($\lambda _ {\text{bg},t}^{(h)} = 0$, plus immediate Triton CTA early-exit before HBM summary loads) on sharp needle/copy heads ($p _ {\max} \ge 0.25$), while fusing diffuse aggregation heads strictly before `gate_proj` and `o_proj`:
+
+$$
+p_{\max,t}^{(h)} = \exp\left(\min\left(0, s_{\max,\text{slc},t}^{(h)} - L_{\text{slc},t}^{(h)}\right)\right), \qquad g_{\text{ent},t}^{(h)} = \mathrm{clamp}\left(\frac{\tau_{\text{sharp}} - p_{\max,t}^{(h)}}{m_{\text{sharp}}}, 0, 1\right), \qquad \lambda_{\text{bg},t}^{(h)} = g_{\text{ent},t}^{(h)} \cdot \sigma\left(L_{\text{bg},t}^{(h)} + \delta_{\text{bg}} - L_{\text{slc},t}^{(h)}\right)
 $$
 
 $$
 u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \mathrm{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
 $$
 
-Setting `MUSE_SPARSE_BACKGROUND_SUMMARY=0` on the identical `68.38 MiB` checkpoint forces $N _ {\text{bg}} = 0$ and $\lambda _ {\text{bg},t}^{(h)} = 0$ (so $u _ {\text{fused},t}^{(h)}$ equals $u _ {\text{slc},t}^{(h)}$), routing `100%` of $B _ {\text{eff}}$ to exact `P = 16` pages.
+Setting `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (default) or `MUSE_SPARSE_BG_BUDGET_RATIO=0` sets $N _ {\text{bg}} = 0$ and $\lambda _ {\text{bg},t}^{(h)} = 0$, returning bit-exact $u _ {\text{slc},t}^{(h)}$.
 
 ### 4.3 Literature & Theoretical Provenance
 
-`Background Summary` synthesizes three established sparse-attention and exact softmax-partition principles, adapted specifically to `Muse-Glimmer-1.5-30B`'s frozen Global NoPE (`rope_theta = 0`) gated architecture:
+`NoPE-Indexer` and `[Experimental]` `Background Summary` synthesize established sparse-attention and exact softmax-partition principles, adapted specifically to `Muse-Glimmer-1.5-30B`'s frozen Global NoPE (`rope_theta = 0`) gated architecture:
 
-- **Coarse-Compression + Fine-Selection Branch Decomposition & Intra-Block Slot MLP**: Builds on **DeepSeek Native Sparse Attention (NSA)** (Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025) and **InfLLM-v2** (2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)) — simplified from three branches to two on Global NoPE layers (because `39/52` layers already execute hardware `SWA-2048` local attention) and augmented with learnable `64`-slot intra-block positional embeddings $E _ K$ and $E _ V$ to preserve sub-block token order under NoPE (`rope_theta = 0`).
-- **Value-Driven Salience Pooling, Unnormalized Key Cumulant Bound, & Parameter-Free Dyadic Pyramid**: Value-salience weighting draws on **Dynamic Mask Attention (DMA)** (2025, [arXiv:2508.02124](https://arxiv.org/abs/2508.02124)) and **Dynamic Memory Compression (DMC)** (Nawrot et al., 2024, [arXiv:2403.09636](https://arxiv.org/abs/2403.09636), ICML 2024), keeping compressed keys unnormalized to satisfy Jensen's log-sum-exp cumulant bound without post-pooling `qk_norm` distortion, and scaling fixed `64`-token pooling to `128k–1M` contexts via our parameter-free dyadic $64 \cdot 2^m$ pyramid.
-- **Disjoint Complement Masking, $+\ln n _ {\text{rem}}$ Multiplicity Bias, & Pre-Gate `Online-LSE` Partition Merge**: Exact two-partition log-sum-exp rescaling follows **Online Softmax** (Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)) and **FlashAttention** (Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022), combined with cluster-cardinality log-mass compensation $+\ln n _ {\text{rem}}$ from **Clustered / Multipole Attention** (Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825); Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)) — adding strict complement masking to exclude selected pages $\mathcal{S} _ {t,g}$ from super-block $\mathcal{P} _ b$ (zero double-counting) and fusing strictly before frozen multiplicative `gate_proj`.
+- **Coarse-Compression + Fine-Selection Branch Decomposition**: Builds on **DeepSeek Native Sparse Attention (NSA)** (Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025) and **InfLLM-v2** (2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)) — simplified from three branches to two on Global NoPE layers (because `39/52` layers already execute hardware `SWA-2048` local attention) and upgraded in `v2` to an additive `+r_bg` summary budget that never deducts exact `P = 16` pages.
+- **Unnormalized Key Cumulant Bound, Second-Moment Partition Correction, & Parameter-Free Dyadic Pyramid**: Builds on **Dynamic Mask Attention (DMA)** (2025, [arXiv:2508.02124](https://arxiv.org/abs/2508.02124)) and **Dynamic Memory Compression (DMC)** (Nawrot et al., 2024, [arXiv:2403.09636](https://arxiv.org/abs/2403.09636), ICML 2024), keeping compressed keys unnormalized while compensating unit-RMS key-mean norm collapse via exact dyadic key-energy $e _ K$ second-moment cumulants across our parameter-free $64 \cdot 2^m$ pyramid.
+- **Disjoint Complement Masking, $+\ln n _ {\text{rem}}$ Multiplicity Bias, & Pre-Gate `Online-LSE` Partition Merge**: Exact two-partition log-sum-exp rescaling follows **Online Softmax** (Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)) and **FlashAttention** (Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022), combined with cluster-cardinality log-mass compensation $+\ln n _ {\text{rem}}$ from **Clustered / Multipole Attention** (Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825); Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)) — adding strict complement masking to exclude selected pages $\mathcal{S} _ {t,g}$ from super-block $\mathcal{P} _ b$ (zero double-counting), $p _ {\max}$ concentration hard-gating (zero needle dilution), and pre-`gate_proj` fusion.
 
 ---
 
 ## 5. Repository Layout & Bundled Weights
 
 - [`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors) & [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json): Bundled `68.38 MiB` `FP8`-packed 13-layer `NoPE-Indexer` weights & SHA-256 manifest.
-- `src/muse_sparse/`: Active `NoPE-Indexer` package (`attention/nope_indexer.py`, `attention/background_summary.py`, `kv_cache/summary_quantization.py`, `runtime/nvfp4_model.py`, `runtime/q4_gguf_model.py`, `serving/vllm_plugin.py`, `serving/triton_nope_decode.py`, `export/merge_bf16_and_gguf.py`, `replay/train_nope_indexer.py`, `eval/nope_indexer_quantized_suite.py`).
-- `scripts/` & `docker/`: Chart renderer ([`scripts/generate_nope_indexer_charts.py`](scripts/generate_nope_indexer_charts.py)), `BF16 / GGUF v3` exporter ([`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py)), Docker launcher ([`scripts/run_vllm_docker.sh`](scripts/run_vllm_docker.sh)), and OpenAI API verifier ([`scripts/verify_openai_api.py`](scripts/verify_openai_api.py)).
-- `reports/` & `results/`: Complete quantitative reports ([`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md), [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)) and raw benchmark JSONs ([`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json), [`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json)).
-- `tests/`: Automated CPU-safe unit, serving/Docker, hygiene/zero-leak, and multilingual README verification tests (`CUDA_VISIBLE_DEVICES="" python3 -m unittest discover -s tests -p "test_*.py"`).
+- `src/muse_sparse/`: Core `NoPE-Indexer` package (`attention/nope_indexer.py`, `attention/experimental_bg_summary_v2.py`, `attention/background_summary.py`, `kv_cache/summary_quantization.py`, `runtime/nvfp4_model.py`, `runtime/q4_gguf_model.py`, `serving/vllm_plugin.py`, `serving/triton_nope_decode.py`, `export/merge_bf16_and_gguf.py`, `eval/paired_bg_ratio_eval.py`, `eval/nope_indexer_quantized_suite.py`).
+- `llama_cpp/`: Native C++/CUDA `llama.cpp` `NoPE-Indexer` backend (`Q4_0 __dp4a` + FP16 `WMMA` TensorCores), patch, one-command CUDA builder, and usage guide ([`llama_cpp/README.md`](llama_cpp/README.md)).
+- `scripts/` & `docker/`: Chart renderer ([`scripts/generate_nope_indexer_charts.py`](scripts/generate_nope_indexer_charts.py)), `BF16 / GGUF v3` exporter ([`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py)), `llama.cpp` & paired `bg_ratio` benchmark scripts ([`scripts/benchmark_llama_cpp_e2e.py`](scripts/benchmark_llama_cpp_e2e.py), [`scripts/run_int4_quality_and_paired_bg_sweep.py`](scripts/run_int4_quality_and_paired_bg_sweep.py)), Docker launcher ([`scripts/run_vllm_docker.sh`](scripts/run_vllm_docker.sh)), and OpenAI API verifier ([`scripts/verify_openai_api.py`](scripts/verify_openai_api.py)).
+- `reports/` & `results/`: Complete quantitative reports ([`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md), [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md), [`reports/experimental_background_summary_v2_design.md`](reports/experimental_background_summary_v2_design.md)) and raw benchmark JSONs ([`results/int4_operator_fusion_and_bg_ratio_benchmarks.json`](results/int4_operator_fusion_and_bg_ratio_benchmarks.json), [`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json), [`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json)).
+- `tests/`: Automated unit, fused-kernel, native `llama.cpp`, `BG v2`, serving/Docker, hygiene/zero-leak, and multilingual README verification tests (`python3 -m unittest discover -s tests -p "test_*.py"`).
 - *Historical note*: Earlier exploratory sparse-attention prototypes and negative-result analyses are preserved for reference in [`archive/README.md`](archive/README.md).
 
 ---

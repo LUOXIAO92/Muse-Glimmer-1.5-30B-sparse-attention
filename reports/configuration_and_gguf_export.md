@@ -1,6 +1,6 @@
-# `NoPE-Indexer` Configuration, vLLM Docker Serving, & `BF16 / GGUF v3` Export Reference
+# `NoPE-Indexer` Configuration, vLLM Docker Serving, Native `llama.cpp`, & `BF16 / GGUF v3` Export Reference
 
-This reference covers all runtime controls for serving **`Muse-Glimmer-1.5-30B`** with **`NoPE-Indexer`** in Dockerized `vLLM`, one-click zero-dequantization fusion directly into community quantized **`GGUF v3`** models (`inject-gguf`), packaging frozen `BF16` checkpoints, and running our bit-exact PyTorch+Triton `GGML` `Q4_K_M` evaluation engine.
+This reference covers all runtime controls for serving **`Muse-Glimmer-1.5-30B`** with **`NoPE-Indexer`** in Dockerized `vLLM 0.36.0`, native C++/CUDA `llama.cpp` (`Q4_0 __dp4a` + WMMA TensorCores), one-click zero-dequantization fusion directly into community quantized **`GGUF v3`** models (`inject-gguf`), packaging frozen `BF16` checkpoints, and running our bit-exact PyTorch+Triton `GGML` `Q4_K_M` evaluation engine.
 
 ---
 
@@ -13,9 +13,13 @@ Copy [`.env.example`](../.env.example) to `.env`, set `MODEL_PATH` to your stric
 | `MODEL_PATH` | *(required)* | Host path to strictly read-only `Muse-Glimmer-1.5-30B-NVFP4` directory (mounted `:ro` at `/models/Muse-Glimmer-1.5-30B-NVFP4`). |
 | `MUSE_SPARSE_ENABLE` | `1` | `1` activates `NoPE-Indexer` across the 13 Global NoPE layers `[3, 7, ..., 51]`; `0` falls back to vanilla dense `vLLM`. |
 | `MUSE_SPARSE_MODE` | `nope_indexer` | Active sparse mode (`nope_indexer`). Automatically loads bundled `weights/nope_indexer_fp8.safetensors` (`68.38 MiB`). |
-| `MUSE_SPARSE_BUDGET` | `4096` | Active token budget per Global NoPE layer: `4096` (recommended default), `1024` (extreme), `2048`, `8192`, `16384`, `top_2pct`, `top_1pct`, or `full`. Prompts with `seq_len <= budget` execute unmodified Full Attention with zero drift. |
-| `MUSE_SPARSE_BACKGROUND_SUMMARY` | `1` | `1` enables the adaptive Online-LSE Background Summary branch (recommended for general & diffuse-document workloads); `0` devotes `100%` of the token budget to exact `16`-token pages (fastest prefill & sharpest localized grounding at `1k`). |
-| `MUSE_SPARSE_INDEX_CACHE` | `fp4` | Precision of the `4-token` sub-block `NoPE-Indexer` key cache: `fp4` (`72 B/vec`, `58.5 MiB @ 128k`), `int4` (`72 B/vec`, `GGML Q4_0`), `fp8` (`132 B/vec`), or `bf16` (`256 B/vec`). Note: main attention KV remains uncompressed `BF16` (`1,664 MiB @ 128k`). |
+| `MUSE_SPARSE_BUDGET` | `4096` | Active exact token budget per Global NoPE layer: `4096` (recommended default), `1024` (extreme), `2048`, `8192`, `16384`, `top_2pct`, `top_1pct`, or `full`. Prompts with `seq_len <= budget` execute unmodified Full Attention with zero drift (and skip query/head indexer projections during prefill). |
+| `MUSE_SPARSE_INDEX_CACHE` | `int4` | Universal default 4-bit precision of the `4-token` sub-block `NoPE-Indexer` key cache: `int4` (`GGML Q4_0`, `72 B/vec`, `58.5 MiB @ 128k` across all 13 Global layers), `fp4` (`NVFP4 E2M1`, `72 B/vec`), `fp8` (`132 B/vec`), or `bf16` (`256 B/vec`). Main attention KV remains uncompressed `BF16` (`1,664 MiB @ 128k`). |
+| `MUSE_SPARSE_BACKGROUND_SUMMARY` | `0` | **`[Experimental]`** Background Summary toggle (`0` = default **OFF**, devoting `100%` of the active budget to exact `16`-token pages for fastest prefill/decode and zero needle dilution; `1` = opt-in **ON**, enabling additive entropy-gated Background Summary `v2`). |
+| `MUSE_SPARSE_BG_VERSION` | `v2` | Active `[Experimental]` Background Summary engine when `MUSE_SPARSE_BACKGROUND_SUMMARY=1`: `v2` (default — zero-MLP `block64` mean + `4 B/block64` key-energy `e_K` second-moment log-partition correction + `p_max` concentration hard gate) or `v1` (legacy `SiLU` slot-residual MLP retained for backward compatibility). |
+| `MUSE_SPARSE_BG_BUDGET_RATIO` | `0.125` | Additive extra background summary slot ratio (`+12.5%` default = `+512` extra summary slots on top of `256` exact `P = 16` pages at `B = 4096`, `0%` deduction from exact pages; `0.0` disables Background Summary identically to `MUSE_SPARSE_BACKGROUND_SUMMARY=0`). |
+| `MUSE_SPARSE_BG_TAU_SHARP` / `MUSE_SPARSE_BG_MARGIN_SHARP` | `0.25` / `0.15` | Selected-branch peak probability (`p_max`) concentration hard-gate thresholds for `BG v2`: query heads with `p_max >= 0.25` force exact `g_ent = 0.0` (`u_fused == u_slc`, zero needle dilution) and trigger Triton CTA early exit. |
+| `MUSE_SPARSE_BG_VARIANCE_SCALE` / `MUSE_SPARSE_BG_MERGE_BIAS` | `0.35` / `-1.25` | 30B-calibrated upper-tail-truncated anisotropic second-moment variance scale and Online-LSE log-partition merge bias for `Muse-Glimmer-1.5-30B`'s `qk_scale_factor = 3.87` Global NoPE heads. |
 | `MUSE_SPARSE_Q_TILE_SIZE` | `16` | Exact-Q prefill query coalescing tile size (`16` default; causal tile-max strictly *after* single-token dot products). |
 | `MUSE_SPARSE_INDEXER_WEIGHTS_PATH` | *(auto-bundled)* | Optional custom `NoPE-Indexer` source overriding bundled `weights/nope_indexer_fp8.safetensors` (accepts a local `.safetensors` file, a downloaded HuggingFace directory, or a HuggingFace `repo_id` such as `LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`). |
 | `MUSE_SPARSE_LOG_EVERY` | `64` | Sparse telemetry logging cadence (steps). |
@@ -33,16 +37,21 @@ Copy [`.env.example`](../.env.example) to `.env`, set `MODEL_PATH` to your stric
 ### Verification Commands
 
 ```bash
-# 1. Start the multimodal OpenAI-compatible server (default 4k budget, Background Summary ON, 4-bit FP4 Index Cache):
+# 1. Start the multimodal OpenAI-compatible server (default 4k budget, default INT4 Q4_0 Index Cache, BG OFF):
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 docker compose up -d
 
-# 2. Extreme 1k budget with Background Summary OFF:
+# 2. Extreme 1k budget (default INT4 Q4_0 Index Cache, BG OFF):
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   MUSE_SPARSE_BUDGET=1024 \
-  MUSE_SPARSE_BACKGROUND_SUMMARY=0 \
   docker compose up -d
 
-# 3. Verify health, chat completions, long-context needle recall, and Vision + Text understanding:
+# 3. Opt-in [Experimental] Background Summary v2 (+12.5% additive summaries, 0% exact-page deduction):
+MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  MUSE_SPARSE_BACKGROUND_SUMMARY=1 \
+  MUSE_SPARSE_BG_BUDGET_RATIO=0.125 \
+  docker compose up -d
+
+# 4. Verify health, chat completions, long-context needle recall, and Vision + Text understanding:
 python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test --multimodal-test
 ```
 
@@ -144,7 +153,7 @@ This writes `nope_indexer_fp8.safetensors`, standalone `nope_indexer_f16.gguf` a
 
 ---
 
-## 3. `GGUF Q4_K_M` + `INT4 Index Cache` Runtime Clarification
+## 3. Native C++/CUDA `llama.cpp` & In-Repo `GGUF Q4_K_M` Runtime Execution
 
-- **How Our `GGUF Q4_K_M` Benchmarks Execute**: All `GGUF Q4_K_M + INT4 (Q4_0) Index Cache` latency, `RULER`, `32k` KL, and Model Card results in [`reports/nope_indexer_benchmarks_and_prefill.md`](nope_indexer_benchmarks_and_prefill.md) were executed directly on our bit-exact PyTorch+Triton **`GGML` `Q4_K` / `Q6_K` / `Q4_0`** runtime engine ([`src/muse_sparse/runtime/q4_gguf_model.py`](../src/muse_sparse/runtime/q4_gguf_model.py)), implementing the exact `llama.cpp` `Q4_K_M` tensor assignment (`340` `GGML_TYPE_Q4_K` + `78` `GGML_TYPE_Q6_K` tensors, `FP32` norms, `15.74 GiB` packed VRAM) plus `72 B/vec` `GGML_TYPE_Q4_0` 4-bit Index Cache and `BoundedSlidingWindowDynamicCache(window=2048)` (`<= 78 MiB` SWA KV).
-- **Upstream `llama.cpp` Status**: Latest upstream `llama.cpp` natively supports dense `muse-glimmer` (`src/models/muse-glimmer.cpp`) and already defines matching `blk.{bid}.indexer.*` tensor slots and `{arch}.attention.indexer.*` GGUF metadata keys, while `NoPE-Indexer` sparse routing kernels are not yet wired into upstream `muse-glimmer.cpp`. Our exporter emits verified, standards-compliant `GGUF v3` binaries ready for direct downstream C++ execution.
+- **Native C++/CUDA `llama.cpp` (`Q4_0 __dp4a` + WMMA TensorCores, `1k -> 256k`)**: [`llama_cpp/`](../llama_cpp/README.md) provides a verified, reproducible patch bundle (`llama_cpp/nope_indexer_llama_cpp.patch`, `llama_cpp/apply_and_build_cuda.sh`, and `llama_cpp/Dockerfile`) against upstream `ggml-org/llama.cpp` (`src/models/muse-glimmer.cpp` + `ggml-cuda`). It loads any injected `Muse-Glimmer-1.5-30B` GGUF (`Q4_K_M`, `IQ3_S`, `UD-Q4_K_XL`, etc.) directly onto GPU (`-ngl 999 -fa on`), maintains the `72 B/vec` `GGML_TYPE_Q4_0` 4-token sub-block Index Cache inside `llama_kv_cache_iswa`, scores pages via hardware `__dp4a` + 4-pass IEEE-754 Radix Top-K, and runs `nvcuda::wmma` TensorCore `P = 16` GQA Flash-Prefill and Split-K Decode (`LLAMA_NOPE_INDEXER_TOPK=4096` default, `1024` extreme, `0` dense passthrough; `66.98 s` `4k` / `63.07 s` `1k` vs `88.68 s` Full at `256k`, `64.51–65.33 tok/s` decode, `22.07 GiB` peak VRAM). When quantizing from an unquantized F16/BF16 GGUF with `llama-quantize`, pass `--leave-output-tensor --tensor-type 'blk\.\d+\.indexer\.=f16'` so the `65` lightweight indexer tensors remain in `F16`.
+- **In-Repo Bit-Exact PyTorch+Triton `GGUF Q4_K_M` Engine**: Alongside native C++/CUDA `llama.cpp`, [`src/muse_sparse/runtime/q4_gguf_model.py`](../src/muse_sparse/runtime/q4_gguf_model.py) (`GGUFQ4StaticCUDAGraphRunner`) executes the exact `llama.cpp` `Q4_K_M` tensor assignment (`340` `GGML_TYPE_Q4_K` + `78` `GGML_TYPE_Q6_K` tensors, `15.74 GiB` packed weights) with a single captured 52-layer `torch.cuda.CUDAGraph`, fused zero-sync Triton `INT4 Q4_0` kernels (`76.74 s` `4k BG OFF` / `75.29 s` `1k BG OFF` vs `107.28 s` Full at `256k`, `53.41 tok/s` decode), and optional `[Experimental]` `BG v2` support for direct controlled comparisons with `NVFP4` and `BF16`.

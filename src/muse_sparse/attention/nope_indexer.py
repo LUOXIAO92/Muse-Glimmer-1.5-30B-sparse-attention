@@ -82,8 +82,35 @@ from .background_summary import (
     build_flex_block_mask_from_2kv,
     _get_compiled_flex_attention,
 )
+from .experimental_bg_summary_v2 import (
+    DEFAULT_BG_BUDGET_RATIO,
+    AdditiveBGBudgetPlan,
+    BlockSummaryV2Cache,
+    ExperimentalBackgroundSummaryV2,
+    ExperimentalBGv2Config,
+    GateMode,
+    build_block64_mean_and_energy,
+    compute_additive_bg_budget_plan,
+    compute_decode_n_rem_from_selected_pages,
+    pool_dyadic_pyramid_with_energy,
+)
 
 HNSARv3PrefillBackend = Literal["auto", "triton", "flex", "reference"]
+BGVersion = Literal["v1", "v2"]
+
+
+def normalize_bg_version(raw: str | None, default: BGVersion = "v1") -> BGVersion:
+    """Normalize Background Summary version specifier (`'v1' | 'v2'`)."""
+    if raw is None:
+        return default
+    s = str(raw).strip().lower()
+    if not s:
+        return default
+    if s in ("v1", "1", "legacy"):
+        return "v1"
+    if s in ("v2", "2", "additive", "experimental_v2"):
+        return "v2"
+    raise ValueError(f"Unsupported bg_version={raw!r}; expected 'v1' or 'v2'.")
 HNSAR_V3_SCHEMA_VERSION: str = "3.0"
 _INV_SOFTPLUS_1: float = math.log(math.e - 1.0)  # softplus(0 + _INV_SOFTPLUS_1) == 1.0
 _LOG2E: float = 1.4426950408889634
@@ -562,6 +589,9 @@ if triton is not None:
         lse_out_ptr,
         sl_h,
         sl_t,
+        max_out_ptr,
+        sm_h,
+        sm_t,
         q_len,
         k_len,
         q_offset,
@@ -573,6 +603,7 @@ if triton is not None:
         SM_SCALE_LOG2: tl.constexpr,
         LN2: tl.constexpr,
         IS_PAGED: tl.constexpr,
+        WRITE_MAX: tl.constexpr,
     ):
         """Exact GQA-16:1 `P=16` block-sparse BF16 TensorCore Flash-Prefill (`PAGES_PER_STEP=4`, `BLOCK_N=64`).
 
@@ -705,6 +736,13 @@ if triton is not None:
             lse_nat,
             mask=row_valid,
         )
+        if WRITE_MAX:
+            max_nat = tl.where(has_val, m_i * LN2, float("-inf"))
+            tl.store(
+                max_out_ptr + hq * sm_h + t_loc * sm_t,
+                max_nat,
+                mask=row_valid,
+            )
 
     @triton.jit
     def _triton_v3_prefill_cmp_fuse_kernel(
@@ -1101,6 +1139,8 @@ def run_triton_build_prefill_sorted_sel_pages(
     budget_cap: int | None = None,
     budget_ratio: float | None = None,
     enable_cmp: bool | None = None,
+    bg_version: BGVersion | None = None,
+    bg_budget_ratio: float | None = None,
     compute_n_rem: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Direct mask-free GPU Top-K + Anchor builder returning `(sel_p, sel_cnt, n_rem_tile | None)`."""
@@ -1110,12 +1150,21 @@ def run_triton_build_prefill_sorted_sel_pages(
     b_cap = config.budget_cap if (budget_cap is None and budget_ratio is None) else budget_cap
     b_rat = config.budget_ratio if budget_ratio is None else budget_ratio
     cmp_on = config.enable_cmp if enable_cmp is None else bool(enable_cmp)
+    eff_bg_ver = normalize_bg_version(
+        config.bg_version if bg_version is None else bg_version
+    )
+    eff_bg_rat = float(
+        config.bg_budget_ratio if bg_budget_ratio is None else bg_budget_ratio
+    )
+    is_bg_v2 = bool(eff_bg_ver == "v2")
 
     seq_plan = compute_hnsar_v3_budget_plan(
         seq_len=seq_len,
         budget_cap=b_cap,
         budget_ratio=b_rat,
         enable_cmp=cmp_on,
+        bg_version=eff_bg_ver,
+        bg_budget_ratio=eff_bg_rat,
         fractional_min_budget=config.fractional_min_budget,
         fractional_hard_cap=config.fractional_hard_cap,
     )
@@ -1135,7 +1184,12 @@ def run_triton_build_prefill_sorted_sel_pages(
     sel_p = torch.empty((bsz, h_kv, num_tiles, max_sel_p), dtype=torch.int32, device=device)
     sel_cnt = torch.empty((bsz, h_kv, num_tiles), dtype=torch.int32, device=device)
 
-    write_n_rem = bool(compute_n_rem and cmp_on and (not seq_plan.is_dense_passthrough) and seq_plan.cmp_total_blocks > 0)
+    write_n_rem = bool(
+        compute_n_rem
+        and cmp_on
+        and (not seq_plan.is_dense_passthrough)
+        and seq_plan.cmp_total_blocks > 0
+    )
     if write_n_rem:
         cmp_blk = int(config.base_cmp_block_size) * (1 << int(seq_plan.dyadic_level_m))
         n_cmp = (int(seq_len) + cmp_blk - 1) // cmp_blk
@@ -1147,6 +1201,8 @@ def run_triton_build_prefill_sorted_sel_pages(
 
     sc_3d = tile_page_scores.view(bsz * h_kv, num_tiles, num_pages)
     block_r = 1024 if num_pages <= 4096 else 2048
+    # BG v2 uses additive extra summary slots with ZERO exact-page cannibalization:
+    kernel_deduct_cmp = bool(cmp_on and (not is_bg_v2))
 
     _triton_build_prefill_sorted_sel_pages_kernel[(bsz * h_kv, num_tiles)](
         sc_3d,
@@ -1173,7 +1229,7 @@ def run_triton_build_prefill_sorted_sel_pages(
         BUDGET_RATIO=float(b_rat) if b_rat is not None else 0.0,
         FRAC_MIN_BUDGET=int(config.fractional_min_budget),
         FRAC_HARD_CAP=int(config.fractional_hard_cap),
-        ENABLE_CMP=bool(cmp_on),
+        ENABLE_CMP=kernel_deduct_cmp,
         BASE_CMP_BLK=int(config.base_cmp_block_size),
         WRITE_N_REM=write_n_rem,
         BLOCK_R=block_r,
@@ -1195,6 +1251,7 @@ def _run_triton_p16_block_sparse_prefill_from_sel_pages(
     sm_scale: float,
     req_blocks: torch.Tensor | None = None,
     seq_len: int | None = None,
+    max_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch exact BF16 TensorCore Triton `P=16` block-sparse Flash-Prefill directly from `(sel_p, sel_cnt)`."""
     assert triton is not None
@@ -1227,6 +1284,7 @@ def _run_triton_p16_block_sparse_prefill_from_sel_pages(
     )
     u_out = torch.empty((bsz, h_q, q_len, dim), dtype=torch.bfloat16, device=device)
     lse_out = torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
+    write_max = max_out is not None
 
     tokens_per_cta = 8 if int(q_tile_size) >= 8 else 4
     n_sub = max(1, (int(q_tile_size) + tokens_per_cta - 1) // tokens_per_cta)
@@ -1241,6 +1299,8 @@ def _run_triton_p16_block_sparse_prefill_from_sel_pages(
         qb = q_bf16[b]
         ub = u_out[b]
         lb = lse_out[b]
+        mb = max_out[b] if max_out is not None else lb
+        sm_h, sm_t = (mb.stride(0), mb.stride(1)) if write_max else (0, 0)
         if is_paged:
             kb = k_bf16
             vb = v_bf16
@@ -1277,6 +1337,9 @@ def _run_triton_p16_block_sparse_prefill_from_sel_pages(
             lb,
             lb.stride(0),
             lb.stride(1),
+            mb,
+            sm_h,
+            sm_t,
             q_len,
             k_len,
             int(q_offset),
@@ -1288,6 +1351,7 @@ def _run_triton_p16_block_sparse_prefill_from_sel_pages(
             SM_SCALE_LOG2=sm_scale_log2,
             LN2=_LN2,
             IS_PAGED=is_paged,
+            WRITE_MAX=write_max,
             num_warps=8 if tokens_per_cta == 8 else 4,
             num_stages=2,
         )
@@ -1308,6 +1372,7 @@ def _run_triton_p16_block_sparse_prefill(
     max_sel_pages: int | None = None,
     req_blocks: torch.Tensor | None = None,
     seq_len: int | None = None,
+    max_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch exact BF16 TensorCore Triton `P=16` block-sparse Flash-Prefill (`GQA 16:1, head_dim=128`).
 
@@ -1344,6 +1409,7 @@ def _run_triton_p16_block_sparse_prefill(
     )
     u_out = torch.empty((bsz, h_q, q_len, dim), dtype=torch.bfloat16, device=device)
     lse_out = torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
+    write_max = max_out is not None
 
     tokens_per_cta = 8 if int(q_tile_size) >= 8 else 4
     n_sub = max(1, (int(q_tile_size) + tokens_per_cta - 1) // tokens_per_cta)
@@ -1378,6 +1444,8 @@ def _run_triton_p16_block_sparse_prefill(
         qb = q_bf16[b]
         ub = u_out[b]
         lb = lse_out[b]
+        mb = max_out[b] if max_out is not None else lb
+        sm_h, sm_t = (mb.stride(0), mb.stride(1)) if write_max else (0, 0)
         if is_paged:
             kb = k_bf16
             vb = v_bf16
@@ -1414,6 +1482,9 @@ def _run_triton_p16_block_sparse_prefill(
             lb,
             lb.stride(0),
             lb.stride(1),
+            mb,
+            sm_h,
+            sm_t,
             q_len,
             k_len,
             int(q_offset),
@@ -1425,6 +1496,7 @@ def _run_triton_p16_block_sparse_prefill(
             SM_SCALE_LOG2=sm_scale_log2,
             LN2=_LN2,
             IS_PAGED=is_paged,
+            WRITE_MAX=write_max,
             num_warps=8 if tokens_per_cta == 8 else 4,
             num_stages=2,
         )
@@ -1520,6 +1592,7 @@ def _run_triton_p16_sparse_decode(
     *,
     seq_len: int,
     sm_scale: float,
+    max_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch zero-gather split-K Triton `P=16` sparse decode (`16Q:1KV`, `head_dim=128`)."""
     assert triton is not None
@@ -1582,6 +1655,13 @@ def _run_triton_p16_sparse_decode(
         (m_max.squeeze(1) + torch.log2(torch.where(has_val, l_tot, torch.ones_like(l_tot)))) * _LN2,
         torch.full_like(l_tot, float("-inf")),
     ).view(bsz, h_q)
+    if max_out is not None:
+        max_nat = torch.where(
+            has_val,
+            m_max.squeeze(1) * _LN2,
+            torch.full_like(l_tot, float("-inf")),
+        ).view(bsz, h_q)
+        max_out.copy_(max_nat)
     return u_out.to(q_tilde_bhd.dtype), lse_nat
 
 
@@ -1645,8 +1725,19 @@ class HNSARv3Config:
     use_head_proj: bool = True  # optional GGUF `blk.{bid}.indexer.proj` per-head scalar weight
     indexer_q_token_chunk: int = 512  # streaming chunk for exact single-token scoring
 
-    # [Experimental] Adaptive low-budget Background Summary (`cmp`) branch (default OFF):
+    # [Experimental] Adaptive low-budget Background Summary (`cmp` / `bg_v2`) branch (default OFF):
     enable_cmp: bool = False
+    bg_version: BGVersion = "v1"
+    bg_budget_ratio: float = DEFAULT_BG_BUDGET_RATIO
+    bg_gate_mode: GateMode = "peak_mass"
+    bg_tau_sharp: float = 0.25
+    bg_margin_sharp: float = 0.15
+    # Calibrated on 30B Muse-Glimmer Global NoPE (qk_scale_factor=3.87) for upper-tail-truncated
+    # anisotropic unselected keys after Top-K page extraction:
+    bg_variance_scale: float = 0.35
+    bg_use_rem_cap: bool = True
+    bg_use_horizon_rem_cap: bool = True
+    bg_merge_logit_bias: float = -1.25
     include_cmp_modules: bool = True  # keep cmp modules instantiated for same-ckpt on/off ablation
     base_cmp_block_size: int = 64
     fusion_mode: FusionMode = "online_lse"
@@ -1687,7 +1778,13 @@ class HNSARv3Config:
         if self.q_tile_size <= 0:
             raise ValueError(f"q_tile_size must be positive, got {self.q_tile_size}")
         self.summary_kv_mode = normalize_summary_kv_mode(self.summary_kv_mode)
-        if self.enable_cmp and not self.include_cmp_modules:
+        self.bg_version = normalize_bg_version(self.bg_version)
+        if not math.isfinite(float(self.bg_budget_ratio)) or float(self.bg_budget_ratio) < 0.0:
+            raise ValueError(
+                f"bg_budget_ratio must be finite and >= 0.0, got {self.bg_budget_ratio}"
+            )
+        self.bg_budget_ratio = float(self.bg_budget_ratio)
+        if self.enable_cmp and self.bg_version == "v1" and not self.include_cmp_modules:
             self.include_cmp_modules = True
 
     @property
@@ -1806,6 +1903,8 @@ def compute_hnsar_v3_budget_plan(
     budget_ratio: float | None = None,
     *,
     enable_cmp: bool = False,
+    bg_version: BGVersion = "v1",
+    bg_budget_ratio: float = DEFAULT_BG_BUDGET_RATIO,
     fractional_min_budget: int = 2048,
     fractional_hard_cap: int = 16384,
 ) -> HNSARv3BudgetPlan:
@@ -1912,6 +2011,34 @@ def compute_hnsar_v3_budget_plan(
             cmp_total_blocks=0,
             slc_dyn_pages16=slc_dyn_pages16,
             slc_dyn_tokens=slc_dyn_pages16 * 16,
+        )
+
+    if normalize_bg_version(bg_version) == "v2":
+        v2p = compute_additive_bg_budget_plan(
+            seq_len=n_tok,
+            exact_budget=b_eff,
+            bg_budget_ratio=float(bg_budget_ratio),
+            base_block_size=64,
+            page_size=16,
+        )
+        return HNSARv3BudgetPlan(
+            seq_len=n_tok,
+            effective_budget=b_eff,
+            is_dense_passthrough=False,
+            enable_cmp=bool(v2p.bg_enabled),
+            sink_tokens=sink_tokens,
+            tail_tokens=tail_tokens,
+            anchor_tokens=anchor_tokens,
+            sink_pages16=sink_pages16,
+            tail_pages16=tail_pages16,
+            anchor_pages16=anchor_pages16,
+            cmp_cap_limit=v2p.bg_max_blocks,
+            dyadic_level_m=v2p.dyadic_level_m,
+            cmp_block_size=v2p.bg_block_size,
+            cmp_max_tokens=v2p.bg_max_blocks,
+            cmp_total_blocks=v2p.bg_total_blocks,
+            slc_dyn_pages16=v2p.slc_dyn_pages16,
+            slc_dyn_tokens=v2p.slc_dyn_pages16 * 16,
         )
 
     cmp_cap_limit = adaptive_cmp_cap_for_budget(b_eff, anchor_tokens)
@@ -2030,6 +2157,13 @@ class DecoupledNoPEPageIndexer(nn.Module):
         self.invalidate_fused_weights()
         return super()._apply(fn, recurse=recurse)
 
+    @staticmethod
+    def _safe_tensor_version(t: Optional[torch.Tensor]) -> int:
+        """Return autograd version counter, or `-1` for `@torch.inference_mode()` tensors."""
+        if t is None or t.is_inference():
+            return -1
+        return int(t._version)
+
     def _get_fused_qhk_weight_bf16(self) -> torch.Tensor:
         """Return cached contiguous `[W_q; W_head; W_k]` weight (`[772, 6656]` BF16 on serving models)."""
         wq = self.attn_q_proj.weight
@@ -2044,11 +2178,11 @@ class DecoupledNoPEPageIndexer(nn.Module):
             wq.device,
             target_dtype,
             wq.data_ptr(),
-            wq._version,
+            self._safe_tensor_version(wq),
             wk.data_ptr(),
-            wk._version,
+            self._safe_tensor_version(wk),
             wh.data_ptr() if wh is not None else 0,
-            wh._version if wh is not None else 0,
+            self._safe_tensor_version(wh),
         )
         cached = self._fused_qhk_weight_bf16
         if cached is not None and self._fused_qhk_sig == sig and cached.device == wq.device:
@@ -2555,6 +2689,8 @@ def build_prefill_tile_page16_mask(
     budget_cap: int | None = None,
     budget_ratio: float | None = None,
     enable_cmp: bool | None = None,
+    bg_version: BGVersion | None = None,
+    bg_budget_ratio: float | None = None,
 ) -> torch.Tensor:
     """Build causal ``[B, H_k, num_tiles, num_pages16]`` boolean `P=16` page mask for tile-max prefill."""
     bsz, h_kv, num_tiles, num_pages = tile_page_scores.shape
@@ -2562,12 +2698,20 @@ def build_prefill_tile_page16_mask(
     b_cap = config.budget_cap if (budget_cap is None and budget_ratio is None) else budget_cap
     b_rat = config.budget_ratio if budget_ratio is None else budget_ratio
     cmp_on = config.enable_cmp if enable_cmp is None else bool(enable_cmp)
+    eff_bg_ver = normalize_bg_version(
+        config.bg_version if bg_version is None else bg_version
+    )
+    eff_bg_rat = float(
+        config.bg_budget_ratio if bg_budget_ratio is None else bg_budget_ratio
+    )
 
     seq_plan = compute_hnsar_v3_budget_plan(
         seq_len=seq_len,
         budget_cap=b_cap,
         budget_ratio=b_rat,
         enable_cmp=cmp_on,
+        bg_version=eff_bg_ver,
+        bg_budget_ratio=eff_bg_rat,
         fractional_min_budget=config.fractional_min_budget,
         fractional_hard_cap=config.fractional_hard_cap,
     )
@@ -2624,6 +2768,8 @@ def build_prefill_tile_page16_mask(
             budget_cap=b_cap,
             budget_ratio=b_rat,
             enable_cmp=cmp_on,
+            bg_version=eff_bg_ver,
+            bg_budget_ratio=eff_bg_rat,
             fractional_min_budget=config.fractional_min_budget,
             fractional_hard_cap=config.fractional_hard_cap,
         )
@@ -2688,6 +2834,7 @@ class HNSARv3KVSession:
         kv_mode: str = "bfloat16",
         summary_kv_mode: SummaryKVMode = "q4_0",
         enable_cmp: bool = False,
+        bg_version: BGVersion = "v1",
         store_kv: bool = True,
         num_qo_heads: int = 32,
         num_kv_heads: int = 2,
@@ -2707,6 +2854,7 @@ class HNSARv3KVSession:
         self.base_cmp_block_size = int(base_cmp_block_size)
         self.summary_kv_mode: SummaryKVMode = normalize_summary_kv_mode(summary_kv_mode)
         self.enable_cmp = bool(enable_cmp)
+        self.bg_version: BGVersion = normalize_bg_version(bg_version)
         self.store_kv = bool(store_kv)
         self.device = torch.device(device)
 
@@ -2787,11 +2935,17 @@ class HNSARv3KVSession:
                 dtype=torch.bfloat16,
                 device=self.device,
             )
+            self.e_k64_cache: torch.Tensor | None = torch.zeros(
+                (self.batch_size, self.num_kv_heads, self.max_blocks64),
+                dtype=torch.float32,
+                device=self.device,
+            )
         else:
             self.k_cmp64_cache = None
             self.v_cmp64_cache = None
             self.tail_k_cmp_buf = None
             self.tail_v_cmp_buf = None
+            self.e_k64_cache = None
 
         self.num_committed_blocks64: int = 0
         self.tail_cmp64_len: int = 0
@@ -2806,6 +2960,8 @@ class HNSARv3KVSession:
         if self.k_cmp64_cache is not None and self.v_cmp64_cache is not None:
             self.k_cmp64_cache.zero_()
             self.v_cmp64_cache.zero_()
+        if self.e_k64_cache is not None:
+            self.e_k64_cache.zero_()
         self.num_committed_blocks64 = 0
         self.tail_cmp64_len = 0
         self._seq_len = 0
@@ -2937,6 +3093,17 @@ class HNSARv3KVSession:
             new_vc.copy_prefix_from(self.v_cmp64_cache, dim=2, count=self.num_committed_blocks64)
             self.k_cmp64_cache = new_kc
             self.v_cmp64_cache = new_vc
+            if self.e_k64_cache is not None:
+                new_ek = torch.zeros(
+                    (self.batch_size, self.num_kv_heads, new_max_blk64),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                if self.num_committed_blocks64 > 0:
+                    new_ek[:, :, : self.num_committed_blocks64].copy_(
+                        self.e_k64_cache[:, :, : self.num_committed_blocks64]
+                    )
+                self.e_k64_cache = new_ek
 
         if self._k_pages_ref is not None and self._v_pages_ref is not None:
             old_p = self.max_pages_per_seq
@@ -3067,10 +3234,10 @@ class HNSARv3KVSession:
                 self.tail_idx_k_raw[:, :, :left, :] = k_raw[:, :, cur:seq_add, :]
                 self.tail_sub4_len = left
 
-        # 3. Optional quantized `cmp_64` coarse summary append (skipped completely when enable_cmp=False!):
+        # 3. Optional quantized `cmp_64` / `bg_v2` coarse summary append (skipped completely when enable_cmp=False!):
         if (
             self.enable_cmp
-            and core.cmp_branch is not None
+            and (self.bg_version == "v2" or core.cmp_branch is not None)
             and self.k_cmp64_cache is not None
             and self.v_cmp64_cache is not None
             and self.tail_k_cmp_buf is not None
@@ -3079,6 +3246,7 @@ class HNSARv3KVSession:
             kb = k_tilde_bhsd.to(torch.bfloat16)
             vb = v_bhsd.to(torch.bfloat16)
             blk = self.base_cmp_block_size
+            is_v2 = self.bg_version == "v2"
             c_cur = 0
             if self.tail_cmp64_len > 0:
                 take = min(blk - self.tail_cmp64_len, seq_add)
@@ -3091,10 +3259,22 @@ class HNSARv3KVSession:
                 self.tail_cmp64_len += take
                 c_cur += take
                 if self.tail_cmp64_len == blk:
-                    kc, vc, _ = core.cmp_branch.compress_base_blocks64(
-                        self.tail_k_cmp_buf, self.tail_v_cmp_buf
-                    )
                     b_idx = self.num_committed_blocks64
+                    if is_v2:
+                        v2_c = build_block64_mean_and_energy(
+                            self.tail_k_cmp_buf,
+                            self.tail_v_cmp_buf,
+                            base_block_size=blk,
+                            out_dtype=torch.float32,
+                        )
+                        kc, vc = v2_c.k_bar, v2_c.v_bar
+                        if self.e_k64_cache is not None:
+                            self.e_k64_cache[:, :, b_idx : b_idx + 1].copy_(v2_c.e_k)
+                    else:
+                        assert core.cmp_branch is not None
+                        kc, vc, _ = core.cmp_branch.compress_base_blocks64(
+                            self.tail_k_cmp_buf, self.tail_v_cmp_buf
+                        )
                     self.k_cmp64_cache.write_index(
                         (slice(None), slice(None), slice(b_idx, b_idx + 1)), kc
                     )
@@ -3108,11 +3288,23 @@ class HNSARv3KVSession:
             n_full_b = rem_c // blk
             if n_full_b > 0:
                 end_c = c_cur + n_full_b * blk
-                kc_f, vc_f, _ = core.cmp_branch.compress_base_blocks64(
-                    kb[:, :, c_cur:end_c, :], vb[:, :, c_cur:end_c, :]
-                )
                 b0 = self.num_committed_blocks64
                 b1 = b0 + n_full_b
+                if is_v2:
+                    v2_f = build_block64_mean_and_energy(
+                        kb[:, :, c_cur:end_c, :],
+                        vb[:, :, c_cur:end_c, :],
+                        base_block_size=blk,
+                        out_dtype=torch.float32,
+                    )
+                    kc_f, vc_f = v2_f.k_bar, v2_f.v_bar
+                    if self.e_k64_cache is not None:
+                        self.e_k64_cache[:, :, b0:b1].copy_(v2_f.e_k)
+                else:
+                    assert core.cmp_branch is not None
+                    kc_f, vc_f, _ = core.cmp_branch.compress_base_blocks64(
+                        kb[:, :, c_cur:end_c, :], vb[:, :, c_cur:end_c, :]
+                    )
                 self.k_cmp64_cache.write_index(
                     (slice(None), slice(None), slice(b0, b1)), kc_f
                 )
@@ -3200,6 +3392,85 @@ class HNSARv3KVSession:
         kc = torch.cat(kc_parts, dim=2) if len(kc_parts) > 1 else kc_parts[0]
         vc = torch.cat(vc_parts, dim=2) if len(vc_parts) > 1 else vc_parts[0]
         return kc, vc, counts
+
+    @torch.no_grad()
+    def active_bg_v2_summaries(self) -> BlockSummaryV2Cache:
+        """Dequantize and return parameter-free `(k_bar64, v_bar64, e_k64, valid_counts64)` cache."""
+        assert (
+            self.enable_cmp
+            and self.k_cmp64_cache is not None
+            and self.v_cmp64_cache is not None
+            and self.e_k64_cache is not None
+            and self.tail_k_cmp_buf is not None
+            and self.tail_v_cmp_buf is not None
+        )
+        n_full = self.num_committed_blocks64
+        kc_parts: list[torch.Tensor] = []
+        vc_parts: list[torch.Tensor] = []
+        ek_parts: list[torch.Tensor] = []
+        if n_full > 0:
+            kc_parts.append(
+                self.k_cmp64_cache.read_index(
+                    (slice(None), slice(None), slice(0, n_full)), out_dtype=torch.float32
+                )
+            )
+            vc_parts.append(
+                self.v_cmp64_cache.read_index(
+                    (slice(None), slice(None), slice(0, n_full)), out_dtype=torch.float32
+                )
+            )
+            ek_parts.append(self.e_k64_cache[:, :, :n_full].float())
+
+        if self.tail_cmp64_len > 0:
+            v2_t = build_block64_mean_and_energy(
+                self.tail_k_cmp_buf[:, :, : self.tail_cmp64_len, :],
+                self.tail_v_cmp_buf[:, :, : self.tail_cmp64_len, :],
+                base_block_size=self.base_cmp_block_size,
+                out_dtype=torch.float32,
+            )
+            kc_parts.append(v2_t.k_bar.float())
+            vc_parts.append(v2_t.v_bar.float())
+            ek_parts.append(v2_t.e_k.float())
+
+        total_b = n_full + (1 if self.tail_cmp64_len > 0 else 0)
+        if total_b == 0:
+            empty_kv = torch.empty(
+                (self.batch_size, self.num_kv_heads, 0, self.head_dim),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            empty_ek = torch.empty(
+                (self.batch_size, self.num_kv_heads, 0),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            empty_cnt = torch.empty((0,), dtype=torch.int32, device=self.device)
+            return BlockSummaryV2Cache(
+                k_bar=empty_kv,
+                v_bar=empty_kv,
+                e_k=empty_ek,
+                valid_counts=empty_cnt,
+                block_size=self.base_cmp_block_size,
+            )
+
+        counts = torch.full(
+            (total_b,),
+            self.base_cmp_block_size,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        if self.tail_cmp64_len > 0:
+            counts[-1:].fill_(int(self.tail_cmp64_len))
+        kc = torch.cat(kc_parts, dim=2) if len(kc_parts) > 1 else kc_parts[0]
+        vc = torch.cat(vc_parts, dim=2) if len(vc_parts) > 1 else vc_parts[0]
+        ek = torch.cat(ek_parts, dim=2) if len(ek_parts) > 1 else ek_parts[0]
+        return BlockSummaryV2Cache(
+            k_bar=kc,
+            v_bar=vc,
+            e_k=ek,
+            valid_counts=counts,
+            block_size=self.base_cmp_block_size,
+        )
 
     @staticmethod
     def gather_selected_pages_from_contiguous_kv(
@@ -3329,8 +3600,35 @@ class HNSARv3Core(nn.Module):
         else:
             self.cmp_branch = None
             self.fusion = None
+        self.bg_v2 = ExperimentalBackgroundSummaryV2(self._build_bg_v2_config())
+        if device is not None:
+            self.bg_v2.to(device)
         self._cached_cmp_pack: dict[str, Any] | None = None
         self._cached_cmp_pack_device: torch.device | None = None
+
+    def _build_bg_v2_config(self) -> ExperimentalBGv2Config:
+        return ExperimentalBGv2Config(
+            num_qo_heads=self.config.num_qo_heads,
+            num_kv_heads=self.config.num_kv_heads,
+            head_dim=self.config.head_dim,
+            base_block_size=self.config.base_cmp_block_size,
+            page_size=self.config.page_size,
+            bg_budget_ratio=self.config.bg_budget_ratio,
+            gate_mode=self.config.bg_gate_mode,
+            tau_sharp=self.config.bg_tau_sharp,
+            margin_sharp=self.config.bg_margin_sharp,
+            variance_scale=self.config.bg_variance_scale,
+            use_rem_cap=self.config.bg_use_rem_cap,
+            use_horizon_rem_cap=self.config.bg_use_horizon_rem_cap,
+            merge_logit_bias=self.config.bg_merge_logit_bias,
+        )
+
+    def sync_bg_v2_config(self) -> None:
+        """Synchronize `self.bg_v2` parameters with `self.config.bg_*` fields in-place."""
+        new_cfg = self._build_bg_v2_config()
+        self.bg_v2.config = new_cfg
+        with torch.no_grad():
+            self.bg_v2.merge_bias_h.fill_(float(new_cfg.merge_logit_bias))
 
     def _get_cmp_pack(self, device: torch.device) -> dict[str, Any] | None:
         if self.cmp_branch is None or self.fusion is None:
@@ -3346,11 +3644,31 @@ class HNSARv3Core(nn.Module):
     def set_enable_cmp(self, enabled: bool) -> None:
         """Toggle ``cmp=ON`` vs ``cmp=OFF`` in-place on the same checkpoint."""
         flag = bool(enabled)
-        if flag and (self.cmp_branch is None or self.fusion is None):
+        if (
+            flag
+            and normalize_bg_version(self.config.bg_version) == "v1"
+            and (self.cmp_branch is None or self.fusion is None)
+        ):
             raise RuntimeError(
-                "Cannot enable cmp=True when include_cmp_modules=False (no cmp weights instantiated)."
+                "Cannot enable v1 cmp=True when include_cmp_modules=False (use bg_version='v2')."
             )
         self.config.enable_cmp = flag
+
+    def set_bg_version(self, bg_version: BGVersion) -> None:
+        """Toggle Background Summary version (`'v1' | 'v2'`) in-place."""
+        ver = normalize_bg_version(bg_version)
+        if ver == "v1" and self.config.enable_cmp and (self.cmp_branch is None or self.fusion is None):
+            raise RuntimeError("bg_version='v1' with enable_cmp=True requires include_cmp_modules=True.")
+        self.config.bg_version = ver
+        self.sync_bg_v2_config()
+
+    def set_bg_budget_ratio(self, bg_budget_ratio: float) -> None:
+        """Set additive Background Summary v2 budget ratio (`>= 0.0`, e.g. `0.125` for `+12.5%`)."""
+        r = float(bg_budget_ratio)
+        if not math.isfinite(r) or r < 0.0:
+            raise ValueError(f"bg_budget_ratio must be finite and >= 0.0, got {bg_budget_ratio}")
+        self.config.bg_budget_ratio = r
+        self.sync_bg_v2_config()
 
     def set_summary_kv_mode(self, mode: SummaryKVMode) -> None:
         """Toggle ``summary_kv_mode`` (`bfloat16 | fp8_e4m3 | nvfp4 | q4_0`, or `bf16 | fp8 | fp4 | int4`)."""
@@ -3371,6 +3689,7 @@ class HNSARv3Core(nn.Module):
         q_offset: int,
         backend: HNSARv3PrefillBackend,
         max_sel_pages: int | None = None,
+        max_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Execute causal tile-coalesced ``P=16`` block-sparse ``slc`` attention."""
         bsz, h_q, q_len, dim = q_tilde_bhsd.shape
@@ -3399,10 +3718,12 @@ class HNSARv3Core(nn.Module):
                 q_offset=int(q_offset),
                 sm_scale=self.config.sm_scale,
                 max_sel_pages=max_sel_pages,
+                max_out=max_out,
             )
 
         use_flex = (
             backend in ("flex", "auto")
+            and max_out is None
             and device.type == "cuda"
             and q_offset == 0
             and q_len == k_len
@@ -3431,6 +3752,8 @@ class HNSARv3Core(nn.Module):
         # Exact vectorized per-tile gathered P=16 causal reference (supports arbitrary Q_TILE=16|64 & CPU/CUDA):
         u_out = torch.zeros((bsz, h_q, q_len, dim), dtype=torch.float32, device=device)
         lse_out = torch.zeros((bsz, h_q, q_len), dtype=torch.float32, device=device)
+        if max_out is not None:
+            max_out.fill_(float("-inf"))
         kf = k_tilde_bhsd.float()
         vf = v_bhsd.float()
         qf = q_tilde_bhsd.float().view(bsz, h_kv, grp, q_len, dim)
@@ -3466,6 +3789,8 @@ class HNSARv3Core(nn.Module):
                     probs = torch.exp(logits - row_lse.unsqueeze(-1))
                     u_out[b, g * grp : (g + 1) * grp, loc0:loc1, :] = torch.matmul(probs, v_cat)
                     lse_out[b, g * grp : (g + 1) * grp, loc0:loc1] = row_lse
+                    if max_out is not None:
+                        max_out[b, g * grp : (g + 1) * grp, loc0:loc1] = logits.amax(dim=-1)
 
         return u_out.to(q_tilde_bhsd.dtype), lse_out
 
@@ -3533,6 +3858,8 @@ class HNSARv3Core(nn.Module):
         budget_cap: int | None = None,
         budget_ratio: float | None = None,
         enable_cmp: bool | None = None,
+        bg_version: BGVersion | None = None,
+        bg_budget_ratio: float | None = None,
         summary_kv_mode: SummaryKVMode | None = None,
         q_tile_size: int | None = None,
         backend: HNSARv3PrefillBackend | None = None,
@@ -3540,7 +3867,7 @@ class HNSARv3Core(nn.Module):
         q_offset: int | None = None,
         session_already_updated: bool = False,
     ) -> HNSARv3ForwardResult:
-        """Execute Phase-3 Exact-`Q` Tile-Max `P=16` Prefill + Optional Adaptive `cmp` Merge."""
+        """Execute Phase-3 Exact-`Q` Tile-Max `P=16` Prefill + Optional Adaptive `cmp` / `bg_v2` Merge."""
         bsz, h_q, q_len, _ = q_tilde_bhsd.shape
         _, h_kv, k_len, _ = k_tilde_bhsd.shape
         device = q_tilde_bhsd.device
@@ -3557,8 +3884,15 @@ class HNSARv3Core(nn.Module):
         )
         b_rat = self.config.budget_ratio if budget_ratio is None else budget_ratio
         cmp_on = self.config.enable_cmp if enable_cmp is None else bool(enable_cmp)
-        if cmp_on and (self.cmp_branch is None or self.fusion is None):
-            raise RuntimeError("enable_cmp=True requires include_cmp_modules=True.")
+        eff_bg_ver = normalize_bg_version(
+            self.config.bg_version if bg_version is None else bg_version
+        )
+        eff_bg_rat = float(
+            self.config.bg_budget_ratio if bg_budget_ratio is None else bg_budget_ratio
+        )
+        is_bg_v2 = eff_bg_ver == "v2"
+        if cmp_on and (not is_bg_v2) and (self.cmp_branch is None or self.fusion is None):
+            raise RuntimeError("enable_cmp=True with bg_version='v1' requires include_cmp_modules=True.")
         s_mode = (
             self.config.summary_kv_mode
             if summary_kv_mode is None
@@ -3582,6 +3916,8 @@ class HNSARv3Core(nn.Module):
             budget_cap=b_cap,
             budget_ratio=b_rat,
             enable_cmp=cmp_on,
+            bg_version=eff_bg_ver,
+            bg_budget_ratio=eff_bg_rat,
             fractional_min_budget=self.config.fractional_min_budget,
             fractional_hard_cap=self.config.fractional_hard_cap,
         )
@@ -3685,6 +4021,18 @@ class HNSARv3Core(nn.Module):
             and self.config.head_dim == 128
             and self.config.gqa_group_size == 16
         )
+        need_bg_v2_max = bool(
+            cmp_on
+            and is_bg_v2
+            and eff_bg_rat > 0.0
+            and (not plan.is_dense_passthrough)
+            and plan.cmp_total_blocks > 0
+        )
+        max_slc: torch.Tensor | None = (
+            torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
+            if need_bg_v2_max
+            else None
+        )
         if use_mask_free_triton_prefill:
             need_n_rem = bool(cmp_on and plan.cmp_total_blocks > 0)
             sel_p, sel_cnt, n_rem_direct = run_triton_build_prefill_sorted_sel_pages(
@@ -3698,6 +4046,8 @@ class HNSARv3Core(nn.Module):
                 budget_cap=b_cap,
                 budget_ratio=b_rat,
                 enable_cmp=cmp_on,
+                bg_version=eff_bg_ver,
+                bg_budget_ratio=eff_bg_rat,
                 compute_n_rem=need_n_rem,
             )
             u_slc, lse_slc = _run_triton_p16_block_sparse_prefill_from_sel_pages(
@@ -3710,6 +4060,7 @@ class HNSARv3Core(nn.Module):
                 qt_start=qt_start,
                 q_offset=q_off,
                 sm_scale=self.config.sm_scale,
+                max_out=max_slc,
             )
             num_tiles_f = int(tile_page_scores.shape[2])
             num_pages = int(tile_page_scores.shape[-1])
@@ -3739,6 +4090,8 @@ class HNSARv3Core(nn.Module):
                 budget_cap=b_cap,
                 budget_ratio=b_rat,
                 enable_cmp=cmp_on,
+                bg_version=eff_bg_ver,
+                bg_budget_ratio=eff_bg_rat,
             )
 
             # 3. Execute causal tile-coalesced P=16 block-sparse `slc` attention:
@@ -3762,6 +4115,7 @@ class HNSARv3Core(nn.Module):
                 q_offset=q_off,
                 backend=active_backend,
                 max_sel_pages=max_sel_bound,
+                max_out=max_slc,
             )
 
             num_pages = int(tile_page_mask.shape[-1])
@@ -3774,8 +4128,13 @@ class HNSARv3Core(nn.Module):
                 tile_page_mask[:, :, -1, :].to(torch.int32) * p_valid_tok.view(1, 1, -1)
             ).sum(dim=-1)
 
-        # 4. Branch Fusion: Pure `slc` when `enable_cmp=False` OR dense passthrough!
-        if (not cmp_on) or plan.is_dense_passthrough or plan.cmp_total_blocks <= 0:
+        # 4. Branch Fusion: Pure `slc` when `enable_cmp=False`, `bg_budget_ratio==0`, OR dense passthrough!
+        if (
+            (not cmp_on)
+            or (is_bg_v2 and eff_bg_rat <= 0.0)
+            or plan.is_dense_passthrough
+            or plan.cmp_total_blocks <= 0
+        ):
             n_rem_zero = torch.zeros(
                 (bsz, h_kv, int(tile_page_scores.shape[2]), 0),
                 dtype=torch.int32,
@@ -3798,7 +4157,92 @@ class HNSARv3Core(nn.Module):
                 total_active_tokens_per_kv=slc_tok_last,
             )
 
-        # 5. Adaptive `cmp` branch (with quantized summary cache parity & dyadic 2^m pyramid):
+        # 5a. [Experimental] Additive-Percentage Entropy-Gated Background Summary v2 (zero MLPs):
+        if is_bg_v2:
+            self.sync_bg_v2_config()
+            if (
+                can_reuse_session
+                and kv_session is not None
+                and kv_session.enable_cmp
+                and kv_session.bg_version == "v2"
+            ):
+                base_v2 = kv_session.active_bg_v2_summaries()
+            else:
+                base_v2 = build_block64_mean_and_energy(
+                    k_tilde_bhsd,
+                    v_bhsd,
+                    base_block_size=self.config.base_cmp_block_size,
+                    out_dtype=torch.float32,
+                    use_triton=(active_backend != "reference"),
+                )
+                if s_mode != "bfloat16":
+                    base_v2 = BlockSummaryV2Cache(
+                        k_bar=quantize_dequantize_summary(
+                            base_v2.k_bar, mode=s_mode, ste=torch.is_grad_enabled()
+                        ),
+                        v_bar=quantize_dequantize_summary(
+                            base_v2.v_bar, mode=s_mode, ste=torch.is_grad_enabled()
+                        ),
+                        e_k=base_v2.e_k,
+                        valid_counts=base_v2.valid_counts,
+                        block_size=base_v2.block_size,
+                    )
+            pooled_v2 = pool_dyadic_pyramid_with_energy(
+                base_v2, dyadic_level_m=plan.dyadic_level_m, out_dtype=torch.float32
+            )
+            if n_rem_direct is not None:
+                n_rem_tile = n_rem_direct
+            else:
+                n_rem_tile = self._compute_prefill_n_rem_from_tile_p16_mask(
+                    tile_page_mask_2kv=tile_page_mask,
+                    seq_len=k_len,
+                    q_tile_size=tile_sz,
+                    qt_start=qt_start,
+                    q_offset=q_off,
+                    q_len=q_len,
+                    dyadic_level_m=plan.dyadic_level_m,
+                    base_cmp_block_size=self.config.base_cmp_block_size,
+                )
+            exact_tok_cap = max(16, plan.anchor_tokens + plan.slc_dyn_tokens)
+            v2_backend: Literal["auto", "triton", "reference"] = (
+                "reference" if (active_backend == "reference" or torch.is_grad_enabled()) else "auto"
+            )
+            v2_res = self.bg_v2.forward_prefill(
+                q_tilde_bhsd=q_tilde_bhsd,
+                u_slc_bhsd=u_slc,
+                lse_slc_bhs=lse_slc,
+                max_logit_slc_bhs=max_slc,
+                k_bg_bgnd=pooled_v2.k_bar,
+                v_bg_bgnd=pooled_v2.v_bar,
+                e_k_bg_bgn=pooled_v2.e_k,
+                n_rem_tile_bgmn=n_rem_tile,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                q_offset=q_off,
+                exact_budget_tokens=exact_tok_cap,
+                bg_budget_ratio=eff_bg_rat,
+                q_token_chunk=self.config.cmp_q_token_chunk,
+                out_dtype=q_tilde_bhsd.dtype,
+                backend=v2_backend,
+            )
+            cmp_active_last = (n_rem_tile[:, :, -1, :] > 0).sum(dim=-1, dtype=torch.int32)
+            return HNSARv3ForwardResult(
+                u_fused=v2_res.u_fused,
+                u_slc=u_slc,
+                u_cmp=v2_res.u_bg,
+                lse_slc=lse_slc,
+                lse_cmp=v2_res.lse_bg,
+                lambda_cmp=v2_res.lambda_bg,
+                lambda_slc=v2_res.lambda_slc,
+                n_rem=n_rem_tile,
+                budget_plan=plan,
+                selected_pages_mask=tile_page_mask,
+                slc_active_tokens_per_kv=slc_tok_last,
+                cmp_active_blocks_per_kv=cmp_active_last,
+                total_active_tokens_per_kv=slc_tok_last + cmp_active_last,
+            )
+
+        # 5b. Legacy v1 Adaptive `cmp` branch (with quantized summary cache parity & dyadic 2^m pyramid):
         assert self.cmp_branch is not None and self.fusion is not None
         if can_reuse_session and kv_session is not None and kv_session.enable_cmp:
             k_cmp64, v_cmp64, valid_counts64 = kv_session.active_cmp64_summaries(self)
@@ -3923,6 +4367,8 @@ class HNSARv3Core(nn.Module):
         budget_cap: int | None = None,
         budget_ratio: float | None = None,
         enable_cmp: bool | None = None,
+        bg_version: BGVersion | None = None,
+        bg_budget_ratio: float | None = None,
     ) -> HNSARv3ForwardResult:
         """Exact single-token (`B_Q = 1`) paged decode using quantized 4-token sub-block indexer keys."""
         if k_new_bhsd is not None and v_new_bhsd is not None:
@@ -3952,16 +4398,31 @@ class HNSARv3Core(nn.Module):
         )
         b_rat = self.config.budget_ratio if budget_ratio is None else budget_ratio
         cmp_on = self.config.enable_cmp if enable_cmp is None else bool(enable_cmp)
-        if cmp_on and (not kv_session.enable_cmp or self.cmp_branch is None or self.fusion is None):
-            raise RuntimeError(
-                "enable_cmp=True decode requires kv_session.enable_cmp=True and include_cmp_modules=True."
-            )
+        eff_bg_ver = normalize_bg_version(
+            self.config.bg_version if bg_version is None else bg_version
+        )
+        eff_bg_rat = float(
+            self.config.bg_budget_ratio if bg_budget_ratio is None else bg_budget_ratio
+        )
+        is_bg_v2 = eff_bg_ver == "v2"
+        if cmp_on:
+            if is_bg_v2:
+                if eff_bg_rat > 0.0 and not kv_session.enable_cmp:
+                    raise RuntimeError(
+                        "enable_cmp=True (bg_version='v2') decode requires kv_session.enable_cmp=True."
+                    )
+            elif not kv_session.enable_cmp or self.cmp_branch is None or self.fusion is None:
+                raise RuntimeError(
+                    "enable_cmp=True (bg_version='v1') decode requires kv_session.enable_cmp=True and include_cmp_modules=True."
+                )
 
         plan = compute_hnsar_v3_budget_plan(
             seq_len=seq_len,
             budget_cap=b_cap,
             budget_ratio=b_rat,
             enable_cmp=cmp_on,
+            bg_version=eff_bg_ver,
+            bg_budget_ratio=eff_bg_rat,
             fractional_min_budget=self.config.fractional_min_budget,
             fractional_hard_cap=self.config.fractional_hard_cap,
         )
@@ -3983,6 +4444,9 @@ class HNSARv3Core(nn.Module):
             assert k_full_bhsd is not None and v_full_bhsd is not None
             from ..serving.triton_nope_decode import run_triton_cudagraph_sparse_decode_v3
 
+            if is_bg_v2 and cmp_on:
+                self.sync_bg_v2_config()
+
             h_q_3d = hidden_states_q.unsqueeze(1) if hidden_states_q.ndim == 2 else hidden_states_q
             q_idx_5d, hw_4d = self.indexer.project_queries(h_q_3d)
             q_idx_4d = q_idx_5d.squeeze(3).contiguous()  # [B, H_k, H_r, 128]
@@ -3991,7 +4455,8 @@ class HNSARv3Core(nn.Module):
             seq_lens_gpu = torch.full((bsz,), seq_len, dtype=torch.int32, device=device)
             u_fused = torch.empty_like(q_tilde_bhd)
             lse_slc = torch.empty((bsz, self.config.num_qo_heads), dtype=torch.float32, device=device)
-            cmp_pack = self._get_cmp_pack(device) if cmp_on else None
+            cmp_pack = self._get_cmp_pack(device) if (cmp_on and not is_bg_v2) else None
+            eff_cmp_decode = bool(cmp_on and ((not is_bg_v2) or eff_bg_rat > 0.0))
             run_triton_cudagraph_sparse_decode_v3(
                 query=q_tilde_bhd,
                 gate_sig=gate_bhd,
@@ -4011,9 +4476,13 @@ class HNSARv3Core(nn.Module):
                 budget_ratio=b_rat,
                 frac_min_budget=self.config.fractional_min_budget,
                 frac_hard_cap=self.config.fractional_hard_cap,
-                enable_cmp=cmp_on,
-                blk64_k_cmp=kv_session.k_cmp64_cache if cmp_on else None,
-                blk64_v_cmp=kv_session.v_cmp64_cache if cmp_on else None,
+                enable_cmp=eff_cmp_decode,
+                bg_version=eff_bg_ver,
+                bg_budget_ratio=eff_bg_rat,
+                blk64_ek=kv_session.e_k64_cache if (eff_cmp_decode and is_bg_v2) else None,
+                bg_v2_config=self.bg_v2.config if (eff_cmp_decode and is_bg_v2) else None,
+                blk64_k_cmp=kv_session.k_cmp64_cache if eff_cmp_decode else None,
+                blk64_v_cmp=kv_session.v_cmp64_cache if eff_cmp_decode else None,
                 blk64_tag=None,
                 cmp_pack=cmp_pack,
                 is_paged=False,
@@ -4021,12 +4490,12 @@ class HNSARv3Core(nn.Module):
             )
             pad_tail = (16 - (seq_len % 16)) % 16 if plan.tail_pages16 > 0 else 0
             slc_est = min(seq_len, plan.total_slc_pages16 * 16 - pad_tail)
-            cmp_est = plan.cmp_total_blocks if cmp_on else 0
+            cmp_est = plan.cmp_total_blocks if eff_cmp_decode else 0
             slc_tok_t = torch.full((bsz, h_kv), slc_est, dtype=torch.int32, device=device)
             cmp_blk_t = torch.full((bsz, h_kv), cmp_est, dtype=torch.int32, device=device)
             return HNSARv3ForwardResult(
                 u_fused=u_fused,
-                u_slc=u_fused if not cmp_on else torch.empty((0,), dtype=u_fused.dtype, device=device),
+                u_slc=u_fused if not eff_cmp_decode else torch.empty((0,), dtype=u_fused.dtype, device=device),
                 u_cmp=torch.empty((0,), dtype=u_fused.dtype, device=device),
                 lse_slc=lse_slc,
                 lse_cmp=torch.full_like(lse_slc, float("-inf")),
@@ -4087,6 +4556,19 @@ class HNSARv3Core(nn.Module):
             sel_mask = torch.zeros((bsz, h_kv, num_pages), dtype=torch.bool, device=device)
             sel_mask.scatter_(-1, sel_pages, True)
 
+        need_bg_v2_max_dec = bool(
+            cmp_on
+            and is_bg_v2
+            and eff_bg_rat > 0.0
+            and (not plan.is_dense_passthrough)
+            and plan.cmp_total_blocks > 0
+        )
+        max_slc_dec: torch.Tensor | None = (
+            torch.empty((bsz, self.config.num_qo_heads), dtype=torch.float32, device=device)
+            if need_bg_v2_max_dec
+            else None
+        )
+
         # Attend strictly over selected P=16 pages (handling partial final page cleanly):
         if plan.is_dense_passthrough and k_full_bhsd is not None and v_full_bhsd is not None:
             if device.type == "cuda" and self.config.prefill_backend != "reference":
@@ -4129,6 +4611,7 @@ class HNSARv3Core(nn.Module):
                 sel_pages_bgk=sel_pages,
                 seq_len=seq_len,
                 sm_scale=self.config.sm_scale,
+                max_out=max_slc_dec,
             )
         else:
             k_sel, v_sel = kv_session.gather_selected_pages_kv(
@@ -4155,6 +4638,8 @@ class HNSARv3Core(nn.Module):
             if invalid_tok is not None:
                 logits = logits.masked_fill(invalid_tok.unsqueeze(2), float("-inf"))
             lse_grp = torch.logsumexp(logits, dim=-1)  # [B, H_k, grp]
+            if max_slc_dec is not None:
+                max_slc_dec.copy_(logits.amax(dim=-1).reshape(bsz, self.config.num_qo_heads))
             probs = torch.exp(logits - lse_grp.unsqueeze(-1))
             u_slc = (
                 torch.einsum("bghk,bgkd->bghd", probs, v_sel.float())
@@ -4172,7 +4657,12 @@ class HNSARv3Core(nn.Module):
             sel_mask.to(torch.int32) * p_valid_tok.view(1, 1, num_pages)
         ).sum(dim=-1)
 
-        if (not cmp_on) or plan.is_dense_passthrough or plan.cmp_total_blocks <= 0:
+        if (
+            (not cmp_on)
+            or (is_bg_v2 and eff_bg_rat <= 0.0)
+            or plan.is_dense_passthrough
+            or plan.cmp_total_blocks <= 0
+        ):
             n_rem_zero = torch.zeros((bsz, h_kv, 0), dtype=torch.int32, device=device)
             cmp_zero = torch.zeros((bsz, h_kv), dtype=torch.int32, device=device)
             return HNSARv3ForwardResult(
@@ -4189,6 +4679,72 @@ class HNSARv3Core(nn.Module):
                 slc_active_tokens_per_kv=slc_active_tok,
                 cmp_active_blocks_per_kv=cmp_zero,
                 total_active_tokens_per_kv=slc_active_tok,
+            )
+
+        if is_bg_v2:
+            self.sync_bg_v2_config()
+            base_v2 = kv_session.active_bg_v2_summaries()
+            pooled_v2 = pool_dyadic_pyramid_with_energy(
+                base_v2, dyadic_level_m=plan.dyadic_level_m, out_dtype=torch.float32
+            )
+            n_bg_blocks = int(pooled_v2.k_bar.shape[2])
+            if n_bg_blocks == 0:
+                n_rem_zero = torch.zeros((bsz, h_kv, 0), dtype=torch.int32, device=device)
+                cmp_zero = torch.zeros((bsz, h_kv), dtype=torch.int32, device=device)
+                return HNSARv3ForwardResult(
+                    u_fused=u_slc,
+                    u_slc=u_slc,
+                    u_cmp=torch.zeros_like(u_slc),
+                    lse_slc=lse_slc,
+                    lse_cmp=torch.full_like(lse_slc, float("-inf")),
+                    lambda_cmp=torch.zeros_like(lse_slc),
+                    lambda_slc=torch.ones_like(lse_slc),
+                    n_rem=n_rem_zero,
+                    budget_plan=plan,
+                    selected_pages_mask=sel_mask,
+                    slc_active_tokens_per_kv=slc_active_tok,
+                    cmp_active_blocks_per_kv=cmp_zero,
+                    total_active_tokens_per_kv=slc_active_tok,
+                )
+            n_rem = compute_decode_n_rem_from_selected_pages(
+                sel_pages16_bgk=sel_pages.to(torch.int32),
+                seq_len=seq_len,
+                bg_block_size=plan.cmp_block_size,
+                page_size=16,
+            )[:, :, :n_bg_blocks]
+            exact_tok_cap = max(16, plan.anchor_tokens + plan.slc_dyn_tokens)
+            v2_dec_backend: Literal["auto", "triton", "reference"] = (
+                "reference" if self.config.prefill_backend == "reference" else "auto"
+            )
+            v2_res = self.bg_v2.forward_decode(
+                q_tilde_bhd=q_tilde_bhd,
+                u_slc_bhd=u_slc,
+                lse_slc_bh=lse_slc,
+                max_logit_slc_bh=max_slc_dec,
+                k_bg_bgnd=pooled_v2.k_bar,
+                v_bg_bgnd=pooled_v2.v_bar,
+                e_k_bg_bgn=pooled_v2.e_k,
+                n_rem_bgn=n_rem,
+                exact_budget_tokens=exact_tok_cap,
+                bg_budget_ratio=eff_bg_rat,
+                out_dtype=q_tilde_bhd.dtype,
+                backend=v2_dec_backend,
+            )
+            cmp_active = (n_rem > 0).sum(dim=-1, dtype=torch.int32)
+            return HNSARv3ForwardResult(
+                u_fused=v2_res.u_fused,
+                u_slc=u_slc,
+                u_cmp=v2_res.u_bg,
+                lse_slc=lse_slc,
+                lse_cmp=v2_res.lse_bg,
+                lambda_cmp=v2_res.lambda_bg,
+                lambda_slc=v2_res.lambda_slc,
+                n_rem=n_rem,
+                budget_plan=plan,
+                selected_pages_mask=sel_mask,
+                slc_active_tokens_per_kv=slc_active_tok,
+                cmp_active_blocks_per_kv=cmp_active,
+                total_active_tokens_per_kv=slc_active_tok + cmp_active,
             )
 
         assert self.cmp_branch is not None and self.fusion is not None
@@ -4298,6 +4854,7 @@ class HNSARv3GlobalAttention(nn.Module):
         device: torch.device,
         *,
         enable_cmp: bool,
+        bg_version: BGVersion,
         summary_kv_mode: SummaryKVMode,
     ) -> HNSARv3KVSession:
         target_max = max(
@@ -4310,6 +4867,7 @@ class HNSARv3GlobalAttention(nn.Module):
             and self._kv_session.device == device
             and self._kv_session.summary_kv_mode == summary_kv_mode
             and self._kv_session.enable_cmp == bool(enable_cmp)
+            and self._kv_session.bg_version == bg_version
         ):
             if self._kv_session.max_seq_len < required_seq_len:
                 self._kv_session.grow_to(target_max)
@@ -4322,6 +4880,7 @@ class HNSARv3GlobalAttention(nn.Module):
             kv_mode=self.config.kv_mode,
             summary_kv_mode=summary_kv_mode,
             enable_cmp=bool(enable_cmp),
+            bg_version=bg_version,
             store_kv=False,  # DynamicCache owns contiguous K/V — zero duplicate KV HBM!
             num_qo_heads=self.config.num_qo_heads,
             num_kv_heads=self.config.num_kv_heads,
@@ -4344,6 +4903,7 @@ class HNSARv3GlobalAttention(nn.Module):
         v_full_bhsd: torch.Tensor,
         *,
         enable_cmp: bool,
+        bg_version: BGVersion,
         summary_kv_mode: SummaryKVMode,
     ) -> HNSARv3KVSession:
         bsz, _, k_len, _ = k_full_bhsd.shape
@@ -4354,6 +4914,7 @@ class HNSARv3GlobalAttention(nn.Module):
             k_len,
             k_full_bhsd.device,
             enable_cmp=enable_cmp,
+            bg_version=bg_version,
             summary_kv_mode=summary_kv_mode,
         )
 
@@ -4454,6 +5015,8 @@ class HNSARv3GlobalAttention(nn.Module):
         b_cap = kwargs.get("budget_cap", None)
         b_rat = kwargs.get("budget_ratio", None)
         enable_cmp = kwargs.get("enable_cmp", None)
+        bg_version = kwargs.get("bg_version", None)
+        bg_budget_ratio = kwargs.get("bg_budget_ratio", None)
         summary_kv_mode = kwargs.get("summary_kv_mode", None)
         return_result = bool(kwargs.get("return_hnsar_result", False))
 
@@ -4464,6 +5027,9 @@ class HNSARv3GlobalAttention(nn.Module):
                 k_tilde, v, self.layer_idx, cache_kwargs
             )
             eff_cmp = self.config.enable_cmp if enable_cmp is None else bool(enable_cmp)
+            eff_bg_ver = normalize_bg_version(
+                self.config.bg_version if bg_version is None else bg_version
+            )
             eff_sm = (
                 self.config.summary_kv_mode
                 if summary_kv_mode is None
@@ -4477,6 +5043,7 @@ class HNSARv3GlobalAttention(nn.Module):
                 k_full_bhsd=k_full,
                 v_full_bhsd=v_full,
                 enable_cmp=eff_cmp,
+                bg_version=eff_bg_ver,
                 summary_kv_mode=eff_sm,
             )
             k_len = int(k_full.shape[2])
@@ -4491,6 +5058,8 @@ class HNSARv3GlobalAttention(nn.Module):
                     budget_cap=b_cap,
                     budget_ratio=b_rat,
                     enable_cmp=eff_cmp,
+                    bg_version=eff_bg_ver,
+                    bg_budget_ratio=bg_budget_ratio,
                 )
                 u_flat = res.u_fused.reshape(bsz, 1, -1)
             else:
@@ -4504,6 +5073,8 @@ class HNSARv3GlobalAttention(nn.Module):
                     budget_cap=b_cap,
                     budget_ratio=b_rat,
                     enable_cmp=eff_cmp,
+                    bg_version=eff_bg_ver,
+                    bg_budget_ratio=bg_budget_ratio,
                     summary_kv_mode=eff_sm,
                     q_tile_size=kwargs.get("q_tile_size", None),
                     backend=kwargs.get("prefill_backend", None),
@@ -4536,6 +5107,8 @@ class HNSARv3GlobalAttention(nn.Module):
                 budget_cap=b_cap,
                 budget_ratio=b_rat,
                 enable_cmp=enable_cmp,
+                bg_version=bg_version,
+                bg_budget_ratio=bg_budget_ratio,
             )
             u_flat = res.u_fused.reshape(bsz, 1, -1)
         else:
@@ -4549,6 +5122,8 @@ class HNSARv3GlobalAttention(nn.Module):
                 budget_cap=b_cap,
                 budget_ratio=b_rat,
                 enable_cmp=enable_cmp,
+                bg_version=bg_version,
+                bg_budget_ratio=bg_budget_ratio,
                 summary_kv_mode=summary_kv_mode,
                 q_tile_size=kwargs.get("q_tile_size", None),
                 backend=kwargs.get("prefill_backend", None),
@@ -4753,9 +5328,10 @@ def load_hnsar_v3_checkpoint(
     }
     if config_overrides is not None:
         cfg_kwargs.update(dict(config_overrides))
-        if cfg_kwargs.get("enable_cmp", False) and not has_cmp:
+        eff_ver = normalize_bg_version(str(cfg_kwargs.get("bg_version", "v1")))
+        if cfg_kwargs.get("enable_cmp", False) and eff_ver == "v1" and not has_cmp:
             raise ValueError(
-                "Requested enable_cmp=True on a pure-indexer checkpoint that has no cmp weights."
+                "Requested enable_cmp=True (bg_version='v1') on a pure-indexer checkpoint that has no cmp weights."
             )
 
     cfg = HNSARv3Config(**cfg_kwargs)

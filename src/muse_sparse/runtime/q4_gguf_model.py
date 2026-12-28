@@ -63,12 +63,15 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextRotaryEmbedding,
 )
 
+from ..attention.experimental_bg_summary_v2 import DEFAULT_BG_BUDGET_RATIO
 from ..attention.nope_indexer import (
+    BGVersion,
     HNSARv3Core,
     HNSARv3GlobalAttention,
     HNSARv3KVSession,
     compute_hnsar_v3_budget_plan,
     load_hnsar_v3_checkpoint,
+    normalize_bg_version,
 )
 from ..kv_cache.summary_quantization import (
     Q4_0_BLOCK_SIZE,
@@ -1582,6 +1585,8 @@ def attach_phase3_indexer_to_model(
     checkpoint_path: str | Path = DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
     *,
     enable_cmp: bool = False,
+    bg_version: BGVersion = "v1",
+    bg_budget_ratio: float = DEFAULT_BG_BUDGET_RATIO,
     summary_kv_mode: str = "q4_0",
     budget_cap: int = 8192,
     q_tile_size: int = 16,
@@ -1596,6 +1601,8 @@ def attach_phase3_indexer_to_model(
     model.restore_global_nope_attention()
     dev = model.device
     eff_cmp = bool(enable_cmp) if background_summary is None else bool(background_summary)
+    eff_ver = normalize_bg_version(bg_version)
+    eff_rat = float(bg_budget_ratio)
     sm = normalize_summary_kv_mode(
         summary_kv_mode if index_cache_mode is None else index_cache_mode
     )
@@ -1609,6 +1616,8 @@ def attach_phase3_indexer_to_model(
         config_overrides={
             "budget_cap": int(budget_cap),
             "enable_cmp": eff_cmp,
+            "bg_version": eff_ver,
+            "bg_budget_ratio": eff_rat,
             "summary_kv_mode": sm,
             "q_tile_size": int(q_tile_size),
             "prefill_backend": backend,
@@ -1640,17 +1649,49 @@ def set_phase3_indexer_runtime_params(
     *,
     budget_cap: int | None = None,
     enable_cmp: bool | None = None,
+    bg_version: BGVersion | None = None,
+    bg_budget_ratio: float | None = None,
+    bg_tau_sharp: float | None = None,
+    bg_margin_sharp: float | None = None,
+    bg_variance_scale: float | None = None,
+    bg_merge_logit_bias: float | None = None,
     summary_kv_mode: str | None = None,
     background_summary: bool | None = None,
     index_cache_mode: str | None = None,
 ) -> None:
-    """Toggle budget, Background Summary ON/OFF, and 4-Bit Index Cache mode in-place."""
+    """Toggle budget, Background Summary (`v2` / `v1`, `bg_budget_ratio`), and 4-Bit Index Cache in-place."""
     eff_cmp = enable_cmp if background_summary is None else bool(background_summary)
     eff_sm = summary_kv_mode if index_cache_mode is None else index_cache_mode
     for mod in installed.values():
         if budget_cap is not None:
             mod.config.budget_cap = int(budget_cap)
             mod.hnsar_v3.config.budget_cap = int(budget_cap)
+        if bg_version is not None:
+            ver = normalize_bg_version(bg_version)
+            mod.config.bg_version = ver
+            mod.hnsar_v3.set_bg_version(ver)
+        if bg_budget_ratio is not None:
+            mod.config.bg_budget_ratio = float(bg_budget_ratio)
+            mod.hnsar_v3.set_bg_budget_ratio(float(bg_budget_ratio))
+        need_sync = False
+        if bg_tau_sharp is not None:
+            mod.config.bg_tau_sharp = float(bg_tau_sharp)
+            mod.hnsar_v3.config.bg_tau_sharp = float(bg_tau_sharp)
+            need_sync = True
+        if bg_margin_sharp is not None:
+            mod.config.bg_margin_sharp = float(bg_margin_sharp)
+            mod.hnsar_v3.config.bg_margin_sharp = float(bg_margin_sharp)
+            need_sync = True
+        if bg_variance_scale is not None:
+            mod.config.bg_variance_scale = float(bg_variance_scale)
+            mod.hnsar_v3.config.bg_variance_scale = float(bg_variance_scale)
+            need_sync = True
+        if bg_merge_logit_bias is not None:
+            mod.config.bg_merge_logit_bias = float(bg_merge_logit_bias)
+            mod.hnsar_v3.config.bg_merge_logit_bias = float(bg_merge_logit_bias)
+            need_sync = True
+        if need_sync:
+            mod.hnsar_v3.sync_bg_v2_config()
         if eff_cmp is not None:
             mod.hnsar_v3.set_enable_cmp(bool(eff_cmp))
             mod.config.enable_cmp = bool(eff_cmp)
@@ -1797,6 +1838,8 @@ class GGUFQ4StaticCUDAGraphRunner:
         self.sparse_mode: bool = False
         self.budget_cap: int = 4096
         self.enable_cmp: bool = False
+        self.bg_version: BGVersion = "v2"
+        self.bg_budget_ratio: float = DEFAULT_BG_BUDGET_RATIO
         self.installed_global: dict[int, HNSARv3GlobalAttention] = {}
         self.kv_sessions: dict[int, HNSARv3KVSession] = {}
         self.idx_partial_sums: dict[int, torch.Tensor] = {}
@@ -1832,12 +1875,18 @@ class GGUFQ4StaticCUDAGraphRunner:
         installed_global: Mapping[int, HNSARv3GlobalAttention] | None = None,
         budget_cap: int = 4096,
         enable_cmp: bool = False,
+        bg_version: BGVersion = "v2",
+        bg_budget_ratio: float = DEFAULT_BG_BUDGET_RATIO,
     ) -> None:
         """Configure dense ``full_attention`` vs ``nope_indexer`` (`4k/1k`, `[Experimental]` `BG OFF/ON`) & allocate sessions."""
         self._release_graph_and_sessions()
         self.sparse_mode = bool(sparse_mode)
         self.budget_cap = int(budget_cap)
-        self.enable_cmp = bool(enable_cmp)
+        self.bg_version = normalize_bg_version(bg_version, default="v2")
+        self.bg_budget_ratio = float(bg_budget_ratio)
+        self.enable_cmp = bool(
+            enable_cmp and (self.bg_version != "v2" or self.bg_budget_ratio > 0.0)
+        )
         self.installed_global = dict(installed_global) if installed_global is not None else {}
 
         if self.sparse_mode:
@@ -1846,6 +1895,8 @@ class GGUFQ4StaticCUDAGraphRunner:
             set_phase3_indexer_runtime_params(
                 self.installed_global,
                 budget_cap=self.budget_cap,
+                bg_version=self.bg_version,
+                bg_budget_ratio=self.bg_budget_ratio,
                 enable_cmp=self.enable_cmp,
                 summary_kv_mode=self.index_cache_mode,
             )
@@ -1868,6 +1919,7 @@ class GGUFQ4StaticCUDAGraphRunner:
                     kv_mode=core.config.kv_mode,
                     summary_kv_mode=self.index_cache_mode,
                     enable_cmp=self.enable_cmp,
+                    bg_version=self.bg_version,
                     store_kv=False,
                     num_qo_heads=self.num_q_heads,
                     num_kv_heads=self.num_kv_heads,
@@ -1882,7 +1934,11 @@ class GGUFQ4StaticCUDAGraphRunner:
                     dtype=torch.float32,
                     device=self.device,
                 )
-                self.cmp_packs[l_idx] = core._get_cmp_pack(self.device) if self.enable_cmp else None
+                self.cmp_packs[l_idx] = (
+                    core._get_cmp_pack(self.device)
+                    if (self.enable_cmp and self.bg_version == "v1")
+                    else None
+                )
 
     @staticmethod
     def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -2012,6 +2068,8 @@ class GGUFQ4StaticCUDAGraphRunner:
                             budget_cap=self.budget_cap,
                             budget_ratio=core.config.budget_ratio,
                             enable_cmp=self.enable_cmp,
+                            bg_version=self.bg_version,
+                            bg_budget_ratio=self.bg_budget_ratio,
                             fractional_min_budget=core.config.fractional_min_budget,
                             fractional_hard_cap=core.config.fractional_hard_cap,
                         )
@@ -2039,6 +2097,8 @@ class GGUFQ4StaticCUDAGraphRunner:
                                 gate_bhsd=gate_bhsd,
                                 budget_cap=self.budget_cap,
                                 enable_cmp=self.enable_cmp,
+                                bg_version=self.bg_version,
+                                bg_budget_ratio=self.bg_budget_ratio,
                                 summary_kv_mode=self.index_cache_mode,
                                 kv_session=sess,
                                 q_offset=q0,
@@ -2156,11 +2216,23 @@ class GGUFQ4StaticCUDAGraphRunner:
                         frac_min_budget=core.config.fractional_min_budget,
                         frac_hard_cap=core.config.fractional_hard_cap,
                         enable_cmp=self.enable_cmp,
+                        bg_version=self.bg_version,
+                        bg_budget_ratio=self.bg_budget_ratio,
                         norm_eps=float(getattr(core.indexer.k_norm, "eps", 1e-5)),
                         blk64_k_cmp=sess.k_cmp64_cache if self.enable_cmp else None,
                         blk64_v_cmp=sess.v_cmp64_cache if self.enable_cmp else None,
+                        blk64_ek=(
+                            sess.e_k64_cache
+                            if (self.enable_cmp and self.bg_version == "v2")
+                            else None
+                        ),
                         blk64_tag=None,
                         cmp_pack=self.cmp_packs[l_idx],
+                        bg_v2_config=(
+                            core.bg_v2.config
+                            if (self.enable_cmp and self.bg_version == "v2")
+                            else None
+                        ),
                         scratch=self._decode_scratch,
                         is_paged=False,
                         output_lse=None,

@@ -14,8 +14,10 @@ services:
       MUSE_SPARSE_ENABLE: "${MUSE_SPARSE_ENABLE:-1}"
       MUSE_SPARSE_MODE: "${MUSE_SPARSE_MODE:-nope_indexer}"
       MUSE_SPARSE_BUDGET: "${MUSE_SPARSE_BUDGET:-4096}"
-      # [Experimental] Background Summary (default 0 = OFF; set 1 to enable experimental summary fusion)
+      # [Experimental] Background Summary (default 0 = OFF; set 1 to enable additive +12.5% entropy-gated summary v2)
       MUSE_SPARSE_BACKGROUND_SUMMARY: "${MUSE_SPARSE_BACKGROUND_SUMMARY:-0}"
+      MUSE_SPARSE_BG_VERSION: "${MUSE_SPARSE_BG_VERSION:-v2}"
+      MUSE_SPARSE_BG_BUDGET_RATIO: "${MUSE_SPARSE_BG_BUDGET_RATIO:-0.125}"
       # Default 4-bit INT4 (GGML Q4_0, 72 B/vec); also supports fp4, fp8, bf16
       MUSE_SPARSE_INDEX_CACHE: "${MUSE_SPARSE_INDEX_CACHE:-int4}"
       MUSE_SPARSE_Q_TILE_SIZE: "${MUSE_SPARSE_Q_TILE_SIZE:-16}"

@@ -148,6 +148,12 @@ class StaticNoPEDecodeScratch:
         self.dummy_i64 = torch.zeros((1,), dtype=torch.int64, device=self.device)
 
         if self.enable_cmp:
+            self.part_max: torch.Tensor | None = torch.full(
+                (self.max_batch, 2, self.num_splits, 16),
+                float("-inf"),
+                dtype=torch.float32,
+                device=self.device,
+            )
             self.sel_blk64_cnt = torch.zeros(
                 (self.max_batch, 2, self.max_blk64), dtype=torch.int32, device=self.device
             )
@@ -168,6 +174,7 @@ class StaticNoPEDecodeScratch:
                 device=self.device,
             )
         else:
+            self.part_max = None
             self.sel_blk64_cnt = None
             self.cmp_part_o = None
             self.cmp_part_lse = None
@@ -349,6 +356,10 @@ if triton is not None:
         sbvs_g,
         sbvs_u,
         sbvs_d,
+        blk64_ek_ptr,
+        sbek_p,
+        sbek_g,
+        sbek_u,
         blk64_tag_ptr,
         e_intra_k_ptr,
         e_intra_v_ptr,
@@ -365,6 +376,9 @@ if triton is not None:
         HAS_SLOT_MAP: tl.constexpr,
         IS_PAGED: tl.constexpr,
         ENABLE_CMP: tl.constexpr,
+        BG_V2: tl.constexpr,
+        BG_MIN_BLOCKS: tl.constexpr,
+        BG_BUDGET_RATIO: tl.constexpr,
         CACHE_MODE: tl.constexpr,
         K_TOPK_MAX: tl.constexpr,
         BUDGET_CAP: tl.constexpr,
@@ -426,65 +440,89 @@ if triton is not None:
                                 phys3 = phys
 
                                 p16 = tl.arange(0, 16)
-                                h32 = tl.arange(0, 32)
-                                w_base = g * 128 * 128
-                                w_dma = tl.load(w_dma_ptr + g * 128 + d128)
+                                if BG_V2:
+                                    acc_k = tl.zeros((128,), dtype=tl.float32)
+                                    acc_v = tl.zeros((128,), dtype=tl.float32)
+                                    acc_ek = 0.0
+                                    for q_i in range(0, 4):
+                                        pq = tl.where(
+                                            q_i == 0,
+                                            phys0,
+                                            tl.where(q_i == 1, phys1, tl.where(q_i == 2, phys2, phys3)),
+                                        )
+                                        k_t = tl.load(
+                                            k_pages_ptr + pq * sk_b + g * sk_g + p16[:, None] * sk_p + d128[None, :] * sk_d
+                                        ).to(tl.float32)
+                                        v_t = tl.load(
+                                            v_pages_ptr + pq * sv_b + g * sv_g + p16[:, None] * sv_p + d128[None, :] * sv_d
+                                        ).to(tl.float32)
+                                        acc_k += tl.sum(k_t, axis=0)
+                                        acc_v += tl.sum(v_t, axis=0)
+                                        acc_ek += tl.sum(k_t * k_t)
+                                    kc64 = acc_k * (1.0 / 64.0)
+                                    vc64 = acc_v * (1.0 / 64.0)
+                                    ek64 = acc_ek * (1.0 / 64.0)
+                                    tl.store(blk64_ek_ptr + phys3 * sbek_p + g * sbek_g, ek64)
+                                else:
+                                    h32 = tl.arange(0, 32)
+                                    w_base = g * 128 * 128
+                                    w_dma = tl.load(w_dma_ptr + g * 128 + d128)
 
-                                m_dma = -1.0e38
-                                sum_dma = 0.0
-                                acc_k = tl.zeros((128,), dtype=tl.float32)
-                                acc_v = tl.zeros((128,), dtype=tl.float32)
+                                    m_dma = -1.0e38
+                                    sum_dma = 0.0
+                                    acc_k = tl.zeros((128,), dtype=tl.float32)
+                                    acc_v = tl.zeros((128,), dtype=tl.float32)
 
-                                for q_i in range(0, 4):
-                                    pq = tl.where(
-                                        q_i == 0,
-                                        phys0,
-                                        tl.where(q_i == 1, phys1, tl.where(q_i == 2, phys2, phys3)),
-                                    )
-                                    k_t = tl.load(
-                                        k_pages_ptr + pq * sk_b + g * sk_g + p16[:, None] * sk_p + d128[None, :] * sk_d
-                                    ).to(tl.float32)
-                                    v_t = tl.load(
-                                        v_pages_ptr + pq * sv_b + g * sv_g + p16[:, None] * sv_p + d128[None, :] * sv_d
-                                    ).to(tl.float32)
+                                    for q_i in range(0, 4):
+                                        pq = tl.where(
+                                            q_i == 0,
+                                            phys0,
+                                            tl.where(q_i == 1, phys1, tl.where(q_i == 2, phys2, phys3)),
+                                        )
+                                        k_t = tl.load(
+                                            k_pages_ptr + pq * sk_b + g * sk_g + p16[:, None] * sk_p + d128[None, :] * sk_d
+                                        ).to(tl.float32)
+                                        v_t = tl.load(
+                                            v_pages_ptr + pq * sv_b + g * sv_g + p16[:, None] * sv_p + d128[None, :] * sv_d
+                                        ).to(tl.float32)
 
-                                    dma_lg = tl.sum(v_t * w_dma[None, :], axis=1)
-                                    qp = q_i * 16 + p16
-                                    ek = tl.load(e_intra_k_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
-                                    ev = tl.load(e_intra_v_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
+                                        dma_lg = tl.sum(v_t * w_dma[None, :], axis=1)
+                                        qp = q_i * 16 + p16
+                                        ek = tl.load(e_intra_k_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
+                                        ev = tl.load(e_intra_v_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
 
-                                    k_in = k_t + ek
-                                    kr = tl.zeros((16, 128), dtype=tl.float32)
-                                    for c_i in range(0, 4):
-                                        hc = c_i * 32 + h32
-                                        wk1_c = tl.load(wk1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
-                                        kh_c = tl.dot(k_in, wk1_c, input_precision="ieee")
-                                        kh_c = kh_c * tl.sigmoid(kh_c)
-                                        wk2_c = tl.load(wk2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
-                                        kr += tl.dot(kh_c, wk2_c, input_precision="ieee")
+                                        k_in = k_t + ek
+                                        kr = tl.zeros((16, 128), dtype=tl.float32)
+                                        for c_i in range(0, 4):
+                                            hc = c_i * 32 + h32
+                                            wk1_c = tl.load(wk1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
+                                            kh_c = tl.dot(k_in, wk1_c, input_precision="ieee")
+                                            kh_c = kh_c * tl.sigmoid(kh_c)
+                                            wk2_c = tl.load(wk2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
+                                            kr += tl.dot(kh_c, wk2_c, input_precision="ieee")
 
-                                    v_in = v_t + ev
-                                    vr = tl.zeros((16, 128), dtype=tl.float32)
-                                    for c_i in range(0, 4):
-                                        hc = c_i * 32 + h32
-                                        wv1_c = tl.load(wv1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
-                                        vh_c = tl.dot(v_in, wv1_c, input_precision="ieee")
-                                        vh_c = vh_c * tl.sigmoid(vh_c)
-                                        wv2_c = tl.load(wv2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
-                                        vr += tl.dot(vh_c, wv2_c, input_precision="ieee")
+                                        v_in = v_t + ev
+                                        vr = tl.zeros((16, 128), dtype=tl.float32)
+                                        for c_i in range(0, 4):
+                                            hc = c_i * 32 + h32
+                                            wv1_c = tl.load(wv1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
+                                            vh_c = tl.dot(v_in, wv1_c, input_precision="ieee")
+                                            vh_c = vh_c * tl.sigmoid(vh_c)
+                                            wv2_c = tl.load(wv2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
+                                            vr += tl.dot(vh_c, wv2_c, input_precision="ieee")
 
-                                    m_q = tl.max(dma_lg, axis=0)
-                                    m_new = tl.maximum(m_dma, m_q)
-                                    alpha = tl.where(m_dma > -1.0e30, tl.exp(m_dma - m_new), 0.0)
-                                    e_q = tl.exp(dma_lg - m_new)
-                                    sum_dma = sum_dma * alpha + tl.sum(e_q, axis=0)
-                                    acc_k = acc_k * alpha + tl.sum(e_q[:, None] * (k_t + kr), axis=0)
-                                    acc_v = acc_v * alpha + tl.sum(e_q[:, None] * (v_t + vr), axis=0)
-                                    m_dma = m_new
+                                        m_q = tl.max(dma_lg, axis=0)
+                                        m_new = tl.maximum(m_dma, m_q)
+                                        alpha = tl.where(m_dma > -1.0e30, tl.exp(m_dma - m_new), 0.0)
+                                        e_q = tl.exp(dma_lg - m_new)
+                                        sum_dma = sum_dma * alpha + tl.sum(e_q, axis=0)
+                                        acc_k = acc_k * alpha + tl.sum(e_q[:, None] * (k_t + kr), axis=0)
+                                        acc_v = acc_v * alpha + tl.sum(e_q[:, None] * (v_t + vr), axis=0)
+                                        m_dma = m_new
 
-                                inv_s = 1.0 / tl.maximum(sum_dma, 1.0e-12)
-                                kc64 = acc_k * inv_s
-                                vc64 = acc_v * inv_s
+                                    inv_s = 1.0 / tl.maximum(sum_dma, 1.0e-12)
+                                    kc64 = acc_k * inv_s
+                                    vc64 = acc_v * inv_s
 
                                 _store_quant_vec128(
                                     kc64,
@@ -535,61 +573,84 @@ if triton is not None:
                         blk64 = (pos >> 6).to(tl.int64)
                         t_base64 = blk64 * 64
                         p16 = tl.arange(0, 16)
-                        h32 = tl.arange(0, 32)
-                        w_base = g * 128 * 128
-                        w_dma = tl.load(w_dma_ptr + g * 128 + d128)
+                        if BG_V2:
+                            acc_k = tl.zeros((128,), dtype=tl.float32)
+                            acc_v = tl.zeros((128,), dtype=tl.float32)
+                            acc_ek = 0.0
+                            for q_i in range(0, 4):
+                                t_offs = t_base64 + q_i * 16 + p16.to(tl.int64)
+                                k_t = tl.load(
+                                    k_pages_ptr + b * sk_b + g * sk_g + t_offs[:, None] * sk_p + d128[None, :] * sk_d
+                                ).to(tl.float32)
+                                v_t = tl.load(
+                                    v_pages_ptr + b * sv_b + g * sv_g + t_offs[:, None] * sv_p + d128[None, :] * sv_d
+                                ).to(tl.float32)
+                                acc_k += tl.sum(k_t, axis=0)
+                                acc_v += tl.sum(v_t, axis=0)
+                                acc_ek += tl.sum(k_t * k_t)
+                            kc64 = acc_k * (1.0 / 64.0)
+                            vc64 = acc_v * (1.0 / 64.0)
+                            ek64 = acc_ek * (1.0 / 64.0)
+                            tl.store(
+                                blk64_ek_ptr + b * sbek_p + g * sbek_g + blk64 * sbek_u,
+                                ek64,
+                            )
+                        else:
+                            h32 = tl.arange(0, 32)
+                            w_base = g * 128 * 128
+                            w_dma = tl.load(w_dma_ptr + g * 128 + d128)
 
-                        m_dma = -1.0e38
-                        sum_dma = 0.0
-                        acc_k = tl.zeros((128,), dtype=tl.float32)
-                        acc_v = tl.zeros((128,), dtype=tl.float32)
+                            m_dma = -1.0e38
+                            sum_dma = 0.0
+                            acc_k = tl.zeros((128,), dtype=tl.float32)
+                            acc_v = tl.zeros((128,), dtype=tl.float32)
 
-                        for q_i in range(0, 4):
-                            t_offs = t_base64 + q_i * 16 + p16.to(tl.int64)
-                            k_t = tl.load(
-                                k_pages_ptr + b * sk_b + g * sk_g + t_offs[:, None] * sk_p + d128[None, :] * sk_d
-                            ).to(tl.float32)
-                            v_t = tl.load(
-                                v_pages_ptr + b * sv_b + g * sv_g + t_offs[:, None] * sv_p + d128[None, :] * sv_d
-                            ).to(tl.float32)
+                            for q_i in range(0, 4):
+                                t_offs = t_base64 + q_i * 16 + p16.to(tl.int64)
+                                k_t = tl.load(
+                                    k_pages_ptr + b * sk_b + g * sk_g + t_offs[:, None] * sk_p + d128[None, :] * sk_d
+                                ).to(tl.float32)
+                                v_t = tl.load(
+                                    v_pages_ptr + b * sv_b + g * sv_g + t_offs[:, None] * sv_p + d128[None, :] * sv_d
+                                ).to(tl.float32)
 
-                            dma_lg = tl.sum(v_t * w_dma[None, :], axis=1)
-                            qp = q_i * 16 + p16
-                            ek = tl.load(e_intra_k_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
-                            ev = tl.load(e_intra_v_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
+                                dma_lg = tl.sum(v_t * w_dma[None, :], axis=1)
+                                qp = q_i * 16 + p16
+                                ek = tl.load(e_intra_k_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
+                                ev = tl.load(e_intra_v_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
 
-                            k_in = k_t + ek
-                            kr = tl.zeros((16, 128), dtype=tl.float32)
-                            for c_i in range(0, 4):
-                                hc = c_i * 32 + h32
-                                wk1_c = tl.load(wk1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
-                                kh_c = tl.dot(k_in, wk1_c, input_precision="ieee")
-                                kh_c = kh_c * tl.sigmoid(kh_c)
-                                wk2_c = tl.load(wk2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
-                                kr += tl.dot(kh_c, wk2_c, input_precision="ieee")
+                                k_in = k_t + ek
+                                kr = tl.zeros((16, 128), dtype=tl.float32)
+                                for c_i in range(0, 4):
+                                    hc = c_i * 32 + h32
+                                    wk1_c = tl.load(wk1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
+                                    kh_c = tl.dot(k_in, wk1_c, input_precision="ieee")
+                                    kh_c = kh_c * tl.sigmoid(kh_c)
+                                    wk2_c = tl.load(wk2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
+                                    kr += tl.dot(kh_c, wk2_c, input_precision="ieee")
 
-                            v_in = v_t + ev
-                            vr = tl.zeros((16, 128), dtype=tl.float32)
-                            for c_i in range(0, 4):
-                                hc = c_i * 32 + h32
-                                wv1_c = tl.load(wv1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
-                                vh_c = tl.dot(v_in, wv1_c, input_precision="ieee")
-                                vh_c = vh_c * tl.sigmoid(vh_c)
-                                wv2_c = tl.load(wv2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
-                                vr += tl.dot(vh_c, wv2_c, input_precision="ieee")
+                                v_in = v_t + ev
+                                vr = tl.zeros((16, 128), dtype=tl.float32)
+                                for c_i in range(0, 4):
+                                    hc = c_i * 32 + h32
+                                    wv1_c = tl.load(wv1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
+                                    vh_c = tl.dot(v_in, wv1_c, input_precision="ieee")
+                                    vh_c = vh_c * tl.sigmoid(vh_c)
+                                    wv2_c = tl.load(wv2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
+                                    vr += tl.dot(vh_c, wv2_c, input_precision="ieee")
 
-                            m_q = tl.max(dma_lg, axis=0)
-                            m_new = tl.maximum(m_dma, m_q)
-                            alpha = tl.where(m_dma > -1.0e30, tl.exp(m_dma - m_new), 0.0)
-                            e_q = tl.exp(dma_lg - m_new)
-                            sum_dma = sum_dma * alpha + tl.sum(e_q, axis=0)
-                            acc_k = acc_k * alpha + tl.sum(e_q[:, None] * (k_t + kr), axis=0)
-                            acc_v = acc_v * alpha + tl.sum(e_q[:, None] * (v_t + vr), axis=0)
-                            m_dma = m_new
+                                m_q = tl.max(dma_lg, axis=0)
+                                m_new = tl.maximum(m_dma, m_q)
+                                alpha = tl.where(m_dma > -1.0e30, tl.exp(m_dma - m_new), 0.0)
+                                e_q = tl.exp(dma_lg - m_new)
+                                sum_dma = sum_dma * alpha + tl.sum(e_q, axis=0)
+                                acc_k = acc_k * alpha + tl.sum(e_q[:, None] * (k_t + kr), axis=0)
+                                acc_v = acc_v * alpha + tl.sum(e_q[:, None] * (v_t + vr), axis=0)
+                                m_dma = m_new
 
-                        inv_s = 1.0 / tl.maximum(sum_dma, 1.0e-12)
-                        kc64 = acc_k * inv_s
-                        vc64 = acc_v * inv_s
+                            inv_s = 1.0 / tl.maximum(sum_dma, 1.0e-12)
+                            kc64 = acc_k * inv_s
+                            vc64 = acc_v * inv_s
 
                         _store_quant_vec128(
                             kc64,
@@ -677,32 +738,46 @@ if triton is not None:
             tail_p = tl.minimum(tl.maximum(0, num_pages - sink_p), tail_tok // 16)
 
             if ENABLE_CMP:
-                avail = tl.maximum(0, b_eff - anc_tok)
-                if avail <= 0:
-                    cmp_cap = 0
-                elif b_eff <= 1024:
-                    raw_c = tl.minimum(64, tl.maximum(16, avail // 4)) if (avail >= 16) else avail
-                    cmp_cap = tl.minimum(raw_c, avail)
-                elif b_eff <= 2048:
-                    cmp_cap = tl.minimum(128, avail)
-                elif b_eff <= 4096:
-                    cmp_cap = tl.minimum(512, avail)
-                else:
-                    cmp_cap = tl.minimum(1024, avail)
-
-                base_blk64 = (s_len + 63) // 64
-                cmp_max = tl.minimum(base_blk64, cmp_cap)
-                if cmp_max <= 0:
-                    dyadic_m = 0
-                    cmp_total_blocks = 0
-                else:
+                if BG_V2:
+                    # BG v2: zero exact-page cannibalization + additive +r_bg extra summary slots!
+                    bg_max = tl.maximum(
+                        BG_MIN_BLOCKS,
+                        tl.floor(b_eff.to(tl.float32) * BG_BUDGET_RATIO + 0.5).to(tl.int32),
+                    )
                     dyadic_m = 0
                     for _ in tl.static_range(12):
-                        if ((64 << dyadic_m) * cmp_max) < s_len:
+                        if ((64 << dyadic_m) * bg_max) < s_len:
                             dyadic_m += 1
                     cmp_blk_sz = 64 << dyadic_m
                     cmp_total_blocks = (s_len + cmp_blk_sz - 1) // cmp_blk_sz
-                slc_dyn_p = tl.maximum(0, b_eff - anc_tok - cmp_total_blocks) // 16
+                    slc_dyn_p = tl.maximum(0, b_eff - anc_tok) // 16
+                else:
+                    avail = tl.maximum(0, b_eff - anc_tok)
+                    if avail <= 0:
+                        cmp_cap = 0
+                    elif b_eff <= 1024:
+                        raw_c = tl.minimum(64, tl.maximum(16, avail // 4)) if (avail >= 16) else avail
+                        cmp_cap = tl.minimum(raw_c, avail)
+                    elif b_eff <= 2048:
+                        cmp_cap = tl.minimum(128, avail)
+                    elif b_eff <= 4096:
+                        cmp_cap = tl.minimum(512, avail)
+                    else:
+                        cmp_cap = tl.minimum(1024, avail)
+
+                    base_blk64 = (s_len + 63) // 64
+                    cmp_max = tl.minimum(base_blk64, cmp_cap)
+                    if cmp_max <= 0:
+                        dyadic_m = 0
+                        cmp_total_blocks = 0
+                    else:
+                        dyadic_m = 0
+                        for _ in tl.static_range(12):
+                            if ((64 << dyadic_m) * cmp_max) < s_len:
+                                dyadic_m += 1
+                        cmp_blk_sz = 64 << dyadic_m
+                        cmp_total_blocks = (s_len + cmp_blk_sz - 1) // cmp_blk_sz
+                    slc_dyn_p = tl.maximum(0, b_eff - anc_tok - cmp_total_blocks) // 16
             else:
                 dyadic_m = 0
                 cmp_total_blocks = 0
@@ -1219,6 +1294,7 @@ if triton is not None:
         sel_stride_g,
         part_o_ptr,
         part_lse_ptr,
+        part_max_ptr,
         sel_blk64_cnt_ptr,
         blk64_k_data_ptr,
         sbkd_0,
@@ -1240,6 +1316,10 @@ if triton is not None:
         sbvs_1,
         sbvs_2,
         sbvs_d,
+        blk64_ek_ptr,
+        sbek_0,
+        sbek_1,
+        sbek_2,
         alpha_cmp_ptr,
         cmp_part_o_ptr,
         cmp_part_lse_ptr,
@@ -1249,11 +1329,16 @@ if triton is not None:
         CMP_SPLITS: tl.constexpr,
         IS_PAGED: tl.constexpr,
         ENABLE_CMP: tl.constexpr,
+        BG_V2: tl.constexpr,
+        WRITE_PART_MAX: tl.constexpr,
         IS_ONLINE_LSE: tl.constexpr,
         CACHE_MODE: tl.constexpr,
         SM_SCALE: tl.constexpr,
         SM_SCALE_LOG2: tl.constexpr,
         LN2: tl.constexpr,
+        INV_D2: tl.constexpr,
+        VAR_SCALE: tl.constexpr,
+        USE_REM_CAP: tl.constexpr,
     ):
         """Super-grid Split-K running zero-gather 4-page-packed `slc` & quantized dyadic `cmp` in parallel."""
         b = tl.program_id(0)
@@ -1282,6 +1367,8 @@ if triton is not None:
 
             if (s_len <= 0) or (k_active <= 0):
                 tl.store(part_lse_ptr + lse_out_base, float("-inf"))
+                if WRITE_PART_MAX:
+                    tl.store(part_max_ptr + lse_out_base, float("-inf"))
                 return
 
             pages_per_split = (k_active + NUM_SPLITS - 1) // NUM_SPLITS
@@ -1289,6 +1376,8 @@ if triton is not None:
             r1 = tl.minimum(r0 + pages_per_split, k_active)
             if r0 >= r1:
                 tl.store(part_lse_ptr + lse_out_base, float("-inf"))
+                if WRITE_PART_MAX:
+                    tl.store(part_max_ptr + lse_out_base, float("-inf"))
                 return
 
             q_bf16 = tl.load(
@@ -1382,6 +1471,9 @@ if triton is not None:
 
             tl.store(part_lse_ptr + lse_out_base, lse_part)
             tl.store(part_o_ptr + o_out_base, o_part)
+            if WRITE_PART_MAX:
+                max_part = tl.where(has_val, m_i * LN2, float("-inf"))
+                tl.store(part_max_ptr + lse_out_base, max_part)
             return
 
         # ----------------------------------------------------------------------
@@ -1409,7 +1501,7 @@ if triton is not None:
             tl.store(cmp_part_nrem_ptr + nrem_out_idx, 0.0)
             return
 
-        if IS_ONLINE_LSE:
+        if IS_ONLINE_LSE and (not BG_V2):
             alpha_h = tl.load(alpha_cmp_ptr + hq_offs).to(tl.float32)
         else:
             alpha_h = tl.full((16,), 1.0, dtype=tl.float32)
@@ -1425,6 +1517,11 @@ if triton is not None:
             q_bf16 = tl.load(
                 q_ptr + b * sq_b + hq_offs[:, None] * sq_h + d128[None, :] * sq_d
             ).to(tl.bfloat16)
+            if BG_V2:
+                q_f32_row = q_bf16.to(tl.float32)
+                q_norm_sq_d2 = tl.sum(q_f32_row * q_f32_row, axis=1) * INV_D2
+            else:
+                q_norm_sq_d2 = tl.zeros((16,), dtype=tl.float32)
             acc_c = tl.zeros((16, 128), dtype=tl.float32)
 
             for sup_base in range(s0, s1, 16):
@@ -1447,6 +1544,7 @@ if triton is not None:
 
                     k_sup = tl.zeros((16, 128), dtype=tl.float32)
                     v_sup = tl.zeros((16, 128), dtype=tl.float32)
+                    ek_sum = tl.zeros((16,), dtype=tl.float32)
                     for c in range(0, grp_m):
                         b64 = sup_ids * grp_m + c
                         m_b = has_any_rem & (b64 < n_full_blk64)
@@ -1459,12 +1557,14 @@ if triton is not None:
                             kb_s = idx0 * sbks_0 + g * sbks_1
                             vb_d = idx0 * sbvd_0 + g * sbvd_1
                             vb_s = idx0 * sbvs_0 + g * sbvs_1
+                            ek_b = idx0 * sbek_0 + g * sbek_1
                         else:
                             b64_i64 = b64.to(tl.int64)
                             kb_d = b * sbkd_0 + g * sbkd_1 + b64_i64 * sbkd_2
                             kb_s = b * sbks_0 + g * sbks_1 + b64_i64 * sbks_2
                             vb_d = b * sbvd_0 + g * sbvd_1 + b64_i64 * sbvd_2
                             vb_s = b * sbvs_0 + g * sbvs_1 + b64_i64 * sbvs_2
+                            ek_b = b * sbek_0 + g * sbek_1 + b64_i64 * sbek_2
 
                         kv_raw = tl.load(
                             blk64_k_data_ptr + kb_d[:, None] + d128[None, :] * sbkd_d,
@@ -1481,20 +1581,40 @@ if triton is not None:
                             vs = tl.load(blk64_v_scale_ptr + vb_s, mask=m_b, other=0.0).to(tl.float32)
                             kv_raw = kv_raw * ks[:, None]
                             vv_raw = vv_raw * vs[:, None]
+                        if BG_V2:
+                            ek_sum += tl.load(blk64_ek_ptr + ek_b, mask=m_b, other=0.0).to(tl.float32)
                         k_sup += kv_raw
                         v_sup += vv_raw
 
                     inv_nb = tl.where(has_any_rem, 1.0 / tl.maximum(valid_sub_cnt, 1.0), 0.0)
-                    k_sup_bf16 = (k_sup * inv_nb[:, None]).to(tl.bfloat16)
+                    k_mean_f = k_sup * inv_nb[:, None]
+                    k_sup_bf16 = k_mean_f.to(tl.bfloat16)
                     v_sup_bf16 = (v_sup * inv_nb[:, None]).to(tl.bfloat16)
 
                     raw_dots = tl.dot(q_bf16, tl.trans(k_sup_bf16)).to(tl.float32) * SM_SCALE
                     log_nrem = tl.log(tl.maximum(n_rem_f, 1.0))
-                    sc = tl.where(
-                        has_any_rem[None, :],
-                        alpha_h[:, None] * raw_dots + log_nrem[None, :],
-                        float("-inf"),
-                    )
+                    if BG_V2:
+                        ek_sup = ek_sum * inv_nb
+                        k_norm_sq = tl.sum(k_mean_f * k_mean_f, axis=1)
+                        k_var_tr = tl.maximum(0.0, ek_sup - k_norm_sq)
+                        var_term = VAR_SCALE * q_norm_sq_d2[:, None] * k_var_tr[None, :]
+                        log_n_row = log_nrem[None, :]
+                        if USE_REM_CAP:
+                            two_log_n = 2.0 * log_n_row
+                            log_part = tl.where(
+                                var_term <= two_log_n,
+                                log_n_row + 0.5 * var_term,
+                                tl.sqrt(tl.maximum(0.0, two_log_n * var_term)),
+                            )
+                        else:
+                            log_part = log_n_row + 0.5 * var_term
+                        sc = tl.where(has_any_rem[None, :], raw_dots + log_part, float("-inf"))
+                    else:
+                        sc = tl.where(
+                            has_any_rem[None, :],
+                            alpha_h[:, None] * raw_dots + log_nrem[None, :],
+                            float("-inf"),
+                        )
 
                     m_ij = tl.max(sc, axis=1)
                     m_new = tl.maximum(m_c, m_ij)
@@ -1534,6 +1654,12 @@ if triton is not None:
             q_hi = tl.load(
                 q_ptr + b * sq_b + hq_offs[:, None] * sq_h + d_hi[None, :] * sq_d
             ).to(tl.bfloat16)
+            if BG_V2:
+                q_lo_f = q_lo.to(tl.float32)
+                q_hi_f = q_hi.to(tl.float32)
+                q_norm_sq_d2 = (tl.sum(q_lo_f * q_lo_f, axis=1) + tl.sum(q_hi_f * q_hi_f, axis=1)) * INV_D2
+            else:
+                q_norm_sq_d2 = tl.zeros((16,), dtype=tl.float32)
             acc_lo = tl.zeros((16, 64), dtype=tl.float32)
             acc_hi = tl.zeros((16, 64), dtype=tl.float32)
 
@@ -1559,6 +1685,7 @@ if triton is not None:
                     k_hi_s = tl.zeros((16, 64), dtype=tl.float32)
                     v_lo_s = tl.zeros((16, 64), dtype=tl.float32)
                     v_hi_s = tl.zeros((16, 64), dtype=tl.float32)
+                    ek_sum = tl.zeros((16,), dtype=tl.float32)
 
                     for c in range(0, grp_m):
                         b64 = sup_ids * grp_m + c
@@ -1572,12 +1699,14 @@ if triton is not None:
                             kb_s = idx0 * sbks_0 + g * sbks_1
                             vb_d = idx0 * sbvd_0 + g * sbvd_1
                             vb_s = idx0 * sbvs_0 + g * sbvs_1
+                            ek_b = idx0 * sbek_0 + g * sbek_1
                         else:
                             b64_i64 = b64.to(tl.int64)
                             kb_d = b * sbkd_0 + g * sbkd_1 + b64_i64 * sbkd_2
                             kb_s = b * sbks_0 + g * sbks_1 + b64_i64 * sbks_2
                             vb_d = b * sbvd_0 + g * sbvd_1 + b64_i64 * sbvd_2
                             vb_s = b * sbvs_0 + g * sbvs_1 + b64_i64 * sbvs_2
+                            ek_b = b * sbek_0 + g * sbek_1 + b64_i64 * sbek_2
 
                         kp = tl.load(
                             blk64_k_data_ptr + kb_d[:, None] + j64[None, :] * sbkd_d,
@@ -1599,6 +1728,8 @@ if triton is not None:
                             mask=m2d,
                             other=0.0,
                         ).to(tl.float32)
+                        if BG_V2:
+                            ek_sum += tl.load(blk64_ek_ptr + ek_b, mask=m_b, other=0.0).to(tl.float32)
 
                         if CACHE_MODE == 2:
                             kp_u = kp.to(tl.uint32)
@@ -1614,8 +1745,10 @@ if triton is not None:
                             v_hi_s += ((vp >> 4).to(tl.float32) - 8.0) * vs
 
                     inv_nb = tl.where(has_any_rem, 1.0 / tl.maximum(valid_sub_cnt, 1.0), 0.0)
-                    k_lo_b = (k_lo_s * inv_nb[:, None]).to(tl.bfloat16)
-                    k_hi_b = (k_hi_s * inv_nb[:, None]).to(tl.bfloat16)
+                    k_lo_m = k_lo_s * inv_nb[:, None]
+                    k_hi_m = k_hi_s * inv_nb[:, None]
+                    k_lo_b = k_lo_m.to(tl.bfloat16)
+                    k_hi_b = k_hi_m.to(tl.bfloat16)
                     v_lo_b = (v_lo_s * inv_nb[:, None]).to(tl.bfloat16)
                     v_hi_b = (v_hi_s * inv_nb[:, None]).to(tl.bfloat16)
 
@@ -1624,11 +1757,28 @@ if triton is not None:
                         + tl.dot(q_hi, tl.trans(k_hi_b)).to(tl.float32)
                     ) * SM_SCALE
                     log_nrem = tl.log(tl.maximum(n_rem_f, 1.0))
-                    sc = tl.where(
-                        has_any_rem[None, :],
-                        alpha_h[:, None] * raw_dots + log_nrem[None, :],
-                        float("-inf"),
-                    )
+                    if BG_V2:
+                        ek_sup = ek_sum * inv_nb
+                        k_norm_sq = tl.sum(k_lo_m * k_lo_m, axis=1) + tl.sum(k_hi_m * k_hi_m, axis=1)
+                        k_var_tr = tl.maximum(0.0, ek_sup - k_norm_sq)
+                        var_term = VAR_SCALE * q_norm_sq_d2[:, None] * k_var_tr[None, :]
+                        log_n_row = log_nrem[None, :]
+                        if USE_REM_CAP:
+                            two_log_n = 2.0 * log_n_row
+                            log_part = tl.where(
+                                var_term <= two_log_n,
+                                log_n_row + 0.5 * var_term,
+                                tl.sqrt(tl.maximum(0.0, two_log_n * var_term)),
+                            )
+                        else:
+                            log_part = log_n_row + 0.5 * var_term
+                        sc = tl.where(has_any_rem[None, :], raw_dots + log_part, float("-inf"))
+                    else:
+                        sc = tl.where(
+                            has_any_rem[None, :],
+                            alpha_h[:, None] * raw_dots + log_nrem[None, :],
+                            float("-inf"),
+                        )
 
                     m_ij = tl.max(sc, axis=1)
                     m_new = tl.maximum(m_c, m_ij)
@@ -1671,6 +1821,7 @@ if triton is not None:
         sg_d,
         part_o_ptr,
         part_lse_ptr,
+        part_max_ptr,
         cmp_part_o_ptr,
         cmp_part_lse_ptr,
         cmp_part_nrem_ptr,
@@ -1692,10 +1843,15 @@ if triton is not None:
         NUM_SPLITS: tl.constexpr,
         CMP_SPLITS: tl.constexpr,
         ENABLE_CMP: tl.constexpr,
+        BG_V2: tl.constexpr,
         IS_ONLINE_LSE: tl.constexpr,
         WRITE_LSE: tl.constexpr,
+        TAU_SHARP: tl.constexpr,
+        INV_MARGIN_SHARP: tl.constexpr,
+        USE_HORIZON_CAP: tl.constexpr,
+        MERGE_BIAS: tl.constexpr,
     ):
-        """Per-Q-head `(B, 32)` Split-K `slc` combine + optional Online-LSE `cmp` merge."""
+        """Per-Q-head `(B, 32)` Split-K `slc` combine + optional Online-LSE (`v1` or `v2`) merge."""
         b = tl.program_id(0)
         hq = tl.program_id(1)
         g = hq >> 4
@@ -1741,6 +1897,17 @@ if triton is not None:
             tl.store(out_ptrs, u_slc.to(tl.bfloat16))
             return
 
+        if BG_V2:
+            max_s = tl.load(part_max_ptr + lse_base + s_offs * 16)
+            max_slc = tl.max(max_s, axis=0)
+            p_max = tl.exp(tl.minimum(max_slc - lse_slc, 0.0))
+            g_ent = tl.minimum(tl.maximum((TAU_SHARP - p_max) * INV_MARGIN_SHARP, 0.0), 1.0)
+            if g_ent <= 0.0:
+                tl.store(out_ptrs, u_slc.to(tl.bfloat16))
+                return
+        else:
+            g_ent = 1.0
+
         c_offs = tl.arange(0, CMP_SPLITS)
         clse_base = (b * 2 + g) * CMP_SPLITS * 16 + h
         clse_s = tl.load(cmp_part_lse_ptr + clse_base + c_offs * 16)
@@ -1764,6 +1931,19 @@ if triton is not None:
         ).to(tl.float32)
         inv_cl = tl.where(has_rem, 1.0 / tl.where(has_rem, cl_tot, 1.0), 0.0)
         u_cmp = tl.sum(cw_s[:, None] * co_mat, axis=0) * inv_cl
+
+        if BG_V2:
+            if USE_HORIZON_CAP:
+                slc_cap = tl.load(plan_buf_ptr + p_base + 6).to(tl.float32)
+                scale_rem = tl.minimum(1.0, slc_cap / tl.maximum(1.0, total_n_rem))
+                log_scale_rem = tl.log(tl.maximum(scale_rem, 1.0e-12))
+            else:
+                log_scale_rem = 0.0
+            merge_logit = lse_cmp + log_scale_rem + MERGE_BIAS - lse_slc
+            lam_bg = tl.where(has_rem, g_ent * tl.sigmoid(merge_logit), 0.0)
+            u_fused = tl.where(lam_bg > 0.0, (1.0 - lam_bg) * u_slc + lam_bg * u_cmp, u_slc)
+            tl.store(out_ptrs, u_fused.to(tl.bfloat16))
+            return
 
         q_f = tl.load(q_ptr + b * sq_b + hq * sq_h + d128 * sq_d).to(tl.float32)
         g_f = tl.load(g_ptr + b * sg_b + hq * sg_h + d128 * sg_d).to(tl.float32)
@@ -2245,6 +2425,115 @@ if triton is not None:
                     vec = tl.load(k_bg_ptr + src_t * skr_t + d128 * skr_d).to(tl.float32)
                     tl.store(tb_bg_ptr + (r_i + zero64) * stb_u + d128 * stb_d, vec)
 
+    @triton.jit
+    def _triton_update_paged_bg_v2_blk64_kernel(
+        k_pages_ptr,
+        v_pages_ptr,
+        sk_b,
+        sk_g,
+        sk_p,
+        sk_d,
+        sv_b,
+        sv_g,
+        sv_p,
+        sv_d,
+        bt_ptr,
+        bt_stride,
+        seq_lens_ptr,
+        blk64_k_data_ptr,
+        sbkd_p,
+        sbkd_g,
+        sbkd_d,
+        blk64_k_scale_ptr,
+        sbks_p,
+        sbks_g,
+        sbks_d,
+        blk64_v_data_ptr,
+        sbvd_p,
+        sbvd_g,
+        sbvd_d,
+        blk64_v_scale_ptr,
+        sbvs_p,
+        sbvs_g,
+        sbvs_d,
+        blk64_ek_ptr,
+        sbek_p,
+        sbek_g,
+        blk64_tag_ptr,
+        CACHE_MODE: tl.constexpr,
+    ):
+        """Zero-host-sync incremental paged 64-token `(k_bar64, v_bar64, e_k64)` updater."""
+        req_i = tl.program_id(0)
+        b64 = tl.program_id(1)
+
+        s_len = tl.load(seq_lens_ptr + req_i).to(tl.int32)
+        if (b64 + 1) * 64 > s_len:
+            return
+
+        bt_row = bt_ptr + req_i * bt_stride + b64 * 4
+        p0 = tl.load(bt_row + 0).to(tl.int32)
+        p1 = tl.load(bt_row + 1).to(tl.int32)
+        p2 = tl.load(bt_row + 2).to(tl.int32)
+        p3 = tl.load(bt_row + 3).to(tl.int32)
+        phys3 = p3.to(tl.int64)
+
+        t0 = tl.load(blk64_tag_ptr + phys3 * 3 + 0).to(tl.int32)
+        t1 = tl.load(blk64_tag_ptr + phys3 * 3 + 1).to(tl.int32)
+        t2 = tl.load(blk64_tag_ptr + phys3 * 3 + 2).to(tl.int32)
+        if (t0 == p0) & (t1 == p1) & (t2 == p2):
+            return
+
+        phys0 = p0.to(tl.int64)
+        phys1 = p1.to(tl.int64)
+        phys2 = p2.to(tl.int64)
+        p16 = tl.arange(0, 16)
+        d128 = tl.arange(0, 128)
+
+        for g in tl.static_range(0, 2):
+            acc_k = tl.zeros((128,), dtype=tl.float32)
+            acc_v = tl.zeros((128,), dtype=tl.float32)
+            acc_ek = 0.0
+            for q_i in range(0, 4):
+                pq = tl.where(
+                    q_i == 0,
+                    phys0,
+                    tl.where(q_i == 1, phys1, tl.where(q_i == 2, phys2, phys3)),
+                )
+                k_t = tl.load(
+                    k_pages_ptr + pq * sk_b + g * sk_g + p16[:, None] * sk_p + d128[None, :] * sk_d
+                ).to(tl.float32)
+                v_t = tl.load(
+                    v_pages_ptr + pq * sv_b + g * sv_g + p16[:, None] * sv_p + d128[None, :] * sv_d
+                ).to(tl.float32)
+                acc_k += tl.sum(k_t, axis=0)
+                acc_v += tl.sum(v_t, axis=0)
+                acc_ek += tl.sum(k_t * k_t)
+
+            kc64 = acc_k * (1.0 / 64.0)
+            vc64 = acc_v * (1.0 / 64.0)
+            ek64 = acc_ek * (1.0 / 64.0)
+            _store_quant_vec128(
+                kc64,
+                blk64_k_data_ptr + phys3 * sbkd_p + g * sbkd_g,
+                sbkd_d,
+                blk64_k_scale_ptr + phys3 * sbks_p + g * sbks_g,
+                sbks_d,
+                CACHE_MODE,
+            )
+            _store_quant_vec128(
+                vc64,
+                blk64_v_data_ptr + phys3 * sbvd_p + g * sbvd_g,
+                sbvd_d,
+                blk64_v_scale_ptr + phys3 * sbvs_p + g * sbvs_g,
+                sbvs_d,
+                CACHE_MODE,
+            )
+            tl.store(blk64_ek_ptr + phys3 * sbek_p + g * sbek_g, ek64)
+
+        tl.store(blk64_tag_ptr + phys3 * 3 + 0, p0)
+        tl.store(blk64_tag_ptr + phys3 * 3 + 1, p1)
+        tl.store(blk64_tag_ptr + phys3 * 3 + 2, p2)
+
 
 # ==============================================================================
 # Helper Wrappers for PyTorch & vLLM Serving Integration
@@ -2289,6 +2578,78 @@ def _quant_tensor_ptrs_and_strides(
         raise ValueError(f"Unexpected QuantizedSummaryTensor.scales shape {tuple(s.shape)}")
     del is_paged
     return d, sd0, sd1, sd2, sdd, s, ss0, ss1, ss2, ssd
+
+
+@torch.no_grad()
+def update_paged_bg_v2_blk64_triton(
+    *,
+    k_pages: torch.Tensor,
+    v_pages: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    blk64_k_cmp: QuantizedSummaryTensor,
+    blk64_v_cmp: QuantizedSummaryTensor,
+    blk64_ek: torch.Tensor,
+    blk64_tag: torch.Tensor,
+    max_seq_len: int | None = None,
+) -> None:
+    """Zero-host-sync incremental paged 64-token `(k_bar64, v_bar64, e_k64)` updater for `vLLM`."""
+    num_reqs = min(int(block_table.shape[0]), int(seq_lens.shape[0]))
+    max_bt_pages = int(block_table.shape[1])
+    max_blk64_grid = max_bt_pages // 4
+    if max_seq_len is not None:
+        max_blk64_grid = min(max_blk64_grid, int(max_seq_len) // 64)
+    if num_reqs <= 0 or max_blk64_grid <= 0:
+        return
+
+    assert triton is not None and k_pages.is_cuda
+    cache_mode_id = _CACHE_MODE_TO_ID[normalize_summary_kv_mode(blk64_k_cmp.mode)]
+    dummy_s = blk64_ek.view(-1)[:1]
+    bk_d, sbkd0, sbkd1, _sbkd2, sbkdd, bk_s, sbks0, sbks1, _sbks2, sbksd = (
+        _quant_tensor_ptrs_and_strides(blk64_k_cmp, blk64_k_cmp.data, dummy_s, is_paged=True)
+    )
+    bv_d, sbvd0, sbvd1, _sbvd2, sbvdd, bv_s, sbvs0, sbvs1, _sbvs2, sbvsd = (
+        _quant_tensor_ptrs_and_strides(blk64_v_cmp, blk64_v_cmp.data, dummy_s, is_paged=True)
+    )
+
+    _triton_update_paged_bg_v2_blk64_kernel[(num_reqs, max_blk64_grid)](
+        k_pages,
+        v_pages,
+        k_pages.stride(0),
+        k_pages.stride(1),
+        k_pages.stride(2),
+        k_pages.stride(3),
+        v_pages.stride(0),
+        v_pages.stride(1),
+        v_pages.stride(2),
+        v_pages.stride(3),
+        block_table,
+        block_table.stride(0),
+        seq_lens,
+        bk_d,
+        sbkd0,
+        sbkd1,
+        sbkdd,
+        bk_s,
+        sbks0,
+        sbks1,
+        sbksd,
+        bv_d,
+        sbvd0,
+        sbvd1,
+        sbvdd,
+        bv_s,
+        sbvs0,
+        sbvs1,
+        sbvsd,
+        blk64_ek,
+        blk64_ek.stride(0),
+        blk64_ek.stride(1),
+        blk64_tag,
+        CACHE_MODE=cache_mode_id,
+        num_warps=4,
+        num_stages=1,
+    )
 
 
 @torch.no_grad()
@@ -2766,6 +3127,7 @@ def run_triton_p16_splitk_decode(
         sel_i32.stride(1),
         sc.part_o,
         sc.part_lse,
+        sc.dummy_f32,
         sc.dummy_i32,
         sc.dummy_u8,
         0,
@@ -2788,6 +3150,10 @@ def run_triton_p16_splitk_decode(
         0,
         0,
         sc.dummy_f32,
+        0,
+        0,
+        0,
+        sc.dummy_f32,
         sc.dummy_f16,
         sc.dummy_f32,
         sc.dummy_f32,
@@ -2796,11 +3162,16 @@ def run_triton_p16_splitk_decode(
         CMP_SPLITS=sc.cmp_splits,
         IS_PAGED=is_paged,
         ENABLE_CMP=False,
+        BG_V2=False,
+        WRITE_PART_MAX=False,
         IS_ONLINE_LSE=True,
         CACHE_MODE=0,
         SM_SCALE=_SM_SCALE,
         SM_SCALE_LOG2=_SM_SCALE_LOG2,
         LN2=_LN2,
+        INV_D2=1.0 / (128.0 * 128.0),
+        VAR_SCALE=1.0,
+        USE_REM_CAP=True,
         num_warps=4,
         num_stages=2,
     )
@@ -2816,6 +3187,7 @@ def run_triton_p16_splitk_decode(
         query.stride(2),
         sc.part_o,
         sc.part_lse,
+        sc.dummy_f32,
         sc.dummy_f16,
         sc.dummy_f32,
         sc.dummy_f32,
@@ -2837,8 +3209,13 @@ def run_triton_p16_splitk_decode(
         NUM_SPLITS=sc.num_splits,
         CMP_SPLITS=sc.cmp_splits,
         ENABLE_CMP=False,
+        BG_V2=False,
         IS_ONLINE_LSE=True,
         WRITE_LSE=True,
+        TAU_SHARP=0.25,
+        INV_MARGIN_SHARP=1.0 / 0.15,
+        USE_HORIZON_CAP=True,
+        MERGE_BIAS=0.0,
         num_warps=4,
     )
     return u_out.to(query.dtype), lse_out
@@ -2866,21 +3243,26 @@ def run_triton_cudagraph_sparse_decode_v3(
     frac_min_budget: int,
     frac_hard_cap: int,
     enable_cmp: bool = False,
+    bg_version: str = "v1",
+    bg_budget_ratio: float = 0.125,
     norm_eps: float = 1e-5,
     blk64_k_cmp: QuantizedSummaryTensor | None = None,
     blk64_v_cmp: QuantizedSummaryTensor | None = None,
+    blk64_ek: torch.Tensor | None = None,
     blk64_tag: torch.Tensor | None = None,
     cmp_pack: dict[str, Any] | None = None,
+    bg_v2_config: Any = None,
     scratch: StaticNoPEDecodeScratch | None = None,
     is_paged: bool = True,
     output_lse: torch.Tensor | None = None,
 ) -> None:
     """Zero-host-sync static-shape 5-kernel Triton `NoPE-Indexer` decode for `vLLM FULL CUDAGraphs`.
 
-    Supports BOTH ``enable_cmp=True`` (`BG ON`, Online-LSE Background Summary) and
-    ``enable_cmp=False`` (`BG OFF`, pure `slc`) across ALL 4 cache formats
-    (`nvfp4 | q4_0 | fp8_e4m3 | bfloat16`), and BOTH vLLM paged (`is_paged=True`) and
-    contiguous (`is_paged=False`) KV caches with ZERO `.item()` / `.cpu()` / `.tolist()` syncs!
+    Supports BOTH ``enable_cmp=True`` (`BG ON`, `bg_version='v2'` additive `+r_bg` entropy-gated
+    fusion OR legacy `bg_version='v1'` Online-LSE fusion) and ``enable_cmp=False`` (`BG OFF`,
+    pure `slc`) across ALL 4 cache formats (`nvfp4 | q4_0 | fp8_e4m3 | bfloat16`), and BOTH
+    vLLM paged (`is_paged=True`) and contiguous (`is_paged=False`) KV caches with ZERO
+    `.item()` / `.cpu()` / `.tolist()` syncs!
     """
     bsz, num_qo_heads, head_dim = query.shape
     if bsz <= 0:
@@ -2906,12 +3288,25 @@ def run_triton_cudagraph_sparse_decode_v3(
         max_b_static = max_bt_pages * 16
     k_topk_max = max(1, min((max_b_static + 15) // 16, max_bt_pages))
 
-    use_cmp = bool(
-        enable_cmp
-        and blk64_k_cmp is not None
-        and blk64_v_cmp is not None
-        and cmp_pack is not None
-    )
+    is_bg_v2 = str(bg_version).strip().lower() in ("v2", "2", "additive", "experimental_v2")
+    eff_bg_ratio = float(bg_budget_ratio)
+    if is_bg_v2:
+        use_cmp = bool(
+            enable_cmp
+            and eff_bg_ratio > 0.0
+            and blk64_k_cmp is not None
+            and blk64_v_cmp is not None
+            and blk64_ek is not None
+        )
+    else:
+        use_cmp = bool(
+            enable_cmp
+            and blk64_k_cmp is not None
+            and blk64_v_cmp is not None
+            and cmp_pack is not None
+        )
+    use_bg_v2 = bool(use_cmp and is_bg_v2)
+
     sc = (
         scratch
         if (scratch is not None and scratch.fits(bsz, max_bt_pages, k_topk_max, use_cmp))
@@ -2960,6 +3355,16 @@ def run_triton_cudagraph_sparse_decode_v3(
         blk64_v_cmp if use_cmp else None, dummy_data, dummy_scale, is_paged=is_paged
     )
 
+    if use_bg_v2 and blk64_ek is not None:
+        ek_buf_arg = blk64_ek
+        if blk64_ek.ndim == 2:
+            sbek0, sbek1, sbek2 = blk64_ek.stride(0), blk64_ek.stride(1), 0
+        else:
+            sbek0, sbek1, sbek2 = blk64_ek.stride(0), blk64_ek.stride(1), blk64_ek.stride(2)
+    else:
+        ek_buf_arg = sc.dummy_f32
+        sbek0, sbek1, sbek2 = 0, 0, 0
+
     k_raw_arg = k_idx_raw if (has_slot_map and k_idx_raw is not None) else sc.dummy_bf16
     ski_b, ski_g, ski_d = (
         (k_raw_arg.stride(0), k_raw_arg.stride(1), k_raw_arg.stride(2)) if has_slot_map else (0, 0, 0)
@@ -2971,7 +3376,7 @@ def run_triton_cudagraph_sparse_decode_v3(
     kn_arg = k_norm_weight if (has_slot_map and k_norm_weight is not None) else sc.dummy_f32
     tag_arg = blk64_tag if (use_cmp and blk64_tag is not None) else sc.dummy_i32
 
-    if use_cmp:
+    if use_cmp and (not use_bg_v2):
         assert cmp_pack is not None
         ek_ptr = cmp_pack["e_intra_k"]
         ev_ptr = cmp_pack["e_intra_v"]
@@ -2982,6 +3387,16 @@ def run_triton_cudagraph_sparse_decode_v3(
         wv2_ptr = cmp_pack["wv2_t"]
     else:
         ek_ptr = ev_ptr = wd_ptr = wk1_ptr = wk2_ptr = wv1_ptr = wv2_ptr = sc.dummy_f32
+
+    bg_min_blocks = int(getattr(bg_v2_config, "min_bg_blocks", 16)) if bg_v2_config is not None else 16
+    tau_sharp = float(getattr(bg_v2_config, "tau_sharp", 0.25)) if bg_v2_config is not None else 0.25
+    margin_sharp = float(getattr(bg_v2_config, "margin_sharp", 0.15)) if bg_v2_config is not None else 0.15
+    var_scale = float(getattr(bg_v2_config, "variance_scale", 1.0)) if bg_v2_config is not None else 1.0
+    use_rem_cap = bool(getattr(bg_v2_config, "use_rem_cap", True)) if bg_v2_config is not None else True
+    use_hor_cap = (
+        bool(getattr(bg_v2_config, "use_horizon_rem_cap", True)) if bg_v2_config is not None else True
+    )
+    merge_bias = float(getattr(bg_v2_config, "merge_logit_bias", 0.0)) if bg_v2_config is not None else 0.0
 
     # 1. Fused O(1) sub-block4 + block64 cmp update & exact GPU budget plan:
     _triton_nope_decode_update_and_plan_kernel[(bsz, 2)](
@@ -3034,6 +3449,10 @@ def run_triton_cudagraph_sparse_decode_v3(
         sbvs1,
         sbvs2,
         sbvsd,
+        ek_buf_arg,
+        sbek0,
+        sbek1,
+        sbek2,
         tag_arg,
         ek_ptr,
         ev_ptr,
@@ -3050,6 +3469,9 @@ def run_triton_cudagraph_sparse_decode_v3(
         HAS_SLOT_MAP=has_slot_map,
         IS_PAGED=is_paged,
         ENABLE_CMP=use_cmp,
+        BG_V2=use_bg_v2,
+        BG_MIN_BLOCKS=bg_min_blocks,
+        BG_BUDGET_RATIO=eff_bg_ratio,
         CACHE_MODE=cache_mode_id,
         K_TOPK_MAX=k_topk_max,
         BUDGET_CAP=int(budget_cap) if budget_cap is not None else 0,
@@ -3122,16 +3544,22 @@ def run_triton_cudagraph_sparse_decode_v3(
     )
 
     # 4. Super-grid Split-K executing zero-gather 4-page-packed `slc` || quantized dyadic `cmp` in parallel:
-    is_online_lse = bool((not use_cmp) or (cmp_pack is not None and cmp_pack["fusion_mode"] == "online_lse"))
+    is_online_lse = bool(
+        (not use_cmp) or use_bg_v2 or (cmp_pack is not None and cmp_pack["fusion_mode"] == "online_lse")
+    )
     total_splits = sc.num_splits + sc.cmp_splits if use_cmp else sc.num_splits
+    part_max_arg = sc.part_max if (use_bg_v2 and sc.part_max is not None) else sc.dummy_f32
     if use_cmp:
         assert (
-            cmp_pack is not None
-            and sc.cmp_part_o is not None
+            sc.cmp_part_o is not None
             and sc.cmp_part_lse is not None
             and sc.cmp_part_nrem is not None
         )
-        alpha_ptr = cmp_pack["alpha_cmp"] if is_online_lse else sc.dummy_f32
+        if use_bg_v2:
+            alpha_ptr = sc.dummy_f32
+        else:
+            assert cmp_pack is not None
+            alpha_ptr = cmp_pack["alpha_cmp"] if is_online_lse else sc.dummy_f32
         cmp_o_ptr = sc.cmp_part_o
         cmp_lse_ptr = sc.cmp_part_lse
         cmp_nrem_ptr = sc.cmp_part_nrem
@@ -3165,6 +3593,7 @@ def run_triton_cudagraph_sparse_decode_v3(
         sc.sel_logical.stride(1),
         sc.part_o,
         sc.part_lse,
+        part_max_arg,
         cnt_ptr,
         bk_d,
         sbkd0,
@@ -3186,6 +3615,10 @@ def run_triton_cudagraph_sparse_decode_v3(
         sbvs1,
         sbvs2,
         sbvsd,
+        ek_buf_arg,
+        sbek0,
+        sbek1,
+        sbek2,
         alpha_ptr,
         cmp_o_ptr,
         cmp_lse_ptr,
@@ -3195,17 +3628,22 @@ def run_triton_cudagraph_sparse_decode_v3(
         CMP_SPLITS=sc.cmp_splits,
         IS_PAGED=is_paged,
         ENABLE_CMP=use_cmp,
+        BG_V2=use_bg_v2,
+        WRITE_PART_MAX=use_bg_v2,
         IS_ONLINE_LSE=is_online_lse,
         CACHE_MODE=cache_mode_id,
         SM_SCALE=_SM_SCALE,
         SM_SCALE_LOG2=_SM_SCALE_LOG2,
         LN2=_LN2,
+        INV_D2=1.0 / (128.0 * 128.0),
+        VAR_SCALE=var_scale,
+        USE_REM_CAP=use_rem_cap,
         num_warps=4,
         num_stages=2,
     )
 
-    # 5. Per-Q-head `(B, 32)` Split-K `slc` combine + Online-LSE Background Summary fusion:
-    if use_cmp:
+    # 5. Per-Q-head `(B, 32)` Split-K `slc` combine + Online-LSE Background Summary (`v1` or `v2`) fusion:
+    if use_cmp and (not use_bg_v2):
         assert cmp_pack is not None
         if is_online_lse:
             d_or_b = cmp_pack["delta_lh"]
@@ -3237,6 +3675,7 @@ def run_triton_cudagraph_sparse_decode_v3(
         gate_sig.stride(2),
         sc.part_o,
         sc.part_lse,
+        part_max_arg,
         cmp_o_ptr,
         cmp_lse_ptr,
         cmp_nrem_ptr,
@@ -3258,7 +3697,12 @@ def run_triton_cudagraph_sparse_decode_v3(
         NUM_SPLITS=sc.num_splits,
         CMP_SPLITS=sc.cmp_splits,
         ENABLE_CMP=use_cmp,
+        BG_V2=use_bg_v2,
         IS_ONLINE_LSE=is_online_lse,
         WRITE_LSE=write_lse,
+        TAU_SHARP=tau_sharp,
+        INV_MARGIN_SHARP=1.0 / max(1e-6, margin_sharp),
+        USE_HORIZON_CAP=use_hor_cap,
+        MERGE_BIAS=merge_bias,
         num_warps=4,
     )

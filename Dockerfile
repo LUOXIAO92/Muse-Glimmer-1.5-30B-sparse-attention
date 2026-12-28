@@ -18,12 +18,16 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
 # - MUSE_SPARSE_MODE               : nope_indexer (default — auto-loads weights/nope_indexer_fp8.safetensors)
 # - MUSE_SPARSE_BUDGET             : 4096 (default) | 1024 (extreme) | 2048 | 8192 | 16384 | top_2pct | top_1pct
 # - MUSE_SPARSE_BACKGROUND_SUMMARY : 0 (default — OFF; 100% budget to exact 16-token pages) | 1 ([Experimental] ON)
+# - MUSE_SPARSE_BG_VERSION         : v2 (default — additive +r_bg entropy-gated summary when BG ON) | v1 (legacy)
+# - MUSE_SPARSE_BG_BUDGET_RATIO    : 0.125 (default — +12.5% additive background slots when BG ON)
 # - MUSE_SPARSE_INDEX_CACHE        : int4 (default — 4-bit INT4 Q4_0, 72 B/vec) | fp4 | fp8 | bf16
 ENV MUSE_SPARSE_HOME=/opt/muse-sparse \
     MUSE_SPARSE_ENABLE=1 \
     MUSE_SPARSE_MODE=nope_indexer \
     MUSE_SPARSE_BUDGET=4096 \
     MUSE_SPARSE_BACKGROUND_SUMMARY=0 \
+    MUSE_SPARSE_BG_VERSION=v2 \
+    MUSE_SPARSE_BG_BUDGET_RATIO=0.125 \
     MUSE_SPARSE_INDEX_CACHE=int4 \
     MUSE_SPARSE_Q_TILE_SIZE=16 \
     MUSE_SPARSE_INDEXER_WEIGHTS_PATH= \

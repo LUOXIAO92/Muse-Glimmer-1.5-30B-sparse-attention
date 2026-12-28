@@ -1,9 +1,10 @@
 # `NoPE-Indexer` End-to-End Speed (`1k–256k`), 3-Way Layer Breakdown, & Quantized Benchmarks Report
 
-**Scope**: Production `vLLM V1 + FULL CUDAGraph` (`NVFP4`) and Static-KV 52-Layer `CUDAGraph` (`GGUF Q4_K_M`) end-to-end `1k → 256k` speed (`TTFT`, `Prefilling Throughput`, single-stream `c=1` & multi-stream `c=4`/`c=2` `Decode TPS`), dual-engine (`NVFP4` & `GGUF Q4_K_M`) fused `1k → 128k` speed and **3-way `39-Layer SWA-2048` vs `13-Layer Global Attention` vs `52-Layer Dense MLP` breakdown** (Prefill & Decode), multi-horizon `RULER` (`16k → 128k`), held-out `32k` softcapped logit KL (`262,144` token positions), and official Model Card evaluations (`MLCR (AA)`, `MMMU Pro`, `ScreenSpot-Pro`) compared horizontally against **`BF16 Full Attention`**.
+**Scope**: Production `vLLM 0.36.0` (`FROM vllm/vllm-openai:latest`, `FULL CUDAGraph`, `NVFP4` + universal default `INT4 Q4_0` Index Cache + fused zero-sync Triton kernels), Native C++/CUDA `llama.cpp` (`Q4_K_M` + `INT4 Q4_0 __dp4a` + `nvcuda::wmma` TensorCores), and Static-KV 52-Layer `CUDAGraph` (`GGUF Q4_K_M`) end-to-end `1k → 256k` speed (`TTFT`, `Prefilling Throughput`, single-stream `c=1` & multi-stream `c=4`/`c=2` `Decode TPS`), dual-engine (`NVFP4` & `GGUF Q4_K_M`) fused `1k → 128k` speed and **3-way `39-Layer SWA-2048` vs `13-Layer Global Attention` vs `52-Layer Dense MLP` breakdown**, multi-horizon `RULER` (`16k → 128k`, including zero-shot `INT4` parity), held-out `32k` softcapped logit KL (`262,144` token positions), **`n = 233` (`>= 200`) paired `[Experimental]` `bg_budget_ratio` (`0% .. +25%`) sweep**, and official Model Card evaluations (`MLCR (AA)`, `MMMU Pro`, `ScreenSpot-Pro`) compared horizontally against **`BF16 Full Attention`**.
 
 **Machine-Readable Sources**:
-- [`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](../results/nope_indexer_e2e_speed_and_swa_breakdown.json) (`vLLM NVFP4 1k–256k` + `GGUF Q4_K_M CUDAGraph 1k–256k` E2E speed + dual-engine 3-way `SWA-39 / Global-13 / MLP-52` breakdown)
+- [`results/int4_operator_fusion_and_bg_ratio_benchmarks.json`](../results/int4_operator_fusion_and_bg_ratio_benchmarks.json) (`vLLM 0.36.0 INT4` fused speed + before/after prefill tax comparison, native C++/CUDA `llama.cpp` `1k–256k`, `INT4` `RULER 16k–128k` & 5-budget `32k` KL, and `n = 233` paired `bg_budget_ratio` sweep)
+- [`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](../results/nope_indexer_e2e_speed_and_swa_breakdown.json) (`vLLM 0.36.0 NVFP4 1k–256k` + `GGUF Q4_K_M CUDAGraph 1k–256k` E2E speed + dual-engine 3-way `SWA-39 / Global-13 / MLP-52` breakdown)
 - [`results/nope_indexer_quantized_benchmarks.json`](../results/nope_indexer_quantized_benchmarks.json) (`RULER 16k–128k`, `32k` softcapped KL, `MLCR 94.4k`, `MMMU Pro`, `ScreenSpot-Pro`)
 
 **Figures**:
@@ -20,95 +21,122 @@ To isolate genuine backbone quantization and attention-routing effects from cach
 
 - **Identical Bundled `NoPE-Indexer` Checkpoint (`0` Retraining Steps)**: Both `NVFP4` (`vLLM` & PyTorch/Triton) and `GGUF Q4_K_M` load the exact same **`68.38 MiB`** per-row `FP8`-packed checkpoint ([`weights/nope_indexer_fp8.safetensors`](../weights/nope_indexer_fp8.safetensors), SHA-256 `e7792effd0041e990de420de96ba2e60d091ab90416db7ce114ea9731a001645`, `67,764,480` parameters across the 13 Global NoPE layers `[3, 7, 11, ..., 51]`), unpacked to identical `FP32` compute precision at runtime with **zero retraining steps**.
 - **Identical Uncompressed `BF16` Main Attention KV Caches**: Both `NVFP4` and `GGUF Q4_K_M` keep the main attention KV cache uncompressed in `BF16` across all 13 Global NoPE layers (`1,664 MiB` at `128k`; `3,328 MiB` at `256k`) and enforce bounded sliding-window caching across all 39 Local `SWA-2048` layers (`<= 2,047` cached tokens, **`78.0 MiB` fixed** regardless of sequence length).
-- **Identical `72 B/vec` (`4.5-bit`) `4-Bit Index Cache` Footprint**: Both backbones store `4-token` linear-mean indexer keys in `72 B/vec` (`3.56×` smaller than `256 B/vec` `BF16`): **`58.5 MiB` total at `128k`** (`117.0 MiB` at `256k`, `468.0 MiB` at `1M` tokens) across all 13 Global NoPE layers — using `FP4` (`E2M1` + 8-group `FP8` scales) on `NVFP4` and `INT4` (`GGML Q4_0` + 4-group `FP16` scales) on `GGUF Q4_K_M`.
+- **Universal Default `INT4 (GGML Q4_0, 72 B/vec)` `4-Bit Index Cache` & Default `BG OFF`**: Across `vLLM 0.36.0`, Native C++/CUDA `llama.cpp`, and `GGUF Q4_K_M`, **`INT4`** (`GGML Q4_0`: `4` sub-groups of `32` int4 weights + `FP16` scale = `72 B/vec`, `3.56×` smaller than `256 B/vec` `BF16`, **`58.5 MiB` total at `128k`**, `117.0 MiB` at `256k`) is the universal production default (`MUSE_SPARSE_INDEX_CACHE=int4`, with `fp4`, `fp8`, and `bf16` remaining selectable), and `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) is the production default (`[Experimental]` Background Summary `v2` `+12.5%` is opt-in via `MUSE_SPARSE_BACKGROUND_SUMMARY=1`).
 - **100% Frozen `30.5B` Backbone + `1.8B ViT-G/14` Vision Encoder**: Zero base weights are modified and zero LoRA adapters are used. Multimodal features for `MMMU Pro` (`n = 60`) and `ScreenSpot-Pro` (`n = 48`) are extracted once from the official read-only `BF16` `1.8B ViT-G/14` encoder (verified bit-exact `max_abs_diff = 0.0` against live placeholder embedding splicing).
-- **Backbone & Serving Provenance**:
-  - **Production `vLLM V1 + FULL CUDAGraph` (`NVFP4`)**: Live OpenAI-compatible multimodal server (`muse-glimmer-sparse-vllm:latest`, `max_model_len = 266,240`, `gpu_memory_utilization = 0.92`, `language_model_only = false`, `enforce_eager = false`, `FULL_AND_PIECEWISE` CUDAGraph verified across all 5 configs including `Background Summary ON`) on a single `32.6 GiB` RTX 5090 (`~28.7 GiB` resident, `522k–611k` KV-cache token capacity). Cold prefill enforced via unique token-0 nonces per request (`0%` prefix-cache hit rate), `stream=True`, `ignore_eos=True`, `128` completion tokens.
-  - **Static-KV 52-Layer `CUDAGraph` `GGUF Q4_K_M` Runner (`1k → 256k`) & Dual-Engine 3-Way Profiler**: Official Meta `Muse-Glimmer-1.5-30B-NVFP4` (`14.59 GiB` weights, `W4A4` MLP + `W4A16` attention/`lm_head`, peak `20.36 GiB` VRAM @ `128k`) and our `llama.cpp`-spec `GGUF Q4_K_M` (`15.74 GiB` packed: `340` `Q4_K` + `78` `Q6_K` tensors, `FP32` norms) quantized in-memory from the read-only official Meta `BF16` checkpoint and executed on our bit-exact PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` engine ([`src/muse_sparse/runtime/q4_gguf_model.py`](../src/muse_sparse/runtime/q4_gguf_model.py)). For end-to-end `1k → 256k` benchmarking, `GGUFQ4StaticCUDAGraphRunner` pairs coalesced multi-block `Q4_K`/`Q6_K` Triton GEMV kernels (`1,237–1,586 GB/s` GDDR7 bandwidth, `cos >= 0.999999` vs reference dequantizer) with a zero-copy pre-allocated Static KV Cache (`78 MiB` ring `SWA-2048` + `3.25 GiB` contiguous Global `BF16` KV + `72 B/vec` `Q4_0` Index Cache; peak `21.27–21.66 GiB` VRAM at `256k`) and a single captured 52-layer `torch.cuda.CUDAGraph`, using strict on-demand decode truncation (`3` warmup + `32` timed tokens per repeat, `r = 2`). Paired with our verified `GGUF v3` binary exporter ([`scripts/export_merged_bf16_and_gguf.py`](../scripts/export_merged_bf16_and_gguf.py)). *(Upstream latest `llama.cpp` natively supports dense `muse-glimmer` and defines matching `blk.{bid}.indexer.*` GGUF slots, while `NoPE-Indexer` sparse routing kernels are not yet wired into upstream `muse-glimmer.cpp`.)*
+- **Backbone & Serving Provenance (Strictly Sequential Zero-Contention Execution on `1×` `32.6 GiB` RTX 5090)**:
+  - **Production `vLLM 0.36.0` + `FULL CUDAGraph` (`NVFP4` + Default `INT4 Q4_0` + Fused Zero-Sync Triton)**: Live OpenAI-compatible multimodal server (`muse-glimmer-sparse-vllm:latest` built `FROM vllm/vllm-openai:latest`, `max_model_len = 266,240`, `gpu_memory_utilization = 0.92`, `language_model_only = false`, `enforce_eager = false`, `FULL_AND_PIECEWISE` CUDAGraph verified across all 5 configs including `[Experimental]` `BG v2 +12.5%`, `519k–611k` KV-cache token capacity). Fuses `(q_idx, k_idx, head_w)` into one `[N, 6656] × [6656, 772]` GEMM, skips `q_idx`/`head_w` projections entirely on `seq_len <= budget` dense passthrough chunks, and runs mask-free sorted Triton Top-K + `INT4` `Q4_0` tile-max scoring with zero host-device syncs. Cold prefill enforced via unique token-0 nonces per request (`0%` prefix-cache hit rate), `stream=True`, `ignore_eos=True`, `128` completion tokens.
+  - **Native C++/CUDA `llama.cpp` (`Q4_K_M` + `INT4 Q4_0 __dp4a` + `nvcuda::wmma` TensorCores, `1k → 256k`)**: Compiled C++/CUDA `llama.cpp` binaries patched via [`llama_cpp/nope_indexer_llama_cpp.patch`](../llama_cpp/README.md) executing real `17.37 GiB` `Muse-Glimmer-1.5-30B-Q4_K_M-NoPE-Indexer.gguf` (`731` `Q4_K_M` backbone tensors + `65` `F16`/`F32` `NoPE-Indexer` tensors; `ngl = 999`, `flash_attn = on`, `swa_full = false`, peak `22.07 GiB` VRAM at `256k`, `128` greedy decode tokens per repeat).
+  - **Static-KV 52-Layer `CUDAGraph` `GGUF Q4_K_M` Runner (`1k → 256k`) & Dual-Engine 3-Way Profiler**: In-repo bit-exact PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` engine ([`src/muse_sparse/runtime/q4_gguf_model.py`](../src/muse_sparse/runtime/q4_gguf_model.py)) pairing `1,237–1,586 GB/s` `Q4_K`/`Q6_K` GEMV kernels with a pre-allocated Static KV Cache (`78 MiB` ring `SWA-2048` + `3.25 GiB` Global `BF16` KV + `72 B/vec` `Q4_0` Index Cache; peak `21.27–21.70 GiB` VRAM at `256k`) and a single captured 52-layer `torch.cuda.CUDAGraph`.
 
 ---
 
-## 2. Production `vLLM V1 + FULL CUDAGraph` End-to-End Speed (`1k → 256k`, `±1σ` SE)
+## 2. Production `vLLM 0.36.0 + FULL CUDAGraph` End-to-End Speed (`1k → 256k`, Default `INT4`, `±1σ` SE)
 
-Measured end-to-end over HTTP SSE on a single `32.6 GiB` RTX 5090 (`r = 3` repeats at `1k–32k`, `r = 2` at `64k–256k` and concurrent sweeps; `±1σ` empirical repeat SE). Both `Background Summary ON` and `Background Summary OFF` execute inside `FULL_AND_PIECEWISE` CUDAGraphs via fused 4-bit Triton paged decode kernels (`0` host-device syncs).
+Measured sequentially with zero GPU contention (`0 MiB` idle verified between containers) over HTTP SSE on a single `32.6 GiB` RTX 5090 (`r = 3` repeats at `1k–32k`, `r = 2` at `64k–256k` and concurrent sweeps; `±1σ` empirical repeat SE). All sparse configurations use the universal default `INT4 (GGML Q4_0, 72 B/vec)` Index Cache inside `FULL_AND_PIECEWISE` CUDAGraphs (`0` host-device syncs).
 
 ### 2.1 Single-Stream (`c=1`) End-to-End `TTFT` & `Prefilling Throughput` (`1k → 256k`)
 
-| Horizon | Full Attn TTFT (`s ± 1σ`) | Full Attn Prefill (`tok/s ± 1σ`) | `4k` Default (`BG ON`) TTFT (`s ± 1σ`, vs Full) | `4k` (`BG ON`) Prefill (`tok/s ± 1σ`) | `4k` (`BG OFF`) TTFT (`s ± 1σ`, vs Full) | `4k` (`BG OFF`) Prefill (`tok/s ± 1σ`) | `1k` (`BG ON`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) Prefill (`tok/s ± 1σ`) |
+| Horizon | Full Attn TTFT (`s ± 1σ`) | Full Attn Prefill (`tok/s ± 1σ`) | **`4k` Default (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full)** | **`4k` (`BG OFF`) Prefill (`tok/s ± 1σ`)** | `1k` Extreme (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) Prefill (`tok/s ± 1σ`) | `4k` (`[Exp] BG v2 +12.5%`) TTFT (`s ± 1σ`, vs Full) | `4k` (`BG v2`) Prefill (`tok/s ± 1σ`) | `1k` (`[Exp] BG v2 +12.5%`) TTFT (`s ± 1σ`, vs Full) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `1k` | `0.09 ± 0.000` | `11,064 ± 50` | `0.13 ± 0.006` (`0.71×`) | `7,866 ± 362` | `0.11 ± 0.001` (`0.86×`) | `9,525 ± 50` | `0.13 ± 0.002` (`0.73×`) | `0.12 ± 0.011` (`0.75×`) | `8,436 ± 698` |
-| `2k` | `0.18 ± 0.001` | `11,370 ± 75` | `0.22 ± 0.002` (`0.82×`) | `9,295 ± 92` | `0.19 ± 0.001` (`0.93×`) | `10,523 ± 49` | `0.23 ± 0.004` (`0.77×`) | `0.25 ± 0.007` (`0.73×`) | `8,345 ± 240` |
-| `4k` | `0.36 ± 0.000` | `11,238 ± 2` | `0.44 ± 0.003` (`0.83×`) | `9,367 ± 62` | `0.40 ± 0.002` (`0.92×`) | `10,284 ± 47` | `0.50 ± 0.011` (`0.73×`) | `0.45 ± 0.012` (`0.81×`) | `9,161 ± 252` |
-| `8k` | `0.75 ± 0.001` | `10,881 ± 15` | `0.95 ± 0.025` (`0.79×`) | `8,591 ± 222` | `0.85 ± 0.006` (`0.88×`) | `9,628 ± 63` | `0.96 ± 0.007` (`0.79×`) | `0.89 ± 0.011` (`0.85×`) | `9,201 ± 117` |
-| `16k` | `1.59 ± 0.000` | `10,326 ± 2` | `1.95 ± 0.011` (`0.81×`) | `8,401 ± 48` | `1.77 ± 0.015` (`0.90×`) | `9,281 ± 81` | `2.31 ± 0.379` (`0.69×`) | `1.82 ± 0.028` (`0.87×`) | `9,017 ± 136` |
-| `32k` | `3.50 ± 0.004` | `9,354 ± 10` | `3.98 ± 0.070` (`0.88×`) | `8,232 ± 141` | `3.55 ± 0.015` (`0.99×`) | `9,225 ± 39` | `3.99 ± 0.028` (`0.88×`) | `3.54 ± 0.026` (`0.99×`) | `9,269 ± 68` |
-| `64k` | `8.34 ± 0.004` | `7,861 ± 3` | **`8.02 ± 0.038` (`1.04×`)** | `8,175 ± 39` | **`7.25 ± 0.100` (`1.15×`)** | `9,041 ± 125` | **`7.90 ± 0.042` (`1.06×`)** | **`7.17 ± 0.059` (`1.16×`)** | `9,135 ± 75` |
-| `128k` | `22.00 ± 0.014` | `5,958 ± 4` | **`16.89 ± 0.606` (`1.30×`)** | `7,771 ± 279` | **`14.91 ± 0.132` (`1.48×`)** | `8,790 ± 78` | **`16.15 ± 0.018` (`1.36×`)** | **`14.50 ± 0.046` (`1.52×`)** | `9,042 ± 29` |
-| `256k` | `65.92 ± 0.098` | `3,977 ± 6` | **`33.76 ± 0.082` (`1.95×`)** | **`7,765 ± 19`** | **`30.87 ± 0.055` (`2.13×`)** | **`8,491 ± 15`** | **`33.13 ± 0.082` (`1.99×`)** | **`29.94 ± 0.134` (`2.20×`)** | **`8,757 ± 39`** |
+| `1k` | `0.094 ± 0.000` | `10,881 ± 35` | **`0.094 ± 0.000` (`1.00×`, `-0.2%` tax)** | **`10,910 ± 15`** | `0.096 ± 0.001` (`0.98×`) | `10,681 ± 76` | `0.096 ± 0.000` (`0.98×`, `+1.7%`) | `10,705 ± 26` | `0.097 ± 0.001` (`0.97×`) |
+| `2k` | `0.182 ± 0.000` | `11,228 ± 13` | `0.184 ± 0.000` (`0.99×`, `+0.7%` tax) | `11,146 ± 25` | `0.186 ± 0.001` (`0.98×`) | `11,003 ± 27` | `0.185 ± 0.000` (`0.99×`, `+1.4%`) | `11,072 ± 5` | `0.197 ± 0.000` (`0.92×`) |
+| `4k` | `0.372 ± 0.000` | `11,003 ± 9` | **`0.373 ± 0.001` (`1.00×`, `+0.2%` tax)** | **`10,982 ± 33`** | `0.376 ± 0.000` (`0.99×`) | `10,898 ± 8` | `0.377 ± 0.000` (`0.99×`, `+1.3%`) | `10,858 ± 5` | `0.406 ± 0.002` (`0.92×`) |
+| `8k` | `0.770 ± 0.001` | `10,645 ± 9` | **`0.769 ± 0.001` (`1.00×`)** | **`10,648 ± 9`** | **`0.757 ± 0.000` (`1.02×`)** | **`10,827 ± 4`** | `0.805 ± 0.001` (`0.96×`) | `10,178 ± 8` | `0.811 ± 0.002` (`0.95×`) |
+| `16k` | `1.623 ± 0.002` | `10,093 ± 11` | **`1.569 ± 0.001` (`1.04×`)** | **`10,445 ± 4`** | **`1.523 ± 0.000` (`1.07×`)** | **`10,757 ± 1`** | `1.673 ± 0.002` (`0.97×`) | `9,793 ± 12` | `1.780 ± 0.145` (`0.91×`) |
+| `32k` | `3.582 ± 0.001` | `9,148 ± 2` | **`3.171 ± 0.000` (`1.13×`)** | **`10,335 ± 1`** | **`3.067 ± 0.003` (`1.17×`)** | **`10,686 ± 10`** | **`3.411 ± 0.011` (`1.05×`)** | **`9,607 ± 32`** | `4.083 ± 0.774` (`0.88×`) |
+| `64k` | `8.528 ± 0.008` | `7,685 ± 7` | **`6.400 ± 0.008` (`1.33×`)** | **`10,240 ± 13`** | **`6.186 ± 0.005` (`1.38×`)** | **`10,595 ± 8`** | **`7.158 ± 0.205` (`1.19×`)** | **`9,163 ± 262`** | **`6.639 ± 0.013` (`1.28×`)** |
+| `128k` | `22.595 ± 0.011` | `5,801 ± 3` | **`13.157 ± 0.171` (`1.72×`)** | **`9,964 ± 129`** | **`12.714 ± 0.153` (`1.78×`)** | **`10,311 ± 124`** | **`15.228 ± 1.151` (`1.48×`)** | **`8,657 ± 654`** | **`13.838 ± 0.431` (`1.63×`)** |
+| `256k` | `67.856 ± 0.083` | `3,863 ± 5` | **`26.596 ± 0.054` (`2.55×`)** | **`9,857 ± 20`** | **`25.708 ± 0.057` (`2.64×`)** | **`10,197 ± 23`** | **`28.695 ± 0.002` (`2.36×`)** | **`9,136 ± 1`** | **`27.285 ± 0.072` (`2.49×`)** |
 
-*Note*: Under `vLLM` continuous-batching prefill, `NoPE-Indexer` writes the 4-bit Index Cache and dyadic summary buffer during prefill chunks (`~14–40 ms` fixed overhead at `1k–4k`), crossing over `Full Attention` by `32k–64k`. Thereafter, `Full Attention` collapses **`-64.6%`** (`11,238 → 3,977 tok/s` from `4k` to `256k`; `-64.1%` from `1k`), whereas `NoPE-Indexer` maintains a flat **`O(N)` horizontal plateau (`7,765–9,269 tok/s`)**, saving **`32.2–36.0 seconds` per `256k` request (`1.95×–2.20×` end-to-end TTFT speedup)**.
+#### Exact Operator-Fusion Prefill Overhead Reduction vs. Prior `vLLM` Baseline
+
+Fusing `(q_idx, k_idx, head_w)` into a single `[N, 6656] × [6656, 772]` GEMM, skipping `q_idx`/`head_w` projections during `seq_len <= budget` dense passthrough, hoisting step metadata to Layer 3 (`1×` instead of `13×`), replacing dense boolean page masks with mask-free sorted Triton Top-K, and replacing the `6×` `128×128` FP32 `v1` MLP with zero-MLP `BG v2` eliminated **`96%–100%`** of short-context prefill tax and accelerated `256k` sparse prefill by **`+16.1%` to `+17.6%`**:
+
+| Horizon | Prior `4k BG OFF` Overhead vs Full | **Fused `INT4 4k BG OFF` Overhead vs Full** | Prior `4k BG v1 ON` Overhead vs Full | **Fused `INT4 4k BG v2 ON` Overhead vs Full** | `256k` Sparse TTFT Improvement |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `1k` | `+16.09%` (`0.1075 s`) | **`-0.21%` (`0.0939 s` vs `0.0941 s`)** | `+41.14%` (`0.1307 s`) | **`+1.70%` (`0.0957 s` — `96%` tax eliminated)** | — |
+| `4k` | `+9.27%` (`0.3983 s`) | **`+0.19%` (`0.3730 s` vs `0.3723 s` — `98%` eliminated)** | `+19.97%` (`0.4373 s`) | **`+1.32%` (`0.3772 s` — `93%` tax eliminated)** | — |
+| `16k` | `+11.28%` (`1.7657 s`) | **`-3.38%` (`1.5685 s`, `1.035×` faster than Full!)** | `+22.92%` (`1.9503 s`) | **`+3.06%` (`1.6730 s`)** | — |
+| `32k` | `+1.40%` (`3.5523 s`) | **`-11.49%` (`3.1707 s`, `1.130×` faster than Full!)** | `+13.70%` (`3.9829 s`) | **`-4.78%` (`3.4111 s`, `1.050×` faster than Full!)** | — |
+| `256k` | `-53.16%` (`30.8742 s`, `2.13×`) | **`-60.81%` (`26.5955 s`, `2.55×`, saving `41.26 s`!)** | `-48.79%` (`33.7585 s`, `1.95×`) | **`-57.71%` (`28.6948 s`, `2.36×`, saving `39.16 s`!)** | **`4.28 s` (`BG OFF`) / `5.06 s` (`BG v2`) faster** |
 
 ### 2.2 Single-Stream (`c=1`) End-to-End `Decode TPS` & `TPOT` (`1k → 256k`, `FULL CUDAGraph`)
 
-| Horizon | Full Attn Decode TPS (`tok/s ± 1σ`, TPOT) | `4k` Default (`BG ON`) Decode TPS (`± 1σ`, vs Full) | `4k` (`BG OFF`) Decode TPS (`± 1σ`, vs Full) | `1k` (`BG ON`) Decode TPS (`± 1σ`, vs Full) | `1k` (`BG OFF`) Decode TPS (`± 1σ`, vs Full) |
+| Horizon | Full Attn Decode TPS (`tok/s ± 1σ`, TPOT) | **`4k` Default (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full)** | `1k` Extreme (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full) | `4k` (`[Exp] BG v2 +12.5%`) Decode TPS (`± 1σ`, vs Full) | `1k` (`[Exp] BG v2 +12.5%`) Decode TPS (`± 1σ`, vs Full) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `1k` | `75.06 ± 0.01` (`13.32 ms`) | `72.87 ± 0.04` (`-2.9%`) | `72.70 ± 0.01` (`-3.1%`) | `72.31 ± 0.01` (`-3.7%`) | `72.24 ± 0.01` (`-3.8%`) |
-| `2k` | `68.76 ± 0.04` (`14.54 ms`) | `67.02 ± 0.03` (`-2.5%`) | `66.83 ± 0.01` (`-2.8%`) | `66.58 ± 0.01` (`-3.2%`) | `66.55 ± 0.05` (`-3.2%`) |
-| `4k` | `68.79 ± 0.05` (`14.54 ms`) | `66.51 ± 0.00` (`-3.3%`) | `66.62 ± 0.01` (`-3.2%`) | `66.54 ± 0.01` (`-3.3%`) | `66.77 ± 0.04` (`-2.9%`) |
-| `8k` | `68.67 ± 0.05` (`14.56 ms`) | `66.55 ± 0.02` (`-3.1%`) | `66.60 ± 0.01` (`-3.0%`) | `66.44 ± 0.01` (`-3.2%`) | `66.69 ± 0.08` (`-2.9%`) |
-| `16k` | `68.26 ± 0.04` (`14.65 ms`) | `66.53 ± 0.01` (`-2.5%`) | `66.54 ± 0.02` (`-2.5%`) | `66.21 ± 0.01` (`-3.0%`) | `66.40 ± 0.01` (`-2.7%`) |
-| `32k` | `67.24 ± 0.05` (`14.87 ms`) | `66.42 ± 0.01` (`-1.2%`) | `66.46 ± 0.02` (`-1.2%`) | `65.81 ± 0.00` (`-2.1%`) | `66.84 ± 0.12` (`-0.6%`) |
-| `64k` | `65.95 ± 0.06` (`15.16 ms`) | **`66.08 ± 0.01` (`+0.2%`)** | **`66.19 ± 0.04` (`+0.4%`)** | `64.86 ± 0.01` (`-1.7%`) | **`66.01 ± 0.29` (`+0.1%`)** |
-| `128k` | `63.04 ± 0.07` (`15.86 ms`) | **`65.17 ± 0.00` (`+3.4%`)** | **`65.53 ± 0.06` (`+3.9%`)** | `63.04 ± 0.02` (`+0.0%`) | **`65.84 ± 0.03` (`+4.4%`)** |
-| `256k` | `58.32 ± 0.14` (`17.15 ms`) | **`63.82 ± 0.01` (`+9.4%`)** | **`64.67 ± 0.01` (`+10.9%`)** | **`60.16 ± 0.17` (`+3.2%`)** | **`64.81 ± 0.00` (`+11.1%`)** |
+| `1k` | `72.35 ± 0.03` (`13.82 ms`) | **`72.65 ± 0.01` (`+0.4%`)** | **`72.77 ± 0.02` (`+0.6%`)** | **`73.21 ± 0.02` (`+1.2%`)** | `71.87 ± 0.02` (`-0.7%`) |
+| `2k` | `66.63 ± 0.00` (`15.01 ms`) | `66.12 ± 0.03` (`-0.8%`) | **`66.76 ± 0.00` (`+0.2%`)** | **`67.10 ± 0.01` (`+0.7%`)** | `66.05 ± 0.01` (`-0.9%`) |
+| `4k` | `66.38 ± 0.06` (`15.06 ms`) | `65.89 ± 0.23` (`-0.7%`) | **`66.79 ± 0.02` (`+0.6%`)** | `66.26 ± 0.01` (`-0.2%`) | `66.05 ± 0.00` (`-0.5%`) |
+| `8k` | `66.11 ± 0.04` (`15.13 ms`) | `66.07 ± 0.04` (`-0.1%`) | **`66.82 ± 0.01` (`+1.1%`)** | **`66.23 ± 0.02` (`+0.2%`)** | `66.01 ± 0.01` (`-0.2%`) |
+| `16k` | `65.92 ± 0.05` (`15.17 ms`) | **`65.96 ± 0.02` (`+0.1%`)** | **`66.75 ± 0.01` (`+1.3%`)** | **`66.22 ± 0.01` (`+0.5%`)** | `65.92 ± 0.02` (`+0.0%`) |
+| `32k` | `64.99 ± 0.01` (`15.39 ms`) | **`65.93 ± 0.03` (`+1.4%`)** | **`66.70 ± 0.02` (`+2.6%`)** | **`66.05 ± 0.08` (`+1.6%`)** | **`65.62 ± 0.02` (`+1.0%`)** |
+| `64k` | `63.72 ± 0.01` (`15.70 ms`) | **`65.74 ± 0.02` (`+3.2%`)** | **`66.52 ± 0.01` (`+4.4%`)** | **`65.94 ± 0.07` (`+3.5%`)** | **`65.28 ± 0.01` (`+2.4%`)** |
+| `128k` | `60.90 ± 0.07` (`16.42 ms`) | **`65.27 ± 0.05` (`+7.2%`)** | **`66.08 ± 0.07` (`+8.5%`)** | **`65.06 ± 0.12` (`+6.8%`)** | **`64.19 ± 0.02` (`+5.4%`)** |
+| `256k` | `56.56 ± 0.01` (`17.68 ms`) | **`64.45 ± 0.07` (`+13.9%`)** | **`65.19 ± 0.00` (`+15.3%`)** | **`63.99 ± 0.02` (`+13.1%`)** | **`62.34 ± 0.02` (`+10.2%`)** |
 
-**Architectural Decode Signature**: Notice the sharp **`1k → 2k` step (`75.06 → 68.76 tok/s`, `+1.22 ms` TPOT)** shared by every configuration — that exact drop occurs as all **39 local `SWA-2048` layers** saturate their `2,048`-token window (`78 MiB` bounded KV). Beyond `2k`, SWA-2048 cost freezes completely, so `Full Attention`'s further slowdown from `68.79 tok/s (4k)` down to **`58.32 tok/s (256k)` (`+2.61 ms` TPOT)** comes 100% from streaming all `3,328 MiB` of uncompressed `BF16` KV across the 13 Global layers every token. With fused 4-bit Triton paged decode inside `FULL CUDAGraph`, `NoPE-Indexer` caps Global-13 KV traffic to `4,096` / `1,024` active tokens, surpassing `Full Attention` from **`64k`** onward and delivering **`63.82–64.81 tok/s (+9.4%..+11.1%)`** at `256k`.
+**Architectural Decode Signature**: Every configuration shares the sharp **`1k → 2k` step (`72.35 → 66.63 tok/s`, `+1.19 ms` TPOT)** where all **39 local `SWA-2048` layers** saturate their `2,048`-token window (`78 MiB` bounded KV). With single-GEMV `772 × 6656` projection fusion and `INT4` Split-K decode inside `FULL CUDAGraph`, short-context decode overhead drops from `-3.2%` in the prior baseline to **`< 0.8%`**, so `NoPE-Indexer` overtakes `Full Attention` decode starting at **`16k` (`94%` of the `0–256k` range)** and delivers **`64.45–65.19 tok/s` (`+13.9%..+15.3%`)** at `256k`.
 
 ### 2.3 Multi-Stream Concurrent (`c=4` & `c=2`) End-to-End `TTFT` & Aggregate `Decode TPS`
 
-| Regime (Total Active KV) | Full Attn TTFT (`s ± 1σ`) | Full Attn Agg. TPS (`tok/s ± 1σ`) | `4k` (`BG ON`) TTFT (`s`) | `4k` (`BG ON`) Agg. TPS (`vs Full`) | `4k` (`BG OFF`) TTFT (`s`) | `4k` (`BG OFF`) Agg. TPS (`vs Full`) | `1k` (`BG ON`) Agg. TPS (`vs Full`) | `1k` (`BG OFF`) TTFT (`s`) | `1k` (`BG OFF`) Agg. TPS (`vs Full`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `4k` (`c=4`, `16k` KV) | `1.03 ± 0.004` | `271.6 ± 0.4` | `1.47 ± 0.02` | `252.3 ± 0.2` (`-7.1%`) | `1.36 ± 0.01` | `253.2 ± 0.4` (`-6.8%`) | `252.4 ± 1.2` (`-7.1%`) | `1.51 ± 0.00` | `254.5 ± 0.2` (`-6.3%`) |
-| `16k` (`c=4`, `64k` KV) | `4.17 ± 0.014` | `261.7 ± 6.7` | `7.35 ± 1.63` | `251.3 ± 0.5` (`-4.0%`) | `6.14 ± 1.18` | `253.4 ± 0.4` (`-3.2%`) | `251.4 ± 0.0` (`-3.9%`) | `5.59 ± 0.81` | `254.0 ± 0.8` (`-2.9%`) |
-| `32k` (`c=4`, `128k` KV) | `9.15 ± 0.005` | `255.7 ± 1.5` | `12.26 ± 1.36` | `249.1 ± 0.0` (`-2.6%`) | `10.28 ± 0.44` | `252.0 ± 0.7` (`-1.5%`) | `249.4 ± 0.4` (`-2.5%`) | `10.17 ± 0.57` | `252.0 ± 0.2` (`-1.4%`) |
-| `64k` (`c=4`, `256k` KV) | `21.79 ± 0.001` | `234.4 ± 0.8` | `22.33 ± 0.81` | **`243.2 ± 0.1` (`+3.7%`)** | **`20.08 ± 0.29`** | **`247.4 ± 0.1` (`+5.5%`)** | **`241.6 ± 0.1` (`+3.1%`)** | **`19.15 ± 0.55`** | **`247.1 ± 1.4` (`+5.4%`)** |
-| `128k` (`c=2`, `256k` KV) | `33.99 ± 0.009` | `118.1 ± 0.1` | **`25.87 ± 0.60`** | **`123.4 ± 0.0` (`+4.5%`)** | **`23.67 ± 0.31`** | **`125.0 ± 0.2` (`+5.9%`)** | **`120.0 ± 0.2` (`+1.6%`)** | **`22.34 ± 0.03`** | **`125.8 ± 0.3` (`+6.5%`)** |
+| Regime (Total Active KV) | Full Attn TTFT (`s ± 1σ`) | Full Attn Agg. TPS (`tok/s ± 1σ`) | **`4k` Default (`BG OFF`) TTFT (`s`)** | **`4k` (`BG OFF`) Agg. TPS (`vs Full`)** | `1k` (`BG OFF`) TTFT (`s`) | `1k` (`BG OFF`) Agg. TPS (`vs Full`) | `4k` (`BG v2`) Agg. TPS (`vs Full`) | `1k` (`BG v2`) Agg. TPS (`vs Full`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `4k` (`c=4`, `16k` KV) | `1.05 ± 0.001` | `264.6 ± 0.5` | `1.23 ± 0.00` | `261.6 ± 0.1` (`-1.1%`) | `1.23 ± 0.00` | `263.6 ± 0.0` (`-0.4%`) | `261.5 ± 0.0` (`-1.1%`) | `261.2 ± 0.3` (`-1.3%`) |
+| `16k` (`c=4`, `64k` KV) | `4.30 ± 0.000` | `256.4 ± 0.6` | `5.78 ± 1.46` | **`261.3 ± 0.1` (`+1.9%`)** | `5.19 ± 0.97` | **`264.5 ± 0.9` (`+3.2%`)** | **`260.6 ± 0.5` (`+1.6%`)** | **`261.2 ± 0.7` (`+1.9%`)** |
+| `32k` (`c=4`, `128k` KV) | `9.40 ± 0.009` | `247.6 ± 0.4` | **`9.29 ± 0.83`** | **`261.5 ± 1.2` (`+5.6%`)** | **`9.07 ± 0.87`** | **`261.7 ± 0.1` (`+5.7%`)** | **`260.6 ± 2.1` (`+5.2%`)** | **`260.1 ± 0.5` (`+5.0%`)** |
+| `64k` (`c=4`, `256k` KV) | `22.39 ± 0.021` | `225.0 ± 0.3` | **`17.29 ± 0.46`** | **`260.6 ± 0.1` (`+15.8%`)** | **`16.78 ± 0.43`** | **`257.3 ± 0.7` (`+14.3%`)** | **`257.3 ± 3.0` (`+14.3%`)** | **`257.4 ± 0.0` (`+14.4%`)** |
+| `128k` (`c=2`, `256k` KV) | `34.94 ± 0.037` | `115.0 ± 0.1` | **`20.39 ± 0.36`** | **`130.1 ± 0.5` (`+13.2%`)** | **`19.71 ± 0.36`** | **`130.0 ± 0.0` (`+13.1%`)** | **`128.9 ± 0.7` (`+12.1%`)** | **`127.1 ± 0.6` (`+10.6%`)** |
 
 ---
 
-## 2B. `GGUF Q4_K_M` Static-KV + 52-Layer `CUDAGraph` End-to-End Speed (`1k → 256k`, `±1σ` SE)
+## 2B. Native C++/CUDA `llama.cpp` (`Q4_0 __dp4a` + WMMA) & In-Repo `GGUF Q4_K_M` Speed (`1k → 256k`, `±1σ` SE)
 
-Executed end-to-end on a single `32.6 GiB` RTX 5090 (`GGUFQ4StaticCUDAGraphRunner`: `15.74 GiB` `Q4_K`/`Q6_K` weights, zero-copy `78 MiB` ring `SWA-2048` + `3.25 GiB` contiguous Global `BF16` KV + `72 B/vec` `INT4 Q4_0` Index Cache, single captured 52-layer `torch.cuda.CUDAGraph`, `prefill_chunk_size = 8,192`, strict on-demand decode truncation at `3` warmup + `32` timed tokens, `r = 2` empirical `±1σ` SE). Eliminating eager `DynamicCache` reallocations and Python dispatch accelerates `GGUF Q4_K_M` decode by **`~4.2×` (`13.3 → 56.1 tok/s`)** and fits full `256k` context comfortably inside **`21.27–21.66 GiB`** peak VRAM.
+### 2B.0 Native C++/CUDA `llama.cpp` (`Muse-Glimmer-1.5-30B-Q4_K_M-NoPE-Indexer.gguf`, `17.37 GiB`, `1k → 256k`)
 
-### 2B.1 `GGUF Q4_K_M` End-to-End `TTFT` & `Prefilling Throughput` (`1k → 256k`)
+Executed directly on compiled C++/CUDA `llama.cpp` ([`llama_cpp/`](../llama_cpp/README.md), `ngl = 999`, `flash_attn = on`, `swa_full = false`, `n_ubatch = 2048` at `1k–128k` and `1024` at `256k`, `128` greedy completion tokens per repeat; `r = 3` at `1k–32k`, `r = 2` at `64k–256k`):
 
-| Horizon | Full Attn TTFT (`s ± 1σ`) | Full Attn Prefill (`tok/s ± 1σ`) | `4k` Default (`BG ON`) TTFT (`s ± 1σ`, vs Full) | `4k` (`BG ON`) Prefill (`tok/s ± 1σ`) | `4k` (`BG OFF`) TTFT (`s ± 1σ`, vs Full) | `4k` (`BG OFF`) Prefill (`tok/s ± 1σ`) | `1k` (`BG ON`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) Prefill (`tok/s ± 1σ`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `1k` | `0.33 ± 0.002` | `3,118 ± 20` | `0.34 ± 0.002` (`0.97×`) | `3,015 ± 13` | `0.34 ± 0.001` (`0.98×`) | `3,051 ± 12` | `0.34 ± 0.002` (`0.96×`) | `0.33 ± 0.001` (`0.98×`) | `3,058 ± 6` |
-| `2k` | `0.59 ± 0.009` | `3,482 ± 50` | `0.60 ± 0.001` (`0.98×`) | `3,427 ± 8` | `0.60 ± 0.002` (`0.99×`) | `3,439 ± 14` | `0.62 ± 0.000` (`0.96×`) | `0.61 ± 0.001` (`0.97×`) | `3,383 ± 6` |
-| `4k` | `1.15 ± 0.001` | `3,561 ± 2` | `1.17 ± 0.000` (`0.98×`) | `3,489 ± 0` | `1.18 ± 0.000` (`0.97×`) | `3,472 ± 0` | `1.20 ± 0.001` (`0.96×`) | `1.19 ± 0.001` (`0.97×`) | `3,441 ± 3` |
-| `8k` | `2.30 ± 0.004` | `3,567 ± 6` | `2.38 ± 0.002` (`0.96×`) | `3,441 ± 3` | `2.39 ± 0.001` (`0.96×`) | `3,422 ± 1` | `2.39 ± 0.002` (`0.96×`) | `2.37 ± 0.001` (`0.97×`) | `3,457 ± 1` |
-| `16k` | `4.68 ± 0.002` | `3,503 ± 1` | `4.79 ± 0.004` (`0.98×`) | `3,420 ± 3` | `4.81 ± 0.000` (`0.97×`) | `3,408 ± 0` | `4.79 ± 0.003` (`0.98×`) | `4.75 ± 0.001` (`0.98×`) | `3,446 ± 1` |
-| `32k` | `9.63 ± 0.009` | `3,404 ± 3` | `9.65 ± 0.009` (`1.00×`) | `3,396 ± 3` | `9.65 ± 0.001` (`1.00×`) | `3,396 ± 0` | `9.60 ± 0.001` (`1.00×`) | `9.53 ± 0.001` (`1.01×`) | `3,438 ± 0` |
-| `64k` | `20.35 ± 0.021` | `3,221 ± 3` | **`19.46 ± 0.018` (`1.05×`)** | `3,368 ± 3` | **`19.38 ± 0.001` (`1.05×`)** | `3,383 ± 0` | **`19.27 ± 0.003` (`1.06×`)** | **`19.12 ± 0.003` (`1.06×`)** | `3,427 ± 0` |
-| `128k` | `45.09 ± 0.086` | `2,907 ± 6` | **`39.26 ± 0.015` (`1.15×`)** | `3,339 ± 1` | **`38.97 ± 0.001` (`1.16×`)** | `3,363 ± 0` | **`38.75 ± 0.006` (`1.16×`)** | **`38.46 ± 0.001` (`1.17×`)** | `3,408 ± 0` |
-| `256k` | `107.24 ± 0.061` | `2,444 ± 1` | **`79.49 ± 0.022` (`1.35×`)** | **`3,298 ± 1`** | **`78.85 ± 0.002` (`1.36×`)** | **`3,325 ± 0`** | **`78.41 ± 0.015` (`1.37×`)** | **`77.82 ± 0.012` (`1.38×`)** | **`3,369 ± 1`** |
+| Horizon | `llama.cpp` Full (`TOPK=0`) TTFT (`s ± 1σ`) | Full Prefill (`tok/s ± 1σ`) | Full Decode (`tok/s ± 1σ`) | **`llama.cpp` `4k` (`INT4`) TTFT (`s ± 1σ`, vs Full)** | **`4k` Prefill (`tok/s`)** | **`4k` Decode (`tok/s ± 1σ`)** | `llama.cpp` `1k` (`INT4`) TTFT (`s ± 1σ`, vs Full) | `1k` Prefill (`tok/s`) | `1k` Decode (`tok/s ± 1σ`) | Peak VRAM Full / Sparse (`GiB`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1k` | `0.209 ± 0.000` | `4,904 ± 2` | `75.39 ± 0.01` | `0.215 ± 0.000` (`0.97×`) | `4,766` | `74.56 ± 0.06` | `0.216 ± 0.000` (`0.97×`) | `4,747` | `71.13 ± 0.04` | `18.25` / `18.30` |
+| `2k` | `0.416 ± 0.000` | `4,929 ± 2` | `74.18 ± 0.02` | `0.426 ± 0.000` (`0.98×`) | `4,806` | `73.38 ± 0.02` | `0.432 ± 0.001` (`0.96×`) | `4,745` | `70.26 ± 0.02` | `18.96` / `19.02` |
+| `4k` | `0.840 ± 0.001` | `4,877 ± 7` | `72.57 ± 0.01` | `0.868 ± 0.004` (`0.97×`) | `4,720` | `68.32 ± 0.03` | `0.880 ± 0.002` (`0.95×`) | `4,653` | `69.14 ± 0.04` | `19.05` / `19.12` |
+| `8k` | `1.703 ± 0.001` | `4,809 ± 3` | `72.66 ± 0.02` | `1.838 ± 0.003` (`0.93×`) | `4,457` | `68.18 ± 0.08` | `1.771 ± 0.003` (`0.96×`) | `4,626` | `68.98 ± 0.20` | `19.10` / `19.19` |
+| `16k` | `3.481 ± 0.003` | `4,707 ± 3` | `72.25 ± 0.02` | `3.746 ± 0.005` (`0.93×`) | `4,374` | `67.82 ± 0.08` | `3.548 ± 0.009` (`0.98×`) | `4,618` | `68.77 ± 0.09` | `19.21` / `19.33` |
+| `32k` | `7.242 ± 0.007` | `4,525 ± 4` | `71.35 ± 0.05` | `7.561 ± 0.014` (`0.96×`) | `4,334` | `67.61 ± 0.04` | **`7.093 ± 0.006` (`1.02×`)** | **`4,620`** | `68.78 ± 0.09` | `19.42` / `19.60` |
+| `64k` | `15.550 ± 0.013` | `4,215 ± 4` | `69.79 ± 0.00` | **`15.324 ± 0.024` (`1.02×`)** | **`4,277`** | `67.04 ± 0.04` | **`14.318 ± 0.001` (`1.09×`)** | **`4,577`** | `68.23 ± 0.02` | `19.84` / `20.15` |
+| `128k` | `35.210 ± 0.031` | `3,723 ± 3` | `66.84 ± 0.05` | **`31.454 ± 0.005` (`1.12×`)** | **`4,167`** | `65.92 ± 0.05` | **`29.404 ± 0.012` (`1.20×`)** | **`4,458`** | **`67.44 ± 0.07` (`+0.9%`)** | `20.68` / `21.24` |
+| `256k` | `88.681 ± 0.087` | `2,956 ± 3` | `61.86 ± 0.31` | **`66.982 ± 0.003` (`1.32×`)** | **`3,914`** | **`64.51 ± 0.00` (`+4.3%`)** | **`63.069 ± 0.032` (`1.41×`)** | **`4,156`** | **`65.33 ± 0.01` (`+5.6%`)** | `21.52` / `22.07` |
 
-### 2B.2 `GGUF Q4_K_M` 52-Layer `CUDAGraph` `Decode TPS`, `TPOT`, & Peak VRAM (`1k → 256k`)
+*Native `llama.cpp` Engineering Highlights*: Replacing scalar `P = 16` GQA inner loops in `nope-indexer.cu` with `nvcuda::wmma` FP16 TensorCore `16×16×16` fragments + 128-bit `uint4` vectorized global loads (`TOK_STEP = 4`, odd-stride bank-conflict-free shared memory `< 48 KiB`), single-warp Split-K (`64` splits) decode, and dynamic `ub_seq_info` chunk offsets (`0` `sched_graph_realloc` mid-prefill rebuilds) accelerated `32k` sparse prefill by **`2.16×` (`2,020 → 4,334–4,620 tok/s`)**, saving **`21.70 s` (`4k`) to `25.61 s` (`1k`)** per `256k` prompt while keeping total VRAM at **`22.07 GiB`** (`swa_full = false`).
 
-| Horizon | Full Attn Decode TPS (`tok/s ± 1σ`, TPOT) | `4k` Default (`BG ON`) Decode TPS (`± 1σ`, vs Full) | `4k` (`BG OFF`) Decode TPS (`± 1σ`, vs Full) | `1k` (`BG ON`) Decode TPS (`± 1σ`, vs Full) | `1k` (`BG OFF`) Decode TPS (`± 1σ`, vs Full) | Peak VRAM Full / Sparse (`GiB`) |
+### 2B.1 In-Repo `GGUF Q4_K_M` Static-KV + 52-Layer `CUDAGraph` End-to-End `TTFT` & `Prefill` (`1k → 256k`)
+
+Executed on `GGUFQ4StaticCUDAGraphRunner` (`15.74 GiB` `Q4_K`/`Q6_K` weights, `78 MiB` ring `SWA-2048` + `3.25 GiB` Global `BF16` KV + `72 B/vec` `INT4 Q4_0` Index Cache, single captured 52-layer `torch.cuda.CUDAGraph`, `prefill_chunk_size = 8,192`, `3` warmup + `32` timed decode tokens, `r = 2` empirical `±1σ` SE):
+
+| Horizon | Full Attn TTFT (`s ± 1σ`) | Full Attn Prefill (`tok/s ± 1σ`) | **`4k` Default (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full)** | **`4k` (`BG OFF`) Prefill (`tok/s ± 1σ`)** | `1k` (`BG OFF`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) Prefill (`tok/s ± 1σ`) | `4k` (`[Exp] BG v2`) TTFT (`s ± 1σ`, vs Full) | `1k` (`[Exp] BG v2`) TTFT (`s ± 1σ`, vs Full) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1k` | `0.327 ± 0.001` | `3,134 ± 11` | `0.332 ± 0.001` (`0.99×`) | `3,088 ± 8` | `0.334 ± 0.002` (`0.98×`) | `3,067 ± 15` | `0.334 ± 0.001` (`0.98×`) | `0.333 ± 0.002` (`0.98×`) |
+| `2k` | `0.602 ± 0.019` | `3,408 ± 107` | **`0.592 ± 0.000` (`1.02×`)** | `3,461 ± 1` | **`0.592 ± 0.002` (`1.02×`)** | `3,457 ± 11` | **`0.592 ± 0.002` (`1.02×`)** | `1.037 ± 0.431` (`0.58×`) |
+| `4k` | `1.155 ± 0.000` | `3,548 ± 1` | `1.171 ± 0.000` (`0.99×`) | `3,499 ± 1` | `1.170 ± 0.001` (`0.99×`) | `3,500 ± 3` | `1.172 ± 0.000` (`0.98×`) | `1.183 ± 0.001` (`0.98×`) |
+| `8k` | `2.303 ± 0.002` | `3,557 ± 3` | `2.357 ± 0.000` (`0.98×`) | `3,476 ± 0` | `2.336 ± 0.001` (`0.99×`) | `3,506 ± 1` | `2.371 ± 0.000` (`0.97×`) | `2.350 ± 0.001` (`0.98×`) |
+| `16k` | `4.683 ± 0.001` | `3,499 ± 1` | `4.732 ± 0.001` (`0.99×`) | `3,463 ± 1` | **`4.681 ± 0.000` (`1.00×`)** | `3,500 ± 0` | `4.765 ± 0.001` (`0.98×`) | `4.911 ± 0.199` (`0.95×`) |
+| `32k` | `9.642 ± 0.007` | `3,399 ± 2` | **`9.489 ± 0.005` (`1.02×`)** | `3,453 ± 2` | **`9.377 ± 0.002` (`1.03×`)** | `3,494 ± 1` | **`9.566 ± 0.003` (`1.01×`)** | **`9.634 ± 0.195` (`1.00×`)** |
+| `64k` | `20.402 ± 0.030` | `3,212 ± 5` | **`19.030 ± 0.003` (`1.07×`)** | `3,444 ± 1` | **`18.788 ± 0.001` (`1.09×`)** | `3,488 ± 0` | **`19.408 ± 0.210` (`1.05×`)** | **`18.915 ± 0.005` (`1.08×`)** |
+| `128k` | `45.198 ± 0.056` | `2,900 ± 4` | **`38.163 ± 0.006` (`1.18×`)** | `3,435 ± 1` | **`37.708 ± 0.014` (`1.20×`)** | `3,476 ± 1` | **`38.738 ± 0.204` (`1.17×`)** | **`39.004 ± 1.081` (`1.16×`)** |
+| `256k` | `107.277 ± 0.031` | `2,444 ± 1` | **`76.741 ± 0.002` (`1.40×`)** | **`3,416 ± 0`** | **`75.791 ± 0.008` (`1.42×`)** | **`3,459 ± 0`** | **`77.522 ± 0.007` (`1.38×`)** | **`76.291 ± 0.010` (`1.41×`)** |
+
+### 2B.2 In-Repo `GGUF Q4_K_M` 52-Layer `CUDAGraph` `Decode TPS`, `TPOT`, & Peak VRAM (`1k → 256k`)
+
+| Horizon | Full Attn Decode TPS (`tok/s ± 1σ`, TPOT) | **`4k` Default (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full)** | `1k` (`BG OFF`) Decode TPS (`± 1σ`, vs Full) | `4k` (`[Exp] BG v2`) Decode TPS (`± 1σ`, vs Full) | `1k` (`[Exp] BG v2`) Decode TPS (`± 1σ`, vs Full) | Peak VRAM Full / Sparse (`GiB`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `1k` | `56.05 ± 0.05` (`17.84 ms`) | `54.70 ± 0.03` (`-2.4%`) | `53.87 ± 0.08` (`-3.9%`) | `53.79 ± 0.07` (`-4.0%`) | `53.73 ± 0.03` (`-4.1%`) | `20.00` / `20.20` |
-| `2k` | `54.96 ± 0.04` (`18.20 ms`) | `54.43 ± 0.01` (`-1.0%`) | `53.65 ± 0.03` (`-2.4%`) | `53.54 ± 0.00` (`-2.6%`) | `53.59 ± 0.01` (`-2.5%`) | `20.16` / `20.39` |
-| `4k` | `54.59 ± 0.03` (`18.32 ms`) | `53.98 ± 0.04` (`-1.1%`) | `53.44 ± 0.03` (`-2.1%`) | `53.50 ± 0.00` (`-2.0%`) | `53.58 ± 0.00` (`-1.9%`) | `20.49` / `20.76` |
-| `8k` | `54.45 ± 0.03` (`18.37 ms`) | `53.93 ± 0.02` (`-1.0%`) | `53.43 ± 0.02` (`-1.9%`) | `53.43 ± 0.00` (`-1.9%`) | `53.53 ± 0.02` (`-1.7%`) | `21.21` / `21.58` |
-| `16k` | `54.35 ± 0.10` (`18.40 ms`) | `53.81 ± 0.00` (`-1.0%`) | `53.40 ± 0.04` (`-1.7%`) | `53.38 ± 0.01` (`-1.8%`) | `53.50 ± 0.00` (`-1.6%`) | `21.27` / `21.64` |
-| `32k` | `54.25 ± 0.03` (`18.43 ms`) | `53.54 ± 0.03` (`-1.3%`) | `53.37 ± 0.01` (`-1.6%`) | `53.17 ± 0.05` (`-2.0%`) | `53.42 ± 0.01` (`-1.5%`) | `21.27` / `21.64` |
-| `64k` | `53.69 ± 0.05` (`18.63 ms`) | `53.21 ± 0.01` (`-0.9%`) | `53.17 ± 0.00` (`-1.0%`) | `52.74 ± 0.01` (`-1.8%`) | `53.28 ± 0.01` (`-0.8%`) | `21.27` / `21.64` |
-| `128k` | `52.15 ± 0.10` (`19.18 ms`) | **`52.64 ± 0.01` (`+0.9%`)** | **`52.81 ± 0.04` (`+1.3%`)** | `51.85 ± 0.00` (`-0.6%`) | **`52.88 ± 0.03` (`+1.4%`)** | `21.27` / `21.65` |
-| `256k` | `49.08 ± 0.01` (`20.37 ms`) | **`51.77 ± 0.00` (`+5.5%`)** | **`52.09 ± 0.01` (`+6.1%`)** | **`50.14 ± 0.01` (`+2.2%`)** | **`52.18 ± 0.02` (`+6.3%`)** | `21.27` / `21.66` |
-
-*Key `GGUF Q4_K_M` Finding*: Just like `vLLM NVFP4`, `GGUF Q4_K_M` exhibits the exact `39-SWA-2048` saturation step at `1k → 2k` (`56.05 → 54.96 tok/s`) and quadratic prefill collapse on `Full Attention` (`3,567 → 2,444 tok/s`, **`-31.5%`** by `256k`, `107.24 s` TTFT). `NoPE-Indexer` locks prefill flat at **`3,298–3,369 tok/s`** (`79.49 s` `4k ON` / `78.85 s` `4k OFF` / `77.82 s` `1k OFF`, **`1.35×–1.38×` faster**, saving **`27.7–29.4 s`** per `256k` prompt) and overtakes `Full Attention` decode from `128k` onward, reaching **`51.77–52.18 tok/s (+5.5%..+6.3%)`** at `256k` (`19.16–19.32 ms` vs `20.37 ms` TPOT).
+| `1k` | `55.74 ± 0.07` (`17.94 ms`) | `55.47 ± 0.06` (`-0.5%`) | `54.98 ± 0.05` (`-1.4%`) | `55.48 ± 0.07` (`-0.5%`) | `54.91 ± 0.06` (`-1.5%`) | `20.00` / `20.18` |
+| `2k` | `54.59 ± 0.02` (`18.32 ms`) | **`55.22 ± 0.01` (`+1.2%`)** | **`54.75 ± 0.01` (`+0.3%`)** | **`55.22 ± 0.01` (`+1.2%`)** | **`54.80 ± 0.01` (`+0.4%`)** | `20.16` / `20.40` |
+| `4k` | `54.29 ± 0.04` (`18.42 ms`) | **`54.76 ± 0.01` (`+0.9%`)** | **`54.76 ± 0.04` (`+0.9%`)** | **`54.66 ± 0.02` (`+0.7%`)** | **`54.73 ± 0.02` (`+0.8%`)** | `20.49` / `20.79` |
+| `8k` | `54.15 ± 0.01` (`18.47 ms`) | **`54.71 ± 0.00` (`+1.0%`)** | **`54.73 ± 0.03` (`+1.1%`)** | **`54.60 ± 0.03` (`+0.8%`)** | **`54.66 ± 0.01` (`+0.9%`)** | `21.21` / `21.63` |
+| `16k` | `54.25 ± 0.02` (`18.43 ms`) | **`54.68 ± 0.02` (`+0.8%`)** | **`54.74 ± 0.01` (`+0.9%`)** | **`54.60 ± 0.03` (`+0.6%`)** | **`54.65 ± 0.04` (`+0.7%`)** | `21.27` / `21.69` |
+| `32k` | `53.92 ± 0.05` (`18.55 ms`) | **`54.63 ± 0.01` (`+1.3%`)** | **`54.68 ± 0.00` (`+1.4%`)** | **`54.54 ± 0.01` (`+1.1%`)** | **`54.57 ± 0.02` (`+1.2%`)** | `21.27` / `21.69` |
+| `64k` | `53.48 ± 0.06` (`18.70 ms`) | **`54.43 ± 0.03` (`+1.8%`)** | **`54.52 ± 0.05` (`+1.9%`)** | **`54.31 ± 0.02` (`+1.6%`)** | **`54.21 ± 0.02` (`+1.4%`)** | `21.27` / `21.70` |
+| `128k` | `51.97 ± 0.04` (`19.24 ms`) | **`54.11 ± 0.04` (`+4.1%`)** | **`54.12 ± 0.01` (`+4.1%`)** | **`53.91 ± 0.01` (`+3.7%`)** | **`53.61 ± 0.01` (`+3.2%`)** | `21.27` / `21.70` |
+| `256k` | `49.07 ± 0.03` (`20.38 ms`) | **`53.41 ± 0.00` (`+8.8%`)** | **`53.44 ± 0.01` (`+8.9%`)** | **`53.05 ± 0.02` (`+8.1%`)** | **`52.38 ± 0.03` (`+6.7%`)** | `21.27` / `21.70` |
 
 ---
 
@@ -179,10 +207,14 @@ Executed on a single `32.6 GiB` RTX 5090 (`chunk_size = 8,192`, `BoundedSlidingW
 | **`BF16 Full Attention` (Ref)** | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | **`100.00 ± 0.00%`** |
 | `NVFP4 Full Attention` | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
 | `NVFP4 + NoPE-Indexer` (`BG ON`, `FP4` Cache) | `8,192` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
-| **`NVFP4 + NoPE-Indexer` (`BG ON`, Default)** | **`4,096`** | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `96.92 ± 3.08%` | `99.23 ± 0.77%` | **`99.04 ± 0.79%`** |
-| `NVFP4 + NoPE-Indexer` (`BG OFF`, `FP4` Cache) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `98.46 ± 1.54%` | `99.23 ± 0.77%` | `99.42 ± 0.43%` |
-| `NVFP4 + NoPE-Indexer` (`BG ON`, Extreme) | `1,024` | `89.23 ± 8.04%` | `98.46 ± 1.54%` | `89.23 ± 8.04%` | `89.23 ± 8.04%` | `91.54 ± 3.45%` |
-| `NVFP4 + NoPE-Indexer` (`BG OFF`, Extreme) | `1,024` | `92.31 ± 7.69%` | `96.92 ± 3.08%` | `96.15 ± 3.85%` | `89.23 ± 8.04%` | `93.65 ± 2.98%` |
+| **`NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `BG OFF` Default)** | **`4,096`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`98.46 ± 1.54%`** | **`99.62 ± 0.38%`** |
+| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `[Exp] BG v2 +12.5%`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `98.46 ± 1.54%` | `99.23 ± 0.77%` | **`99.42 ± 0.43%`** |
+| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `[Exp] BG v2 +12.5%`) | `1,024` | `92.31 ± 7.69%` | `97.69 ± 2.31%` | `96.15 ± 3.85%` | **`96.92 ± 3.08%`** | **`95.77 ± 2.30%`** |
+| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `BG OFF` Extreme) | `1,024` | `92.31 ± 7.69%` | `98.46 ± 1.54%` | `88.46 ± 8.31%` | `88.46 ± 8.31%` | `91.92 ± 3.47%` |
+| `NVFP4 + NoPE-Indexer` (`FP4` Cache, Legacy `BG v1`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `96.92 ± 3.08%` | `99.23 ± 0.77%` | `99.04 ± 0.79%` |
+| `NVFP4 + NoPE-Indexer` (`FP4` Cache, `BG OFF`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `98.46 ± 1.54%` | `99.23 ± 0.77%` | `99.42 ± 0.43%` |
+| `NVFP4 + NoPE-Indexer` (`FP4` Cache, Legacy `BG v1`) | `1,024` | `89.23 ± 8.04%` | `98.46 ± 1.54%` | `89.23 ± 8.04%` | `89.23 ± 8.04%` | `91.54 ± 3.45%` |
+| `NVFP4 + NoPE-Indexer` (`FP4` Cache, `BG OFF`) | `1,024` | `92.31 ± 7.69%` | `96.92 ± 3.08%` | `96.15 ± 3.85%` | `89.23 ± 8.04%` | `93.65 ± 2.98%` |
 | `GGUF Q4_K_M Full Attention` | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
 | `GGUF Q4_K_M + NoPE-Indexer` (`BG ON`, `INT4` Cache) | `8,192` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | `99.23 ± 0.77%` | `99.62 ± 0.27%` |
 | **`GGUF Q4_K_M + NoPE-Indexer` (`BG ON`, Default)** | **`4,096`** | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `97.69 ± 2.31%` | `96.15 ± 3.85%` | **`98.46 ± 1.11%`** |
@@ -199,12 +231,37 @@ Unlike finite-sample binary QA suites, exact per-token softcapped logit KL (`fin
 | **`BF16` + `NoPE-Indexer` (`FP4` Cache, Ref)** | `0.0000` | `0.0023 ± 0.0005` | `0.0051 ± 0.0009` | `0.0125 ± 0.0039` | `0.0238 ± 0.0078` | `0.0466 ± 0.0188` | `0.0998` |
 | **`GGUF Q4_K_M` Intra-Backbone (`BG ON`, `INT4`)** | — | `0.0063 ± 0.0043` | `0.0088 ± 0.0044` | `0.0174 ± 0.0048` | `0.0287 ± 0.0059` | `0.0538 ± 0.0122` | **`0.0772`** |
 | `GGUF Q4_K_M` Intra-Backbone (`BG OFF`, `INT4`) | — | `0.0056 ± 0.0036` | `0.0106 ± 0.0048` | `0.0184 ± 0.0056` | `0.0299 ± 0.0075` | `0.0556 ± 0.0130` | `0.0846` |
-| **`NVFP4` Intra-Backbone (`BG ON`, `FP4`)** | — | `0.0291 ± 0.0142` | `0.0348 ± 0.0170` | `0.0425 ± 0.0159` | `0.0594 ± 0.0191` | `0.0896 ± 0.0267` | **`0.1214`** |
-| `NVFP4` Intra-Backbone (`BG OFF`, `FP4`) | — | `0.0291 ± 0.0140` | `0.0357 ± 0.0182` | `0.0440 ± 0.0169` | `0.0593 ± 0.0195` | `0.0913 ± 0.0285` | `0.1253` |
+| **`NVFP4` Intra-Backbone (`INT4 Q4_0` Default, `BG OFF`)** | — | `0.0282 ± 0.0138` | `0.0359 ± 0.0173` | **`0.0452 ± 0.0177`** | `0.0641 ± 0.0242` | `0.0920 ± 0.0303` | `0.1122` |
+| **`NVFP4` Intra-Backbone (`INT4 Q4_0`, `[Exp] BG v2 +12.5%`)** | — | **`0.0282 ± 0.0140`** | **`0.0327 ± 0.0140`** | **`0.0427 ± 0.0169`** | **`0.0606 ± 0.0217`** | **`0.0843 ± 0.0253`** | `0.1123` |
+| `NVFP4` Intra-Backbone (`FP4`, Legacy `BG v1`) | — | `0.0291 ± 0.0142` | `0.0348 ± 0.0170` | `0.0425 ± 0.0159` | `0.0594 ± 0.0191` | `0.0896 ± 0.0267` | `0.1214` |
+| `NVFP4` Intra-Backbone (`FP4`, `BG OFF`) | — | `0.0291 ± 0.0140` | `0.0357 ± 0.0182` | `0.0440 ± 0.0169` | `0.0593 ± 0.0195` | `0.0913 ± 0.0285` | `0.1253` |
 | **`GGUF Q4_K_M` End-to-End vs `BF16_Full` (`BG ON`)** | **`0.0556 ± 0.0290`** | `0.0601 ± 0.0333` | `0.0608 ± 0.0328` | `0.0632 ± 0.0291` | `0.0777 ± 0.0320` | `0.1019 ± 0.0368` | `0.1067` |
 | **`NVFP4` End-to-End vs `BF16_Full` (`BG ON`)** | **`0.1724 ± 0.1490`** | `0.1798 ± 0.1569` | `0.2034 ± 0.1771` | `0.2166 ± 0.1819` | `0.2426 ± 0.1920` | `0.2924 ± 0.2169` | `0.1233` |
 
 **Physical Explanation (`W4A16 + Q6_K` vs `W4A4`)**: Because BOTH backbones use the identical uncompressed `BF16` main KV cache, identical `72 B/vec` 4-bit Index Cache, and identical `68.38 MiB` `NoPE-Indexer`, the **`3.10×` lower dense quantization floor** (`0.0556` vs `0.1724`) and **`2.0×–5.2×` lower intra-backbone sparse KL** on `GGUF Q4_K_M` isolate backbone quantization physics: `GGUF Q4_K_M` keeps activations smooth in `W4A16` and promotes sensitive projections (`v_proj`, `down_proj`, `lm_head`) to `Q6_K`, whereas `NVFP4` quantizes all 156 MLP activations dynamically to `FP4` (`W4A4`), creating discrete activation step boundaries that amplify tiny attention-output perturbations across 52 layers.
+
+### 4.3 High-Power `n = 233` (`>= 200`) Paired `[Experimental]` `bg_budget_ratio` Sweep on 30.5B `NVFP4` (`INT4 Q4_0`)
+
+To eliminate between-item variance masking (`±6–9%` unpaired binomial SE on `n = 28..60` QA sets), [`scripts/run_int4_quality_and_paired_bg_sweep.py`](../scripts/run_int4_quality_and_paired_bg_sweep.py) evaluated `PairedBGRatioSweepEvaluator` (`10,000` paired bootstrap resamples, tie-corrected Wilcoxon signed-rank test, exact log-space binomial sign test) across **`n = 233` strictly paired items** on `Muse-Glimmer-1.5-30B-NVFP4` (`INT4 Q4_0` Index Cache, 30B-calibrated upper-tail-truncated anisotropic parameters `tau_sharp = 0.25`, `margin_sharp = 0.15`, `variance_scale = 0.35`, `merge_logit_bias = -1.25`):
+- **`168` diffuse long-context `32k` windows** (`14` held-out `32k` sequences × `12` non-overlapping `64`-token suffix windows = `10,752` tokens across `long_context_eval_32k`, `diffuse_long_doc_aggregation`, `long_cot_math_code_reasoning`, `multihop_variable_chain`, and `uuid_multikey_retrieval`), plus
+- **`65` multi-horizon `RULER` items** (`13` subtasks × `5` strata across `16k, 32k, 64k`: `55` `ruler_sharp_needle` + `10` `ruler_freq_aggregation` `cwe`/`fwe` items).
+
+| Exact Budget | `bg_budget_ratio` (`+r_bg`) | Exact `P=16` Pages (`dyn`) | Additive `C_bg` | Mean Softcapped KL (`n=233`) | Paired `Δ_KL ± 1σ_paired` | `95%` Bootstrap CI (`Δ_KL`) | Wilcoxon `p` (2-sided / 1-sided) | Sign Test (`+ / -`, `p`) | `ruler_sharp_needle` `Δ_KL` (`n=55`) | `long_context_eval_32k` `Δ_KL` (`n=72`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `4,096` | `0.0` (`BG OFF` Default) | `256` (`224`) | `+0` | `0.035004` | `+0.000000 ± 0.000000` | `[+0.000000, +0.000000]` | `1.00e+00` | `0 / 0` (`1.00`) | `+0.00000` | `+0.00000` |
+| `4,096` | `0.03125` (`+3.125%`) | `256` (`224`) | `+128` | `0.034762` | `-0.000242 ± 0.000713` | `[-0.001646, +0.001117]` | `8.80e-01` / `5.61e-01` | `120 / 113` (`0.694`) | `-0.00020` | `-0.00178` |
+| `4,096` | `0.0625` (`+6.25%`) | `256` (`224`) | `+256` | `0.034316` | `-0.000688 ± 0.000787` | `[-0.002221, +0.000853]` | **`4.42e-02` / `2.21e-02`** | **`98 / 135` (`0.0182`)** | **`-0.00029`** | `-0.00124` |
+| **`4,096`** | **`0.125` (`+12.5%`, Default `BG=1`)** | **`256` (`224`)** | **`+512`** | **`0.033279` (`-4.9%`)** | **`-0.001725 ± 0.000740`** | **`[-0.003266, -0.000370]`** | **`1.87e-03` / `9.33e-04`** | **`95 / 138` (`5.82e-03`)** | **`-0.00036`** | **`-0.00253` (`p=0.023`)** |
+| `4,096` | `0.25` (`+25.0%`) | `256` (`224`) | `+1,024` | `0.032905` (`-6.0%`) | `-0.002099 ± 0.000959` | `[-0.004100, -0.000392]` | **`1.81e-03` / `9.06e-04`** | **`95 / 138` (`5.82e-03`)** | `-0.00035` | `-0.00253` (`p=0.023`) |
+| `1,024` | `0.0` (`BG OFF` Extreme) | `64` (`48`) | `+0` | `0.116823` | `+0.000000 ± 0.000000` | `[+0.000000, +0.000000]` | `1.00e+00` | `0 / 0` (`1.00`) | `+0.00000` | `+0.00000` |
+| `1,024` | `0.03125` (`+3.125%`) | `64` (`48`) | `+32` | **`0.082287` (`-29.6%`)** | `-0.034536 ± 0.023680` | `[-0.086386, +0.000544]` | **`3.20e-02` / `1.60e-02`** | `105 / 128` (`0.149`) | `-0.14017` | `+0.00380` |
+| `1,024` | `0.0625` (`+6.25%`) | `64` (`48`) | `+64` | `0.097244` (`-16.8%`) | `-0.019578 ± 0.016564` | `[-0.056791, +0.002118]` | `7.66e-01` / `3.83e-01` | `114 / 119` (`0.793`) | `-0.08409` | `+0.00727` |
+| `1,024` | `0.125` (`+12.5%`) | `64` (`48`) | `+128` | `0.098691` (`-15.5%`) | `-0.018131 ± 0.016245` | `[-0.054143, +0.002060]` | `9.87e-01` / `5.07e-01` | `114 / 119` (`0.793`) | `-0.07726` | `+0.00392` |
+| `1,024` | `0.25` (`+25.0%`) | `64` (`48`) | `+256` | `0.086697` (`-25.8%`) | `-0.030126 ± 0.021010` | `[-0.075932, +0.001178]` | `4.79e-01` / `2.39e-01` | `109 / 124` (`0.359`) | `-0.12557` | `+0.00519` |
+
+**Honest Empirical Synthesis (`BG OFF` Default vs. `[Experimental]` `BG v2 +12.5%`)**:
+1. **`+12.5%` (`MUSE_SPARSE_BG_BUDGET_RATIO=0.125`) Is the Exact Statistical & Granularity Knee When `BG=1`**: At `B = 4,096`, `softcapped_kl` decreases strictly monotonically across `0% → 3.125% → 6.25% → 12.5% → 25%`, reaching **`p = 1.87 × 10^-3`** (`95% CI = [-0.00327, -0.00037]`, `138` wins vs `95` losses) at `+12.5%` (`m = 0`, `B_bg = 64` at `32k`), with **zero sharp-needle KL loss** (`ruler_sharp_needle` `0.00130 → 0.00094`) and **improved greedy `RULER 16k–128k` at `1k` (`91.92% → 95.77%`, `100.00%` NIAH at `32k–128k`)**.
+2. **Why `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) Remains the Strict Production Default**: At `B = 4,096`, `BG OFF` already achieves **`99.62 ± 0.38%`** on `RULER 16k–128k`, runs **`2.10 s` faster at `256k` `vLLM` (`26.60 s` vs `28.69 s`, `0.0%` `1k` prefill tax)**, matches native C++/CUDA `llama.cpp` directly, and avoids smoothing extreme high-entropy random-UUID token continuations (`uuid_multikey_retrieval` ground-truth `token_nll` `18.95 → 19.22 nats`, whereas `ruler_freq_aggregation` NLL improves `0.432 → 0.399..0.376 nats`, `p = 0.0195`). Keeping Background Summary `[Experimental]` (default `OFF`) gives production users maximum speed out-of-the-box while preserving an empirically validated `+12.5%` opt-in for diffuse aggregation and teacher-KL alignment.
 
 ---
 

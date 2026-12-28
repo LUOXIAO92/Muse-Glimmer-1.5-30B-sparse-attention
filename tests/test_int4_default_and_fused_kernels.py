@@ -234,6 +234,30 @@ class TestInt4DefaultAndFusedKernels(unittest.TestCase):
                     0.99999,
                 )
 
+            # Verify `@torch.inference_mode()` safety (vLLM profile_run / execute_model creates inference tensors
+            # that do not track autograd `_version` counters):
+            with torch.inference_mode():
+                inf_indexer = NoPEPageIndexer(
+                    hidden_size=6656,
+                    num_kv_heads=2,
+                    num_q_heads_per_kv=2,
+                    head_dim=128,
+                    use_head_proj=True,
+                    param_dtype=torch.bfloat16,
+                    device=dev,
+                ).eval()
+                inf_indexer.load_state_dict(saved_sd)
+                h_inf = h.clone()
+                q_inf, k_inf, hw_inf = inf_indexer.project_qkh_fused_tokens(h_inf)
+                self.assertEqual(tuple(q_inf.shape), (38, 2, 2, 128))
+                self.assertEqual(tuple(k_inf.shape), (38, 2, 128))
+                assert hw_inf is not None
+                self.assertEqual(tuple(hw_inf.shape), (38, 2, 2))
+                self.assertGreater(
+                    float(F.cosine_similarity(q_inf.reshape(1, -1), q_ref_tok.reshape(1, -1)).item()),
+                    0.99999,
+                )
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Triton kernel & zero-sync tests")
     def test_03_zero_sync_triton_slot_mapping_and_session_append_parity_cuda(self) -> None:
         dev = torch.device("cuda")

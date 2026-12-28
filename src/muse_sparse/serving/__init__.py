@@ -7,6 +7,7 @@ from .triton_nope_decode import (
     run_triton_decode_score_4bit,
     run_triton_p16_splitk_decode,
     run_triton_score_prefill_tiles_p16_quant,
+    update_paged_bg_v2_blk64_triton,
     update_v3_subblock4_cache_static_decode as update_nope_subblock4_cache_static_decode,
 )
 from .vllm_plugin import (
@@ -46,4 +47,5 @@ __all__ = [
     "run_triton_p16_splitk_decode",
     "run_triton_score_prefill_tiles_p16_quant",
     "update_nope_subblock4_cache_static_decode",
+    "update_paged_bg_v2_blk64_triton",
 ]

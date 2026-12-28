@@ -199,6 +199,7 @@ class TestPublicReleaseHygiene(unittest.TestCase):
         self.assertEqual(
             sorted(p.name for p in (REPO_ROOT / "results").iterdir()),
             [
+                "int4_operator_fusion_and_bg_ratio_benchmarks.json",
                 "nope_indexer_e2e_speed_and_swa_breakdown.json",
                 "nope_indexer_quantized_benchmarks.json",
             ],

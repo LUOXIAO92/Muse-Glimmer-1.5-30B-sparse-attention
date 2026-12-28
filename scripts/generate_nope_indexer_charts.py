@@ -40,6 +40,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_METRICS_JSON = REPO_ROOT / "results" / "nope_indexer_quantized_benchmarks.json"
 DEFAULT_E2E_JSON = REPO_ROOT / "results" / "nope_indexer_e2e_speed_and_swa_breakdown.json"
+DEFAULT_TASK49_JSON = REPO_ROOT / "results" / "int4_operator_fusion_and_bg_ratio_benchmarks.json"
 DEFAULT_HERO_PNG = REPO_ROOT / "assets" / "nope_indexer_quantized_hero.png"
 DEFAULT_E2E_PNG = REPO_ROOT / "assets" / "nope_indexer_e2e_speed_and_breakdown.png"
 DEFAULT_E2E_LINEAR_X_PNG = REPO_ROOT / "assets" / "nope_indexer_e2e_speed_linear_x_comparison.png"
@@ -178,11 +179,11 @@ def render_quantized_hero_chart(
     nv_gib = float(hw["native_nvfp4_backbone"]["parameter_gib"])
     q4_gib = float(hw["gguf_q4_backbone"]["packed_weight_gib"])
     pk_nv = float(hw["peak_vram_gib"]["nvfp4_prefill_1k_128k"])
-    pk_q4_256 = float(sc_q4["nope_indexer_4k_bg_on"]["256k"]["peak_vram_gib"])
+    pk_q4_256 = float(sc_q4["nope_indexer_4k_bg_off"]["256k"]["peak_vram_gib"])
 
     fig.suptitle(
-        "NoPE-Indexer on 4-Bit Muse-Glimmer-1.5-30B (1k→256k NVFP4 vLLM & GGUF Q4_K_M CUDAGraph) vs BF16 Full",
-        fontsize=14.0,
+        "NoPE-Indexer on 4-Bit Muse-Glimmer-1.5-30B (1k→256k vLLM 0.36.0, Native llama.cpp & GGUF Q4_K_M) vs BF16 Full",
+        fontsize=13.8,
         fontweight="bold",
         y=0.968,
         color=TEXT_DARK,
@@ -190,12 +191,12 @@ def render_quantized_hero_chart(
     fig.text(
         0.5,
         0.910,
-        f"Identical {idx_mib:.2f} MiB FP8 NoPE-Indexer (0 Retraining)  •  1k→256k All-Linear E2E Speed (vLLM NVFP4 & 52-Layer CUDAGraph GGUF Q4_K_M) + 4-Bit Accuracy Parity\n"
-        f"Uncompressed BF16 Main KV (1,664 MiB @ 128k, 78 MiB Bounded SWA-2048) + 4-Bit Index Cache (58.5 MiB @ 128k)  •  "
-        f"NVFP4 ({nv_gib:.2f} GiB, {pk_nv:.1f} GiB @ 128k) & GGUF Q4 ({q4_gib:.2f} GiB, {pk_q4_256:.1f} GiB @ 256k)  •  ±1σ SE",
+        f"Identical {idx_mib:.2f} MiB FP8 NoPE-Indexer (0 Retraining)  •  Default INT4 (Q4_0, 72 B/vec, 58.5 MiB @ 128k) Index Cache + Default BG OFF (Opt-In [Experimental] BG v2 +12.5%)\n"
+        f"Uncompressed BF16 Main KV (1,664 MiB @ 128k, 78 MiB Bounded SWA-2048)  •  "
+        f"vLLM 0.36.0 NVFP4 ({nv_gib:.2f} GiB), Native C++/CUDA llama.cpp (22.1 GiB @ 256k) & GGUF Q4 ({q4_gib:.2f} GiB, {pk_q4_256:.1f} GiB @ 256k)  •  ±1σ SE",
         ha="center",
         va="center",
-        fontsize=8.55,
+        fontsize=8.45,
         linespacing=1.38,
         color=TEXT_MUTED,
     )
@@ -217,23 +218,23 @@ def render_quantized_hero_chart(
 
     q4_hero_curves = [
         ("full_attention", "GGUF Q4 Full", C_Q4_FULL, "o", "--", 1.9),
-        ("nope_indexer_4k_bg_on", "GGUF Q4 4k ON", C_Q4_4K, "s", "-", 2.0),
-        ("nope_indexer_1k_bg_off", "GGUF Q4 1k OFF", C_Q4_1K, "^", ":", 1.8),
+        ("nope_indexer_4k_bg_off", "GGUF Q4 4k (INT4 Def)", C_Q4_4K, "s", "-", 2.0),
+        ("nope_indexer_1k_bg_off", "GGUF Q4 1k (Extreme)", C_Q4_1K, "^", ":", 1.8),
     ]
     v_curves = [
         ("full_attention", "vLLM NVFP4 Full", C_FULL_RED, "o", "--", 2.2),
-        ("nope_indexer_4k_bg_on", "vLLM 4k (BG ON)", C_NV_4K, "s", "-", 2.3),
-        ("nope_indexer_4k_bg_off", "vLLM 4k (BG OFF)", C_TEAL, "D", "-.", 1.9),
-        ("nope_indexer_1k_bg_off", "vLLM 1k (BG OFF)", C_NV_1K, "^", ":", 1.9),
+        ("nope_indexer_4k_bg_off", "vLLM 4k (INT4 Def, BG OFF)", C_NV_4K, "s", "-", 2.3),
+        ("nope_indexer_4k_bg_on", "vLLM 4k ([Exp] BG v2 +12.5%)", C_TEAL, "D", "-.", 1.9),
+        ("nope_indexer_1k_bg_off", "vLLM 1k (Extreme, BG OFF)", C_NV_1K, "^", ":", 1.9),
     ]
 
     q4_full_ttft = [float(sc_q4["full_attention"][h]["ttft_s"]) for h in v_horizons]
-    q4_4on_ttft = [float(sc_q4["nope_indexer_4k_bg_on"][h]["ttft_s"]) for h in v_horizons]
-    ax_a1.fill_between(v_seq_k[6:], q4_4on_ttft[6:], q4_full_ttft[6:], color=C_Q4_FULL, alpha=0.08, zorder=1)
+    q4_4off_ttft = [float(sc_q4["nope_indexer_4k_bg_off"][h]["ttft_s"]) for h in v_horizons]
+    ax_a1.fill_between(v_seq_k[5:], q4_4off_ttft[5:], q4_full_ttft[5:], color=C_Q4_FULL, alpha=0.08, zorder=1)
 
     full_ttft = [float(sa_cfgs["full_attention"]["c1"][h]["ttft_s"]) for h in v_horizons]
-    s4on_ttft = [float(sa_cfgs["nope_indexer_4k_bg_on"]["c1"][h]["ttft_s"]) for h in v_horizons]
-    ax_a1.fill_between(v_seq_k[6:], s4on_ttft[6:], full_ttft[6:], color=C_FULL_RED, alpha=0.10, zorder=2)
+    s4off_ttft = [float(sa_cfgs["nope_indexer_4k_bg_off"]["c1"][h]["ttft_s"]) for h in v_horizons]
+    ax_a1.fill_between(v_seq_k[4:], s4off_ttft[4:], full_ttft[4:], color=C_FULL_RED, alpha=0.10, zorder=2)
 
     for key, label, col, mk, ls, lw in q4_hero_curves:
         ys = [float(sc_q4[key][h]["ttft_s"]) for h in v_horizons]
@@ -253,7 +254,7 @@ def render_quantized_hero_chart(
         )
 
     qf256 = float(sc_q4["full_attention"]["256k"]["ttft_s"])
-    q4on256 = float(sc_q4["nope_indexer_4k_bg_on"]["256k"]["ttft_s"])
+    q4off256 = float(sc_q4["nope_indexer_4k_bg_off"]["256k"]["ttft_s"])
     q1off256 = float(sc_q4["nope_indexer_1k_bg_off"]["256k"]["ttft_s"])
     f256 = sa_cfgs["full_attention"]["c1"]["256k"]
     s4on256 = sa_cfgs["nope_indexer_4k_bg_on"]["c1"]["256k"]
@@ -271,28 +272,28 @@ def render_quantized_hero_chart(
         arrowprops={"arrowstyle": "-", "color": C_Q4_FULL, "lw": 0.8},
     )
     ax_a1.annotate(
-        f"{q4on256:.1f}s / {q1off256:.1f}s\n({qf256/q4on256:.2f}× / {qf256/q1off256:.2f}×)",
-        xy=(256, q4on256), xytext=(264, 83.5),
+        f"{q4off256:.1f}s / {q1off256:.1f}s\n({qf256/q4off256:.2f}× / {qf256/q1off256:.2f}×)",
+        xy=(256, q4off256), xytext=(264, 83.5),
         fontsize=6.25, fontweight="bold", color=C_Q4_4K, ha="left", va="center",
         arrowprops={"arrowstyle": "-", "color": C_Q4_4K, "lw": 0.8},
     )
     ax_a1.annotate(
         f"{f256['ttft_s']:.1f}s\n(vLLM Full)",
-        xy=(256, float(f256["ttft_s"])), xytext=(264, 62.5),
+        xy=(256, float(f256["ttft_s"])), xytext=(264, 63.5),
         fontsize=6.4, fontweight="bold", color=C_FULL_RED, ha="left", va="center",
         arrowprops={"arrowstyle": "-", "color": C_FULL_RED, "lw": 0.8},
     )
     ax_a1.annotate(
-        f"{s4on256['ttft_s']:.1f}s ({sp_4on:.2f}×)",
-        xy=(256, float(s4on256["ttft_s"])), xytext=(264, 40.0),
-        fontsize=6.35, fontweight="bold", color=C_NV_4K, ha="left", va="center",
-        arrowprops={"arrowstyle": "-", "color": C_NV_4K, "lw": 0.8},
+        f"{s4on256['ttft_s']:.1f}s ({sp_4on:.2f}× BG v2)",
+        xy=(256, float(s4on256["ttft_s"])), xytext=(264, 41.0),
+        fontsize=6.2, fontweight="bold", color=C_TEAL, ha="left", va="center",
+        arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.8},
     )
     ax_a1.annotate(
         f"{s4off256['ttft_s']:.1f}s / {s1off256['ttft_s']:.1f}s\n({sp_4off:.2f}× / {sp_1off:.2f}×)",
-        xy=(256, float(s1off256["ttft_s"])), xytext=(264, 21.0),
-        fontsize=6.2, fontweight="bold", color=C_TEAL, ha="left", va="center",
-        arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.8},
+        xy=(256, float(s4off256["ttft_s"])), xytext=(264, 21.0),
+        fontsize=6.25, fontweight="bold", color=C_NV_4K, ha="left", va="center",
+        arrowprops={"arrowstyle": "-", "color": C_NV_4K, "lw": 0.8},
     )
 
     ax_a1.set_title("A1. 1k→256k E2E TTFT (Linear X & Y) ↓", fontsize=9.7, pad=10)
@@ -337,32 +338,33 @@ def render_quantized_hero_chart(
     q_drop_pct = 100.0 * (1.0 - q_p256 / q_p8)
 
     d_f256 = float(f256["per_stream_decode_tps"])
-    d_4on256 = float(s4on256["per_stream_decode_tps"])
+    d_4off256 = float(s4off256["per_stream_decode_tps"])
     d_1off256 = float(s1off256["per_stream_decode_tps"])
     qd_f256 = float(sc_q4["full_attention"]["256k"]["decode_tok_per_s"])
-    qd_4on256 = float(sc_q4["nope_indexer_4k_bg_on"]["256k"]["decode_tok_per_s"])
+    qd_4off256 = float(sc_q4["nope_indexer_4k_bg_off"]["256k"]["decode_tok_per_s"])
     qd_1off256 = float(sc_q4["nope_indexer_1k_bg_off"]["256k"]["decode_tok_per_s"])
 
     ax_a2.annotate(
         f"vLLM Full: -{drop_pct:.1f}%\n({f_p4:.1f}k→{f_p256:.2f}k)",
-        xy=(8, f_p256), xytext=(4.55, 5.55),
+        xy=(8, f_p256), xytext=(4.55, 5.85),
         fontsize=6.5, fontweight="bold", color=C_FULL_RED, ha="center", va="center",
         arrowprops={"arrowstyle": "->", "color": C_FULL_RED, "lw": 0.9},
     )
     ax_a2.annotate(
         f"GGUF Full: -{q_drop_pct:.1f}% ({q_p256:.2f}k)",
-        xy=(8, q_p256), xytext=(5.0, 2.25),
+        xy=(8, q_p256), xytext=(5.0, 2.35),
         fontsize=6.25, fontweight="bold", color=C_Q4_FULL, ha="center", va="center",
         arrowprops={"arrowstyle": "->", "color": C_Q4_FULL, "lw": 0.85},
     )
     ax_a2.text(
         0.025,
-        0.025,
-        "256k CUDAGraph Decode TPS (+vs Full):\n"
-        f"• vLLM NVFP4: {d_f256:.1f}→{d_4on256:.1f}–{d_1off256:.1f} (+{100*(d_4on256/d_f256-1):.1f}%..+{100*(d_1off256/d_f256-1):.1f}%)\n"
-        f"• GGUF Q4_K_M: {qd_f256:.1f}→{qd_4on256:.1f}–{qd_1off256:.1f} (+{100*(qd_4on256/qd_f256-1):.1f}%..+{100*(qd_1off256/qd_f256-1):.1f}%)",
+        0.022,
+        "256k Decode TPS & Native llama.cpp:\n"
+        f"• vLLM 0.36: {d_f256:.1f}→{d_4off256:.1f}–{d_1off256:.1f} (+{100*(d_4off256/d_f256-1):.1f}%..+{100*(d_1off256/d_f256-1):.1f}%)\n"
+        "• llama.cpp Q4_K_M: 88.7s→67.0s/63.1s (64.5–65.3 tok/s)\n"
+        f"• GGUF CUDAGraph: {qd_f256:.1f}→{qd_4off256:.1f}–{qd_1off256:.1f} (+{100*(qd_4off256/qd_f256-1):.1f}%)",
         transform=ax_a2.transAxes,
-        fontsize=6.2,
+        fontsize=5.95,
         ha="left",
         va="bottom",
         color=TEXT_DARK,
@@ -788,10 +790,10 @@ def render_quantized_hero_chart(
         },
     )
 
-    ax_d.set_title("D. Extreme 1k (1,024 Budget): Background Summary ON vs OFF (±1σ SE) ↑", pad=10)
+    ax_d.set_title("D. Extreme 1k (1,024 Budget): [Experimental] BG ON vs Default OFF (±1σ SE) ↑", pad=10)
     ax_d.set_xticks(xd)
     ax_d.set_xticklabels([s["label"] for s in suites_d], fontsize=8.5)
-    ax_d.set_xlabel("Same 68.38 MiB Checkpoint Toggled via MUSE_SPARSE_BACKGROUND_SUMMARY=1|0", labelpad=6)
+    ax_d.set_xlabel("Same 68.38 MiB Checkpoint • Default MUSE_SPARSE_BACKGROUND_SUMMARY=0 (Opt-In =1 BG v2 +12.5%)", labelpad=6)
     ax_d.set_ylabel("Accuracy (%) ± 1σ SE ↑")
     ax_d.set_ylim(0.0, 146.0)
     ax_d.set_yticks([0, 20, 40, 60, 80, 100])
@@ -838,8 +840,8 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
     sc_q4 = e2e["suite_c_gguf_q4_e2e_1k_256k"]["modes"]
 
     fig.suptitle(
-        "Muse-Glimmer-1.5-30B + NoPE-Indexer: All-Linear 1k→256k E2E Speed (NVFP4 & GGUF Q4_K_M) & 39-SWA Breakdown",
-        fontsize=14.6,
+        "Muse-Glimmer-1.5-30B + NoPE-Indexer: All-Linear 1k→256k E2E Speed (vLLM 0.36.0, Native llama.cpp & GGUF) & 39-SWA Breakdown",
+        fontsize=14.1,
         fontweight="bold",
         y=0.970,
         color=TEXT_DARK,
@@ -847,11 +849,11 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
     fig.text(
         0.5,
         0.918,
-        "Single 32.6 GiB RTX 5090 (Blackwell)  •  Production vLLM V1 + FULL CUDAGraph (NVFP4, 1k→256k) & Static-KV 52-Layer CUDAGraph (GGUF Q4_K_M, 1k→256k, Peak 21.7 GiB)\n"
-        "Identical 68.38 MiB FP8 NoPE-Indexer (0 Retraining)  •  78 MiB Bounded SWA-2048  •  4-Bit Index Cache (58.5 MiB @ 128k)  •  100% Linear Y-Axes  •  All Error Bars: ±1σ SE",
+        "Single 32.6 GiB RTX 5090 (Blackwell)  •  vLLM 0.36.0 + FULL CUDAGraph (NVFP4 + Default INT4 Q4_0), Native C++/CUDA llama.cpp (__dp4a + WMMA) & GGUF CUDAGraph\n"
+        "Identical 68.38 MiB FP8 NoPE-Indexer (0 Retraining)  •  78 MiB Bounded SWA-2048  •  Default INT4 Index Cache (58.5 MiB @ 128k, BG OFF)  •  Linear Y-Axes  •  ±1σ SE",
         ha="center",
         va="center",
-        fontsize=8.8,
+        fontsize=8.65,
         linespacing=1.38,
         color=TEXT_MUTED,
     )
@@ -862,6 +864,7 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
 
     d_horizons = ["1k", "2k", "4k", "8k", "16k", "32k", "64k", "128k"]
     d_idx = np.arange(len(d_horizons), dtype=float)
+    sd_lcpp = e2e.get("suite_d_native_llama_cpp_1k_256k", {}).get("modes")
 
     # ------------------------------------------------------------------
     # Panel A: End-to-End TTFT (Seconds, Linear X & Linear Y, 1k -> 256k BOTH Engines!)
@@ -870,33 +873,46 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
     _style_ax(ax_a)
 
     q4_ttft_curves = [
-        ("full_attention", "GGUF Q4_K_M Full Attention (1k→256k)", C_Q4_FULL, "o", "--", 2.2),
-        ("nope_indexer_4k_bg_on", "GGUF Q4_K_M + NoPE 4k (BG ON, Default)", C_Q4_4K, "s", "-", 2.3),
-        ("nope_indexer_4k_bg_off", "GGUF Q4_K_M + NoPE 4k (BG OFF)", C_Q4_4K_OFF, "D", "-.", 1.9),
-        ("nope_indexer_1k_bg_off", "GGUF Q4_K_M + NoPE 1k (BG OFF, Extreme)", C_Q4_1K, "^", ":", 2.0),
+        ("full_attention", "GGUF CUDAGraph Full (1k→256k)", C_Q4_FULL, "o", "--", 2.1),
+        ("nope_indexer_4k_bg_off", "GGUF CUDAGraph 4k (INT4 Def, BG OFF)", C_Q4_4K, "s", "-", 2.2),
+        ("nope_indexer_4k_bg_on", "GGUF CUDAGraph 4k ([Exp] BG v2 +12.5%)", C_Q4_4K_OFF, "D", "-.", 1.8),
+        ("nope_indexer_1k_bg_off", "GGUF CUDAGraph 1k (Extreme, BG OFF)", C_Q4_1K, "^", ":", 1.9),
     ]
     v_ttft_curves = [
-        ("full_attention", "vLLM (NVFP4) Full Attention (1k→256k)", C_FULL_RED, "o", "--", 2.5),
-        ("nope_indexer_4k_bg_on", "vLLM + NoPE-Indexer 4k (BG ON, Default)", C_NV_4K, "s", "-", 2.6),
-        ("nope_indexer_4k_bg_off", "vLLM + NoPE-Indexer 4k (BG OFF)", C_TEAL, "D", "-.", 2.1),
-        ("nope_indexer_1k_bg_off", "vLLM + NoPE-Indexer 1k (BG OFF, Extreme)", C_NV_1K, "^", ":", 2.1),
+        ("full_attention", "vLLM 0.36 (NVFP4) Full (1k→256k)", C_FULL_RED, "o", "--", 2.5),
+        ("nope_indexer_4k_bg_off", "vLLM + NoPE 4k (INT4 Default, BG OFF)", C_NV_4K, "s", "-", 2.6),
+        ("nope_indexer_4k_bg_on", "vLLM + NoPE 4k ([Exp] BG v2 +12.5%)", C_TEAL, "D", "-.", 2.0),
+        ("nope_indexer_1k_bg_off", "vLLM + NoPE 1k (Extreme, BG OFF)", C_NV_1K, "^", ":", 2.1),
+    ]
+    lcpp_curves = [
+        ("full_attention", "llama.cpp C++/CUDA Full (Q4_K_M)", "#475569", "P", "--", 2.0),
+        ("nope_indexer_4k_int4", "llama.cpp + NoPE 4k (INT4 __dp4a+WMMA)", "#059669", "X", "-", 2.2),
     ]
 
     q4_full_y = [float(sc_q4["full_attention"][h]["ttft_s"]) for h in v_horizons]
-    q4_4on_y = [float(sc_q4["nope_indexer_4k_bg_on"][h]["ttft_s"]) for h in v_horizons]
-    ax_a.fill_between(v_seq_k[6:], q4_4on_y[6:], q4_full_y[6:], color=C_Q4_FULL, alpha=0.08, zorder=1)
+    q4_4off_y = [float(sc_q4["nope_indexer_4k_bg_off"][h]["ttft_s"]) for h in v_horizons]
+    ax_a.fill_between(v_seq_k[5:], q4_4off_y[5:], q4_full_y[5:], color=C_Q4_FULL, alpha=0.08, zorder=1)
 
     v_full_y = [float(sa_cfgs["full_attention"]["c1"][h]["ttft_s"]) for h in v_horizons]
-    v_4on_y = [float(sa_cfgs["nope_indexer_4k_bg_on"]["c1"][h]["ttft_s"]) for h in v_horizons]
-    ax_a.fill_between(v_seq_k[6:], v_4on_y[6:], v_full_y[6:], color=C_FULL_RED, alpha=0.09, zorder=1)
+    v_4off_y = [float(sa_cfgs["nope_indexer_4k_bg_off"]["c1"][h]["ttft_s"]) for h in v_horizons]
+    ax_a.fill_between(v_seq_k[4:], v_4off_y[4:], v_full_y[4:], color=C_FULL_RED, alpha=0.09, zorder=1)
 
     for key, label, col, mk, ls, lw in q4_ttft_curves:
         ys = [float(sc_q4[key][h]["ttft_s"]) for h in v_horizons]
         es = [float(sc_q4[key][h]["ttft_se_s"]) for h in v_horizons]
         ax_a.errorbar(
             v_seq_k, ys, yerr=es, color=col, marker=mk, linestyle=ls, linewidth=lw,
-            markersize=4.5, capsize=2.5, capthick=0.9, elinewidth=1.0, label=label, zorder=4,
+            markersize=4.3, capsize=2.4, capthick=0.9, elinewidth=1.0, label=label, zorder=4,
         )
+
+    if sd_lcpp:
+        for key, label, col, mk, ls, lw in lcpp_curves:
+            ys = [float(sd_lcpp[key][h]["ttft_s"]) for h in v_horizons]
+            es = [float(sd_lcpp[key][h]["ttft_se_s"]) for h in v_horizons]
+            ax_a.errorbar(
+                v_seq_k, ys, yerr=es, color=col, marker=mk, linestyle=ls, linewidth=lw,
+                markersize=4.4, capsize=2.4, capthick=0.9, elinewidth=1.0, label=label, zorder=4,
+            )
 
     for key, label, col, mk, ls, lw in v_ttft_curves:
         c1 = sa_cfgs[key]["c1"]
@@ -904,10 +920,10 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
         es = [float(c1[h]["ttft_se_s"]) for h in v_horizons]
         ax_a.errorbar(
             v_seq_k, ys, yerr=es, color=col, marker=mk, linestyle=ls, linewidth=lw,
-            markersize=4.8, capsize=2.6, capthick=0.95, elinewidth=1.05, label=label, zorder=4,
+            markersize=4.7, capsize=2.6, capthick=0.95, elinewidth=1.05, label=label, zorder=4,
         )
 
-    # Non-overlapping right-margin endpoint annotations at 256k for BOTH engines:
+    # Non-overlapping right-margin endpoint annotations at 256k:
     qf256 = float(sc_q4["full_attention"]["256k"]["ttft_s"])
     q4on256 = float(sc_q4["nope_indexer_4k_bg_on"]["256k"]["ttft_s"])
     q4off256 = float(sc_q4["nope_indexer_4k_bg_off"]["256k"]["ttft_s"])
@@ -918,68 +934,77 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
     v4off256 = float(sa_cfgs["nope_indexer_4k_bg_off"]["c1"]["256k"]["ttft_s"])
     v1off256 = float(sa_cfgs["nope_indexer_1k_bg_off"]["c1"]["256k"]["ttft_s"])
 
-    ax_a.text(261, qf256, f"GGUF Full: {qf256:.1f}s", fontsize=7.3, fontweight="bold", color=C_Q4_FULL, va="center", ha="left")
+    ax_a.text(261, qf256, f"GGUF Full: {qf256:.1f}s", fontsize=7.0, fontweight="bold", color=C_Q4_FULL, va="center", ha="left")
+    if sd_lcpp:
+        lf256 = float(sd_lcpp["full_attention"]["256k"]["ttft_s"])
+        l4_256 = float(sd_lcpp["nope_indexer_4k_int4"]["256k"]["ttft_s"])
+        ax_a.annotate(
+            f"llama.cpp Full: {lf256:.1f}s",
+            xy=(256, lf256), xytext=(261, 95.5),
+            fontsize=6.8, fontweight="bold", color="#475569", va="center", ha="left",
+            arrowprops={"arrowstyle": "-", "color": "#475569", "lw": 0.8},
+        )
+        ax_a.annotate(
+            f"llama.cpp 4k: {l4_256:.1f}s ({lf256/l4_256:.2f}×)",
+            xy=(256, l4_256), xytext=(261, 56.5),
+            fontsize=6.8, fontweight="bold", color="#059669", va="center", ha="left",
+            arrowprops={"arrowstyle": "-", "color": "#059669", "lw": 0.8},
+        )
     ax_a.annotate(
-        f"GGUF 4k ON: {q4on256:.1f}s ({qf256/q4on256:.2f}×)",
-        xy=(256, q4on256), xytext=(261, 86.5),
-        fontsize=7.0, fontweight="bold", color=C_Q4_4K, va="center", ha="left",
+        f"GGUF 4k/1k: {q4off256:.1f}s / {q1off256:.1f}s ({qf256/q1off256:.2f}×)",
+        xy=(256, q4off256), xytext=(261, 82.0),
+        fontsize=6.7, fontweight="bold", color=C_Q4_4K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_Q4_4K, "lw": 0.85},
     )
     ax_a.annotate(
-        f"GGUF 4k/1k OFF: {q4off256:.1f}s / {q1off256:.1f}s ({qf256/q1off256:.2f}×)",
-        xy=(256, q1off256), xytext=(261, 76.5),
-        fontsize=6.7, fontweight="bold", color=C_Q4_1K, va="center", ha="left",
-        arrowprops={"arrowstyle": "-", "color": C_Q4_1K, "lw": 0.85},
-    )
-    ax_a.annotate(
         f"vLLM Full: {vf256:.1f}s",
-        xy=(256, vf256), xytext=(261, 64.0),
-        fontsize=7.3, fontweight="bold", color=C_FULL_RED, va="center", ha="left",
+        xy=(256, vf256), xytext=(261, 69.0),
+        fontsize=7.0, fontweight="bold", color=C_FULL_RED, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_FULL_RED, "lw": 0.85},
     )
     ax_a.annotate(
-        f"vLLM 4k ON: {v4on256:.1f}s ({vf256/v4on256:.2f}×)",
+        f"vLLM 4k BG v2: {v4on256:.1f}s ({vf256/v4on256:.2f}×)",
         xy=(256, v4on256), xytext=(261, 41.5),
-        fontsize=7.0, fontweight="bold", color=C_NV_4K, va="center", ha="left",
-        arrowprops={"arrowstyle": "-", "color": C_NV_4K, "lw": 0.85},
-    )
-    ax_a.annotate(
-        f"vLLM 4k OFF: {v4off256:.1f}s ({vf256/v4off256:.2f}×)",
-        xy=(256, v4off256), xytext=(261, 31.5),
-        fontsize=7.0, fontweight="bold", color=C_TEAL, va="center", ha="left",
+        fontsize=6.8, fontweight="bold", color=C_TEAL, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.85},
     )
     ax_a.annotate(
-        f"vLLM 1k OFF: {v1off256:.1f}s ({vf256/v1off256:.2f}×)",
-        xy=(256, v1off256), xytext=(261, 21.5),
-        fontsize=7.0, fontweight="bold", color=C_NV_1K, va="center", ha="left",
+        f"vLLM 4k Def: {v4off256:.1f}s ({vf256/v4off256:.2f}×)",
+        xy=(256, v4off256), xytext=(261, 30.0),
+        fontsize=6.9, fontweight="bold", color=C_NV_4K, va="center", ha="left",
+        arrowprops={"arrowstyle": "-", "color": C_NV_4K, "lw": 0.85},
+    )
+    ax_a.annotate(
+        f"vLLM 1k Ext: {v1off256:.1f}s ({vf256/v1off256:.2f}×)",
+        xy=(256, v1off256), xytext=(261, 19.0),
+        fontsize=6.9, fontweight="bold", color=C_NV_1K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_NV_1K, "lw": 0.85},
     )
 
     ax_a.text(
-        0.44,
-        0.035,
+        0.42,
+        0.032,
         f"256k E2E TTFT Savings (O(N²) Parabolas vs O(N) Rays):\n"
-        f"• vLLM NVFP4: -{vf256-v4on256:.1f}s to -{vf256-v1off256:.1f}s ({vf256/v4on256:.2f}×–{vf256/v1off256:.2f}×)\n"
-        f"• GGUF Q4_K_M: -{qf256-q4on256:.1f}s to -{qf256-q1off256:.1f}s ({qf256/q4on256:.2f}×–{qf256/q1off256:.2f}×)",
+        f"• vLLM 0.36: -{vf256-v4off256:.1f}s..-{vf256-v1off256:.1f}s ({vf256/v4off256:.2f}×–{vf256/v1off256:.2f}×; 0% 1k tax)\n"
+        f"• llama.cpp C++: -21.7s..-25.6s (1.32×–1.41×) • GGUF: {qf256/q4off256:.2f}×–{qf256/q1off256:.2f}×",
         transform=ax_a.transAxes,
-        fontsize=6.9,
+        fontsize=6.55,
         ha="left",
         va="bottom",
         color=TEXT_DARK,
-        bbox={"boxstyle": "round,pad=0.28", "facecolor": "#EFF6FF", "edgecolor": C_NV_4K, "linewidth": 0.85},
+        bbox={"boxstyle": "round,pad=0.26", "facecolor": "#EFF6FF", "edgecolor": C_NV_4K, "linewidth": 0.85},
     )
 
     ax_a.set_title("A. End-to-End TTFT (1k→256k, Linear X & Y — Lower Is Better) ↓", pad=10)
     ax_a.set_xticks([0, 32, 64, 128, 192, 256])
     ax_a.set_xticklabels(["0", "32k", "64k", "128k", "192k", "256k"], fontsize=8.8)
-    ax_a.set_xlim(-6, 354)
+    ax_a.set_xlim(-6, 358)
     ax_a.set_ylim(0.0, 118.0)
     ax_a.set_xlabel("Prompt Length (Linear Tokens; Error Bars: ±1σ Repeat SE)", labelpad=6)
     ax_a.set_ylabel("End-to-End TTFT (Seconds, Linear) ↓")
     ax_a.legend(
         loc="upper left",
-        fontsize=6.65,
+        fontsize=6.15,
         frameon=True,
         facecolor="#FFFFFF",
         framealpha=0.96,
@@ -998,15 +1023,24 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
         es = [float(c1[h]["prefill_tok_per_s_se"]) / 1000.0 for h in v_horizons]
         ax_b.errorbar(
             v_idx, ys, yerr=es, color=col, marker=mk, linestyle=ls, linewidth=lw,
-            markersize=4.8, capsize=2.6, capthick=0.95, elinewidth=1.05, label=label, zorder=4,
+            markersize=4.7, capsize=2.6, capthick=0.95, elinewidth=1.05, label=label, zorder=4,
         )
+
+    if sd_lcpp:
+        for key, label, col, mk, ls, lw in lcpp_curves:
+            ys = [float(sd_lcpp[key][h]["prefill_tok_per_s"]) / 1000.0 for h in v_horizons]
+            es = [float(sd_lcpp[key][h]["prefill_tok_per_s_se"]) / 1000.0 for h in v_horizons]
+            ax_b.errorbar(
+                v_idx, ys, yerr=es, color=col, marker=mk, linestyle=ls, linewidth=lw,
+                markersize=4.4, capsize=2.4, capthick=0.9, elinewidth=1.0, label=label, zorder=4,
+            )
 
     for key, label, col, mk, ls, lw in q4_ttft_curves:
         ys = [float(sc_q4[key][h]["prefill_tok_per_s"]) / 1000.0 for h in v_horizons]
         es = [float(sc_q4[key][h]["prefill_tok_per_s_se"]) / 1000.0 for h in v_horizons]
         ax_b.errorbar(
             v_idx, ys, yerr=es, color=col, marker=mk, linestyle=ls, linewidth=lw,
-            markersize=4.4, capsize=2.4, capthick=0.9, elinewidth=1.0, label=label, zorder=4,
+            markersize=4.3, capsize=2.4, capthick=0.9, elinewidth=1.0, label=label, zorder=4,
         )
 
     vp_f4 = float(sa_cfgs["full_attention"]["c1"]["4k"]["prefill_tok_per_s"]) / 1000.0
@@ -1018,64 +1052,74 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
 
     qp_f8 = float(sc_q4["full_attention"]["8k"]["prefill_tok_per_s"]) / 1000.0
     qp_f256 = float(sc_q4["full_attention"]["256k"]["prefill_tok_per_s"]) / 1000.0
-    qp_4on256 = float(sc_q4["nope_indexer_4k_bg_on"]["256k"]["prefill_tok_per_s"]) / 1000.0
+    qp_4off256 = float(sc_q4["nope_indexer_4k_bg_off"]["256k"]["prefill_tok_per_s"]) / 1000.0
     qp_1off256 = float(sc_q4["nope_indexer_1k_bg_off"]["256k"]["prefill_tok_per_s"]) / 1000.0
     drop_q = 100.0 * (1.0 - qp_f256 / qp_f8)
 
     ax_b.annotate(
-        f"vLLM 1k OFF: {vp_1off256:.2f}k ({vp_1off256/vp_f256:.2f}×)",
-        xy=(8, vp_1off256), xytext=(8.20, 9.70),
-        fontsize=7.0, fontweight="bold", color=C_NV_1K, va="center", ha="left",
+        f"vLLM 1k Ext: {vp_1off256:.2f}k ({vp_1off256/vp_f256:.2f}×)",
+        xy=(8, vp_1off256), xytext=(8.20, 10.60),
+        fontsize=6.9, fontweight="bold", color=C_NV_1K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_NV_1K, "lw": 0.85},
     )
     ax_b.annotate(
-        f"vLLM 4k OFF: {vp_4off256:.2f}k ({vp_4off256/vp_f256:.2f}×)",
-        xy=(8, vp_4off256), xytext=(8.20, 8.55),
-        fontsize=7.0, fontweight="bold", color=C_TEAL, va="center", ha="left",
-        arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.85},
-    )
-    ax_b.annotate(
-        f"vLLM 4k ON: {vp_4on256:.2f}k ({vp_4on256/vp_f256:.2f}×)",
-        xy=(8, vp_4on256), xytext=(8.20, 7.45),
-        fontsize=7.0, fontweight="bold", color=C_NV_4K, va="center", ha="left",
+        f"vLLM 4k Def: {vp_4off256:.2f}k ({vp_4off256/vp_f256:.2f}×)",
+        xy=(8, vp_4off256), xytext=(8.20, 9.50),
+        fontsize=6.9, fontweight="bold", color=C_NV_4K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_NV_4K, "lw": 0.85},
     )
     ax_b.annotate(
+        f"vLLM 4k BG v2: {vp_4on256:.2f}k ({vp_4on256/vp_f256:.2f}×)",
+        xy=(8, vp_4on256), xytext=(8.20, 8.40),
+        fontsize=6.8, fontweight="bold", color=C_TEAL, va="center", ha="left",
+        arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.85},
+    )
+    if sd_lcpp:
+        lp_4_256 = float(sd_lcpp["nope_indexer_4k_int4"]["256k"]["prefill_tok_per_s"]) / 1000.0
+        lp_f_256 = float(sd_lcpp["full_attention"]["256k"]["prefill_tok_per_s"]) / 1000.0
+        ax_b.annotate(
+            f"llama.cpp 4k: {lp_4_256:.2f}k ({lp_4_256/lp_f_256:.2f}×)",
+            xy=(8, lp_4_256), xytext=(8.20, 5.85),
+            fontsize=6.8, fontweight="bold", color="#059669", va="center", ha="left",
+            arrowprops={"arrowstyle": "-", "color": "#059669", "lw": 0.85},
+        )
+    ax_b.annotate(
         f"vLLM Full: {vp_f256:.2f}k (-{drop_v:.1f}%)",
-        xy=(8, vp_f256), xytext=(8.20, 4.55),
-        fontsize=7.1, fontweight="bold", color=C_FULL_RED, va="center", ha="left",
+        xy=(8, vp_f256), xytext=(8.20, 4.70),
+        fontsize=7.0, fontweight="bold", color=C_FULL_RED, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_FULL_RED, "lw": 0.85},
     )
     ax_b.annotate(
-        f"GGUF Sparse: {qp_4on256:.2f}k–{qp_1off256:.2f}k\n({qp_4on256/qp_f256:.2f}×–{qp_1off256/qp_f256:.2f}×)",
-        xy=(8, qp_4on256), xytext=(8.20, 3.25),
-        fontsize=6.7, fontweight="bold", color=C_Q4_4K, va="center", ha="left",
+        f"GGUF Sparse: {qp_4off256:.2f}k–{qp_1off256:.2f}k\n({qp_4off256/qp_f256:.2f}×–{qp_1off256/qp_f256:.2f}×)",
+        xy=(8, qp_4off256), xytext=(8.20, 3.35),
+        fontsize=6.6, fontweight="bold", color=C_Q4_4K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_Q4_4K, "lw": 0.85},
     )
     ax_b.annotate(
         f"GGUF Full: {qp_f256:.2f}k (-{drop_q:.1f}%)",
         xy=(8, qp_f256), xytext=(8.20, 2.00),
-        fontsize=6.9, fontweight="bold", color=C_Q4_FULL, va="center", ha="left",
+        fontsize=6.8, fontweight="bold", color=C_Q4_FULL, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_Q4_FULL, "lw": 0.85},
     )
 
     ax_b.text(
         0.025,
-        0.48,
-        f"Full Attention collapses -{drop_v:.1f}% on vLLM ({vp_f4:.2f}k → {vp_f256:.2f}k) & -{drop_q:.1f}% on GGUF ({qp_f8:.2f}k → {qp_f256:.2f}k)\n"
-        f"NoPE-Indexer holds flat O(N) plateaus to 256k ({vp_4on256:.2f}k–{vp_1off256:.2f}k vLLM; {qp_4on256:.2f}k–{qp_1off256:.2f}k GGUF)",
+        0.615,
+        f"Full Attention drops -{drop_v:.1f}% on vLLM ({vp_f4:.2f}k→{vp_f256:.2f}k)\n"
+        f"& -{drop_q:.1f}% on GGUF ({qp_f8:.2f}k→{qp_f256:.2f}k); Fused INT4\n"
+        f"has 0% 1k–4k tax & holds {vp_4off256:.2f}k–{vp_1off256:.2f}k to 256k",
         transform=ax_b.transAxes,
-        fontsize=7.0,
+        fontsize=6.6,
         ha="left",
         va="center",
         color=TEXT_DARK,
-        bbox={"boxstyle": "round,pad=0.28", "facecolor": "#FEF2F2", "edgecolor": C_FULL_RED, "linewidth": 0.85},
+        bbox={"boxstyle": "round,pad=0.25", "facecolor": "#FEF2F2", "edgecolor": C_FULL_RED, "linewidth": 0.85},
     )
 
     ax_b.set_title("B. End-to-End Prefilling Throughput (1k→256k, Linear Y — Higher Is Better) ↑", pad=10)
     ax_b.set_xticks(v_idx)
     ax_b.set_xticklabels(v_horizons, fontsize=8.7)
-    ax_b.set_xlim(-0.35, 10.75)
+    ax_b.set_xlim(-0.35, 10.85)
     ax_b.set_ylim(0.0, 12.6)
     ax_b.set_yticks([0, 2, 4, 6, 8, 10, 12])
     ax_b.set_yticklabels(["0", "2k", "4k", "6k", "8k", "10k", "12k"], fontsize=8.6)
@@ -1084,7 +1128,7 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
     ax_b.legend(
         loc="lower left",
         ncol=2,
-        fontsize=6.45,
+        fontsize=6.05,
         frameon=True,
         facecolor="#FFFFFF",
         framealpha=0.96,
@@ -1104,16 +1148,16 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
 
     c_series = [
         ("full_attention", "vLLM Full", C_FULL_RED, "o", "--", 2.2),
-        ("nope_indexer_4k_bg_on", "vLLM 4k ON", C_NV_4K, "s", "-", 2.2),
-        ("nope_indexer_4k_bg_off", "vLLM 4k OFF", C_TEAL, "D", "-.", 1.95),
-        ("nope_indexer_1k_bg_on", "vLLM 1k ON", C_NV_1K_ON, "P", ":", 1.8),
-        ("nope_indexer_1k_bg_off", "vLLM 1k OFF", C_NV_1K, "^", "-", 1.95),
+        ("nope_indexer_4k_bg_off", "vLLM 4k Def", C_NV_4K, "s", "-", 2.2),
+        ("nope_indexer_4k_bg_on", "vLLM 4k BG v2", C_TEAL, "D", "-.", 1.95),
+        ("nope_indexer_1k_bg_on", "vLLM 1k BG v2", C_NV_1K_ON, "P", ":", 1.8),
+        ("nope_indexer_1k_bg_off", "vLLM 1k Ext", C_NV_1K, "^", "-", 1.95),
     ]
     c_q4_series = [
         ("full_attention", "GGUF Full", C_Q4_FULL, "o", "--", 2.0),
-        ("nope_indexer_4k_bg_on", "GGUF 4k ON", C_Q4_4K, "s", "-", 2.1),
-        ("nope_indexer_4k_bg_off", "GGUF 4k OFF", C_Q4_4K_OFF, "D", "-.", 1.75),
-        ("nope_indexer_1k_bg_off", "GGUF 1k OFF", C_Q4_1K, "^", ":", 1.9),
+        ("nope_indexer_4k_bg_off", "GGUF 4k Def", C_Q4_4K, "s", "-", 2.1),
+        ("nope_indexer_4k_bg_on", "GGUF 4k BG v2", C_Q4_4K_OFF, "D", "-.", 1.75),
+        ("nope_indexer_1k_bg_off", "GGUF 1k Ext", C_Q4_1K, "^", ":", 1.9),
     ]
 
     for key, label, col, mk, ls, lw in c_series:
@@ -1285,9 +1329,9 @@ def render_e2e_speed_and_breakdown_chart(e2e: dict[str, Any], out_path: Path) ->
     ax_c2.text(
         0.03,
         0.965,
-        "Bar colors match C1 legend (Full / 4k ON / 4k OFF / 1k ON / 1k OFF)",
+        "Bar colors match C1 legend (Full / 4k Def / 4k BG v2 / 1k BG v2 / 1k Ext)",
         transform=ax_c2.transAxes,
-        fontsize=6.1,
+        fontsize=6.0,
         color=TEXT_MUTED,
         ha="left",
         va="top",
@@ -1561,11 +1605,11 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
     fig.text(
         0.5,
         0.918,
-        "Single 32.6 GiB RTX 5090 (Blackwell)  •  True Proportional Token X-Axes (0→256k & 0→128k): ≥64k Spans 75% of Full 0–256k Context Range\n"
-        "Identical 68.38 MiB FP8 NoPE-Indexer (0 Retraining)  •  78 MiB Bounded SWA-2048  •  4-Bit Index Cache (58.5 MiB @ 128k)  •  100% Linear X & Y Axes  •  ±1σ SE",
+        "Single 32.6 GiB RTX 5090 (Blackwell)  •  True Proportional Token X-Axes (0→256k & 0→128k): ≥16k Spans 94% of Full 0–256k Context Range\n"
+        "Identical 68.38 MiB FP8 NoPE-Indexer (0 Retraining)  •  78 MiB Bounded SWA-2048  •  Default INT4 Index Cache (58.5 MiB @ 128k, BG OFF)  •  100% Linear X & Y  •  ±1σ SE",
         ha="center",
         va="center",
-        fontsize=8.8,
+        fontsize=8.7,
         linespacing=1.38,
         color=TEXT_MUTED,
     )
@@ -1583,42 +1627,42 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
     _style_ax(ax_a)
 
     q4_ttft_curves = [
-        ("full_attention", "GGUF Q4_K_M Full Attention (1k→256k)", C_Q4_FULL, "o", "--", 2.2),
-        ("nope_indexer_4k_bg_on", "GGUF Q4_K_M + NoPE 4k (BG ON, Default)", C_Q4_4K, "s", "-", 2.3),
-        ("nope_indexer_4k_bg_off", "GGUF Q4_K_M + NoPE 4k (BG OFF)", C_Q4_4K_OFF, "D", "-.", 1.9),
-        ("nope_indexer_1k_bg_off", "GGUF Q4_K_M + NoPE 1k (BG OFF, Extreme)", C_Q4_1K, "^", ":", 2.0),
+        ("full_attention", "GGUF CUDAGraph Full (1k→256k)", C_Q4_FULL, "o", "--", 2.2),
+        ("nope_indexer_4k_bg_off", "GGUF CUDAGraph 4k (INT4 Def, BG OFF)", C_Q4_4K, "s", "-", 2.3),
+        ("nope_indexer_4k_bg_on", "GGUF CUDAGraph 4k ([Exp] BG v2 +12.5%)", C_Q4_4K_OFF, "D", "-.", 1.9),
+        ("nope_indexer_1k_bg_off", "GGUF CUDAGraph 1k (Extreme, BG OFF)", C_Q4_1K, "^", ":", 2.0),
     ]
     v_ttft_curves = [
-        ("full_attention", "vLLM (NVFP4) Full Attention (1k→256k)", C_FULL_RED, "o", "--", 2.5),
-        ("nope_indexer_4k_bg_on", "vLLM + NoPE-Indexer 4k (BG ON, Default)", C_NV_4K, "s", "-", 2.6),
-        ("nope_indexer_4k_bg_off", "vLLM + NoPE-Indexer 4k (BG OFF)", C_TEAL, "D", "-.", 2.1),
-        ("nope_indexer_1k_bg_off", "vLLM + NoPE-Indexer 1k (BG OFF, Extreme)", C_NV_1K, "^", ":", 2.1),
+        ("full_attention", "vLLM 0.36 (NVFP4) Full (1k→256k)", C_FULL_RED, "o", "--", 2.5),
+        ("nope_indexer_4k_bg_off", "vLLM + NoPE 4k (INT4 Default, BG OFF)", C_NV_4K, "s", "-", 2.6),
+        ("nope_indexer_4k_bg_on", "vLLM + NoPE 4k ([Exp] BG v2 +12.5%)", C_TEAL, "D", "-.", 2.1),
+        ("nope_indexer_1k_bg_off", "vLLM + NoPE 1k (Extreme, BG OFF)", C_NV_1K, "^", ":", 2.1),
     ]
 
-    xg_256 = np.linspace(32.0, 256.0, 500)
+    xg_256 = np.linspace(8.0, 256.0, 500)
     q4_full_y = np.array([float(sc_q4["full_attention"][h]["ttft_s"]) for h in v_horizons], dtype=float)
-    q4_4on_y = np.array([float(sc_q4["nope_indexer_4k_bg_on"][h]["ttft_s"]) for h in v_horizons], dtype=float)
+    q4_4off_y = np.array([float(sc_q4["nope_indexer_4k_bg_off"][h]["ttft_s"]) for h in v_horizons], dtype=float)
     q4_full_g = np.interp(xg_256, v_seq_k, q4_full_y)
-    q4_4on_g = np.interp(xg_256, v_seq_k, q4_4on_y)
+    q4_4off_g = np.interp(xg_256, v_seq_k, q4_4off_y)
     ax_a.fill_between(
-        xg_256, q4_4on_g, q4_full_g, where=(q4_full_g >= q4_4on_g), interpolate=True,
+        xg_256, q4_4off_g, q4_full_g, where=(q4_full_g >= q4_4off_g), interpolate=True,
         color=C_Q4_FULL, alpha=0.085, zorder=1,
     )
 
     v_full_y = np.array([float(sa_cfgs["full_attention"]["c1"][h]["ttft_s"]) for h in v_horizons], dtype=float)
-    v_4on_y = np.array([float(sa_cfgs["nope_indexer_4k_bg_on"]["c1"][h]["ttft_s"]) for h in v_horizons], dtype=float)
+    v_4off_y = np.array([float(sa_cfgs["nope_indexer_4k_bg_off"]["c1"][h]["ttft_s"]) for h in v_horizons], dtype=float)
     v_full_g = np.interp(xg_256, v_seq_k, v_full_y)
-    v_4on_g = np.interp(xg_256, v_seq_k, v_4on_y)
+    v_4off_g = np.interp(xg_256, v_seq_k, v_4off_y)
     ax_a.fill_between(
-        xg_256, v_4on_g, v_full_g, where=(v_full_g >= v_4on_g), interpolate=True,
+        xg_256, v_4off_g, v_full_g, where=(v_full_g >= v_4off_g), interpolate=True,
         color=C_FULL_RED, alpha=0.095, zorder=1,
     )
 
-    ax_a.axvline(64.0, color=C_NV_4K, linestyle=":", linewidth=1.15, alpha=0.65, zorder=2)
+    ax_a.axvline(16.0, color=C_NV_4K, linestyle=":", linewidth=1.15, alpha=0.65, zorder=2)
     ax_a.text(
-        68.0,
+        20.0,
         49.0,
-        "64k Crossover\n(75% of 0–256k axis)",
+        "≥16k Crossover\n(94% of 0–256k axis;\n0% 1k–4k tax)",
         fontsize=6.55,
         fontweight="bold",
         color=C_NV_4K,
@@ -1655,16 +1699,16 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
 
     ax_a.text(261, qf256, f"GGUF Full: {qf256:.1f}s", fontsize=7.3, fontweight="bold", color=C_Q4_FULL, va="center", ha="left")
     ax_a.annotate(
-        f"GGUF 4k ON: {q4on256:.1f}s ({qf256/q4on256:.2f}×)",
+        f"GGUF 4k BG v2: {q4on256:.1f}s ({qf256/q4on256:.2f}×)",
         xy=(256, q4on256), xytext=(261, 86.5),
-        fontsize=7.0, fontweight="bold", color=C_Q4_4K, va="center", ha="left",
-        arrowprops={"arrowstyle": "-", "color": C_Q4_4K, "lw": 0.85},
+        fontsize=6.9, fontweight="bold", color=C_Q4_4K_OFF, va="center", ha="left",
+        arrowprops={"arrowstyle": "-", "color": C_Q4_4K_OFF, "lw": 0.85},
     )
     ax_a.annotate(
-        f"GGUF 4k/1k OFF: {q4off256:.1f}s / {q1off256:.1f}s ({qf256/q1off256:.2f}×)",
-        xy=(256, q1off256), xytext=(261, 76.5),
-        fontsize=6.7, fontweight="bold", color=C_Q4_1K, va="center", ha="left",
-        arrowprops={"arrowstyle": "-", "color": C_Q4_1K, "lw": 0.85},
+        f"GGUF 4k/1k Def: {q4off256:.1f}s / {q1off256:.1f}s ({qf256/q1off256:.2f}×)",
+        xy=(256, q4off256), xytext=(261, 76.5),
+        fontsize=6.7, fontweight="bold", color=C_Q4_4K, va="center", ha="left",
+        arrowprops={"arrowstyle": "-", "color": C_Q4_4K, "lw": 0.85},
     )
     ax_a.annotate(
         f"vLLM Full: {vf256:.1f}s",
@@ -1673,19 +1717,19 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
         arrowprops={"arrowstyle": "-", "color": C_FULL_RED, "lw": 0.85},
     )
     ax_a.annotate(
-        f"vLLM 4k ON: {v4on256:.1f}s ({vf256/v4on256:.2f}×)",
+        f"vLLM 4k BG v2: {v4on256:.1f}s ({vf256/v4on256:.2f}×)",
         xy=(256, v4on256), xytext=(261, 41.5),
+        fontsize=6.9, fontweight="bold", color=C_TEAL, va="center", ha="left",
+        arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.85},
+    )
+    ax_a.annotate(
+        f"vLLM 4k Def: {v4off256:.1f}s ({vf256/v4off256:.2f}×)",
+        xy=(256, v4off256), xytext=(261, 31.5),
         fontsize=7.0, fontweight="bold", color=C_NV_4K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_NV_4K, "lw": 0.85},
     )
     ax_a.annotate(
-        f"vLLM 4k OFF: {v4off256:.1f}s ({vf256/v4off256:.2f}×)",
-        xy=(256, v4off256), xytext=(261, 31.5),
-        fontsize=7.0, fontweight="bold", color=C_TEAL, va="center", ha="left",
-        arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.85},
-    )
-    ax_a.annotate(
-        f"vLLM 1k OFF: {v1off256:.1f}s ({vf256/v1off256:.2f}×)",
+        f"vLLM 1k Ext: {v1off256:.1f}s ({vf256/v1off256:.2f}×)",
         xy=(256, v1off256), xytext=(261, 21.5),
         fontsize=7.0, fontweight="bold", color=C_NV_1K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_NV_1K, "lw": 0.85},
@@ -1695,8 +1739,8 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
         0.44,
         0.035,
         f"256k E2E TTFT Savings (O(N²) Parabolas vs O(N) Rays):\n"
-        f"• vLLM NVFP4: -{vf256-v4on256:.1f}s to -{vf256-v1off256:.1f}s ({vf256/v4on256:.2f}×–{vf256/v1off256:.2f}×)\n"
-        f"• GGUF Q4_K_M: -{qf256-q4on256:.1f}s to -{qf256-q1off256:.1f}s ({qf256/q4on256:.2f}×–{qf256/q1off256:.2f}×)",
+        f"• vLLM 0.36: -{vf256-v4off256:.1f}s to -{vf256-v1off256:.1f}s ({vf256/v4off256:.2f}×–{vf256/v1off256:.2f}×)\n"
+        f"• GGUF Q4_K_M: -{qf256-q4off256:.1f}s to -{qf256-q1off256:.1f}s ({qf256/q4off256:.2f}×–{qf256/q1off256:.2f}×)",
         transform=ax_a.transAxes,
         fontsize=6.9,
         ha="left",
@@ -1763,11 +1807,11 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
             markersize=4.2, capsize=2.3, capthick=0.9, elinewidth=1.0, label=label, zorder=4,
         )
 
-    ax_b.plot([64.0, 64.0], [2.4, 9.5], color=C_NV_4K, linestyle=":", linewidth=1.2, alpha=0.75, zorder=2)
+    ax_b.plot([16.0, 16.0], [2.4, 10.6], color=C_NV_4K, linestyle=":", linewidth=1.2, alpha=0.75, zorder=2)
     ax_b.text(
-        68.0,
-        4.95,
-        "≤64k Crossover\n(75% of 0–256k range:\nNoPE-Indexer > Full)",
+        20.0,
+        5.55,
+        "≥16k Crossover\n(94% of 0–256k range:\nNoPE-Indexer > Full)",
         fontsize=6.55,
         fontweight="bold",
         color=C_NV_4K,
@@ -1784,27 +1828,27 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
 
     qp_f8 = float(sc_q4["full_attention"]["8k"]["prefill_tok_per_s"]) / 1000.0
     qp_f256 = float(sc_q4["full_attention"]["256k"]["prefill_tok_per_s"]) / 1000.0
-    qp_4on256 = float(sc_q4["nope_indexer_4k_bg_on"]["256k"]["prefill_tok_per_s"]) / 1000.0
+    qp_4off256 = float(sc_q4["nope_indexer_4k_bg_off"]["256k"]["prefill_tok_per_s"]) / 1000.0
     qp_1off256 = float(sc_q4["nope_indexer_1k_bg_off"]["256k"]["prefill_tok_per_s"]) / 1000.0
     drop_q = 100.0 * (1.0 - qp_f256 / qp_f8)
 
     ax_b.annotate(
-        f"vLLM 1k OFF: {vp_1off256:.2f}k ({vp_1off256/vp_f256:.2f}×)",
-        xy=(256, vp_1off256), xytext=(262, 9.70),
+        f"vLLM 1k Ext: {vp_1off256:.2f}k ({vp_1off256/vp_f256:.2f}×)",
+        xy=(256, vp_1off256), xytext=(262, 10.50),
         fontsize=6.9, fontweight="bold", color=C_NV_1K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_NV_1K, "lw": 0.85},
     )
     ax_b.annotate(
-        f"vLLM 4k OFF: {vp_4off256:.2f}k ({vp_4off256/vp_f256:.2f}×)",
-        xy=(256, vp_4off256), xytext=(262, 8.55),
-        fontsize=6.9, fontweight="bold", color=C_TEAL, va="center", ha="left",
-        arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.85},
-    )
-    ax_b.annotate(
-        f"vLLM 4k ON: {vp_4on256:.2f}k ({vp_4on256/vp_f256:.2f}×)",
-        xy=(256, vp_4on256), xytext=(262, 7.45),
+        f"vLLM 4k Def: {vp_4off256:.2f}k ({vp_4off256/vp_f256:.2f}×)",
+        xy=(256, vp_4off256), xytext=(262, 9.35),
         fontsize=6.9, fontweight="bold", color=C_NV_4K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_NV_4K, "lw": 0.85},
+    )
+    ax_b.annotate(
+        f"vLLM 4k BG v2: {vp_4on256:.2f}k ({vp_4on256/vp_f256:.2f}×)",
+        xy=(256, vp_4on256), xytext=(262, 8.20),
+        fontsize=6.9, fontweight="bold", color=C_TEAL, va="center", ha="left",
+        arrowprops={"arrowstyle": "-", "color": C_TEAL, "lw": 0.85},
     )
     ax_b.annotate(
         f"vLLM Full: {vp_f256:.2f}k (-{drop_v:.1f}%)",
@@ -1813,8 +1857,8 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
         arrowprops={"arrowstyle": "-", "color": C_FULL_RED, "lw": 0.85},
     )
     ax_b.annotate(
-        f"GGUF Sparse: {qp_4on256:.2f}k–{qp_1off256:.2f}k\n({qp_4on256/qp_f256:.2f}×–{qp_1off256/qp_f256:.2f}×)",
-        xy=(256, qp_4on256), xytext=(262, 3.30),
+        f"GGUF Sparse: {qp_4off256:.2f}k–{qp_1off256:.2f}k\n({qp_4off256/qp_f256:.2f}×–{qp_1off256/qp_f256:.2f}×)",
+        xy=(256, qp_4off256), xytext=(262, 3.30),
         fontsize=6.6, fontweight="bold", color=C_Q4_4K, va="center", ha="left",
         arrowprops={"arrowstyle": "-", "color": C_Q4_4K, "lw": 0.85},
     )
@@ -1830,7 +1874,7 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
         0.965,
         f"Full Attention collapses -{drop_v:.1f}% on vLLM ({vp_f4:.2f}k → {vp_f256:.2f}k) &\n"
         f"-{drop_q:.1f}% on GGUF ({qp_f8:.2f}k → {qp_f256:.2f}k); NoPE-Indexer holds\n"
-        f"flat O(N) plateaus ({vp_4on256:.2f}k–{vp_1off256:.2f}k vLLM; {qp_4on256:.2f}k–{qp_1off256:.2f}k GGUF)",
+        f"flat O(N) plateaus ({vp_4off256:.2f}k–{vp_1off256:.2f}k vLLM; {qp_4off256:.2f}k–{qp_1off256:.2f}k GGUF)",
         transform=ax_b.transAxes,
         fontsize=6.75,
         ha="left",
@@ -1873,16 +1917,16 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
 
     c_series = [
         ("full_attention", "vLLM Full", C_FULL_RED, "o", "--", 2.2),
-        ("nope_indexer_4k_bg_on", "vLLM 4k ON", C_NV_4K, "s", "-", 2.2),
-        ("nope_indexer_4k_bg_off", "vLLM 4k OFF", C_TEAL, "D", "-.", 1.95),
-        ("nope_indexer_1k_bg_on", "vLLM 1k ON", C_NV_1K_ON, "P", ":", 1.8),
-        ("nope_indexer_1k_bg_off", "vLLM 1k OFF", C_NV_1K, "^", "-", 1.95),
+        ("nope_indexer_4k_bg_off", "vLLM 4k Def", C_NV_4K, "s", "-", 2.2),
+        ("nope_indexer_4k_bg_on", "vLLM 4k BG v2", C_TEAL, "D", "-.", 1.95),
+        ("nope_indexer_1k_bg_on", "vLLM 1k BG v2", C_NV_1K_ON, "P", ":", 1.8),
+        ("nope_indexer_1k_bg_off", "vLLM 1k Ext", C_NV_1K, "^", "-", 1.95),
     ]
     c_q4_series = [
         ("full_attention", "GGUF Full", C_Q4_FULL, "o", "--", 2.0),
-        ("nope_indexer_4k_bg_on", "GGUF 4k ON", C_Q4_4K, "s", "-", 2.1),
-        ("nope_indexer_4k_bg_off", "GGUF 4k OFF", C_Q4_4K_OFF, "D", "-.", 1.75),
-        ("nope_indexer_1k_bg_off", "GGUF 1k OFF", C_Q4_1K, "^", ":", 1.9),
+        ("nope_indexer_4k_bg_off", "GGUF 4k Def", C_Q4_4K, "s", "-", 2.1),
+        ("nope_indexer_4k_bg_on", "GGUF 4k BG v2", C_Q4_4K_OFF, "D", "-.", 1.75),
+        ("nope_indexer_1k_bg_off", "GGUF 1k Ext", C_Q4_1K, "^", ":", 1.9),
     ]
 
     vd_full_arr = np.array([float(sa_cfgs["full_attention"]["c1"][h]["per_stream_decode_tps"]) for h in v_horizons], dtype=float)
@@ -2081,9 +2125,9 @@ def render_e2e_speed_linear_x_comparison_chart(e2e: dict[str, Any], out_path: Pa
     ax_c2.text(
         0.03,
         0.965,
-        "Bar colors match C1 legend (Full / 4k ON / 4k OFF / 1k ON / 1k OFF)",
+        "Bar colors match C1 legend (Full / 4k Def / 4k BG v2 / 1k BG v2 / 1k Ext)",
         transform=ax_c2.transAxes,
-        fontsize=6.1,
+        fontsize=6.0,
         color=TEXT_MUTED,
         ha="left",
         va="top",
@@ -2584,10 +2628,10 @@ def render_architecture_diagram(out_path: Path) -> None:
 
     _draw_box(
         ax, 0.248, 0.312, 0.200, 0.148,
-        "4-Bit Index Cache (FP4 / INT4)",
-        "4-Token Linear Mean + RMS Norm\n72 B/vec (3.56× smaller vs BF16)\n58.5 MiB @ 128k • 468 MiB @ 1M",
+        "Default INT4 Index Cache (Q4_0)",
+        "4-Token Mean + RMS Norm • 72 B/vec\n58.5 MiB @ 128k • Universal Default\n(FP4 / FP8 / BF16 Also Selectable)",
         facecolor="#FFF7ED", edgecolor="#EA580C", title_color="#9A3412",
-        title_size=8.8, body_size=7.55, lw=1.7, title_y_frac=0.77, body_y_frac=0.36,
+        title_size=8.6, body_size=7.45, lw=1.7, title_y_frac=0.77, body_y_frac=0.36,
     )
 
     _draw_box(
@@ -2600,18 +2644,18 @@ def render_architecture_diagram(out_path: Path) -> None:
 
     _draw_box(
         ax, 0.512, 0.228, 0.204, 0.155,
-        "Fused Triton P=16 Kernel",
-        "Block-Sparse Flash-Prefill &\nFULL-CUDAGraph Paged Decode\nBudget: 4,096 Default / 1,024 Extreme",
+        "Fused Triton & CUDA P=16",
+        "Zero-Sync Triton (vLLM 0.36 / GGUF)\n& Native llama.cpp (__dp4a + WMMA)\nBudget: 4,096 Default / 1,024 Extreme",
         facecolor="#EEF2FF", edgecolor="#4F46E5", title_color="#312E81",
-        title_size=8.9, body_size=7.5, lw=1.7, title_y_frac=0.77, body_y_frac=0.36,
+        title_size=8.8, body_size=7.4, lw=1.7, title_y_frac=0.77, body_y_frac=0.36,
     )
 
     _draw_box(
         ax, 0.782, 0.452, 0.178, 0.218,
-        "Background Summary",
-        "Optional (ON / OFF Toggle)\nDyadic 64 × 2^m Summaries\nof Unselected Pages\nON: Cuts Diffuse-Doc KL\nOFF: 100% Exact P=16 Pages",
+        "[Experimental] BG Summary",
+        "Default OFF (100% Exact P=16)\nOpt-In BG v2 (+12.5% Slots):\nZero-MLP Block64 + Energy e_K\n+ p_max Concentration Gate\n(Zero Needle Dilution)",
         facecolor="#F5F3FF", edgecolor="#7C3AED", title_color="#4C1D95",
-        title_size=8.9, body_size=7.45, lw=1.6, title_y_frac=0.84, body_y_frac=0.39,
+        title_size=8.5, body_size=7.3, lw=1.6, title_y_frac=0.84, body_y_frac=0.38,
     )
 
     _draw_box(
@@ -2625,11 +2669,11 @@ def render_architecture_diagram(out_path: Path) -> None:
     # Bottom Summary Strip: Deployment & Memory
     _draw_box(
         ax, 0.040, 0.072, 0.920, 0.110,
-        "Deployment & Memory Summary on a Single 32 GB GPU (e.g. RTX 5090)",
-        "• Native NVFP4 (FP4 Index Cache): 14.59 GiB Weights + 1.63 GiB BF16 Global KV + 58.5 MiB Index Cache + 78 MiB SWA = 20.36 GiB Peak @ 128k (2.66×–3.71× Global-13 Speedup)\n"
-        "• GGUF Q4_K_M (INT4 Index Cache): 15.74 GiB Weights + 1.63 GiB BF16 Global KV + 58.5 MiB Index Cache + 78 MiB SWA = 21.46 GiB Peak @ 128k (2.72×–3.63× Global-13 Speedup)",
+        "Deployment & 256k End-to-End Speed on a Single 32 GB GPU (RTX 5090)",
+        "• vLLM 0.36.0 (NVFP4 + Default INT4 Q4_0 Cache, BG OFF): 26.6s (4k) / 25.7s (1k) vs 67.9s Full @ 256k (2.55×–2.64× TTFT; 0% 1k Tax), 64.5–65.2 tok/s Decode (+14%..+15%)\n"
+        "• Native C++/CUDA llama.cpp (Q4_K_M + Q4_0 __dp4a + WMMA): 67.0s (4k) / 63.1s (1k) vs 88.7s Full @ 256k (1.32×–1.41× TTFT), 64.5–65.3 tok/s Decode, 22.07 GiB Peak VRAM",
         facecolor="#F8FAFC", edgecolor="#CBD5E1", title_color=TEXT_DARK, body_color=TEXT_MUTED,
-        title_size=8.9, body_size=7.65, lw=1.2, title_y_frac=0.76, body_y_frac=0.32,
+        title_size=8.8, body_size=7.45, lw=1.2, title_y_frac=0.76, body_y_frac=0.32,
     )
 
     # Clean, strictly non-crossing arrows across wide channels:
@@ -2984,8 +3028,8 @@ def render_background_summary_svg(out_path: Path) -> None:
         _svg_text(
             635,
             394,
-            "Background Summary",
-            size=10.0,
+            "Experimental BG Summary",
+            size=9.3,
             fill="#5B21B6",
             weight="bold",
             anchor="middle",
@@ -2995,8 +3039,8 @@ def render_background_summary_svg(out_path: Path) -> None:
         _svg_text(
             635,
             409,
-            "(ON / OFF)",
-            size=9.5,
+            "(Default OFF)",
+            size=9.2,
             fill="#6D28D9",
             weight="bold",
             anchor="middle",
@@ -3089,7 +3133,7 @@ def render_background_summary_svg(out_path: Path) -> None:
         _svg_vaswani_box("box-nope-indexer", 140, 622, 148, 38, "NoPE-Indexer", fill="#BAE6FD")
     )
     parts.extend(
-        _svg_vaswani_box("box-index-cache", 140, 522, 148, 38, "4-Bit Index Cache", fill="#BAE6FD")
+        _svg_vaswani_box("box-index-cache", 140, 522, 148, 38, "INT4 Index Cache", fill="#BAE6FD")
     )
     parts.extend(
         _svg_vaswani_box("box-topk-select", 140, 422, 148, 38, "Top-K Page Select", fill="#BAE6FD")
@@ -3117,7 +3161,7 @@ def render_background_summary_svg(out_path: Path) -> None:
             558,
             168,
             38,
-            "64-Token Salience Pool",
+            "64-Token Mean Pool",
             fill="#DDD6FE",
             font_size=10.6,
         )
@@ -3180,6 +3224,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--metrics-json", type=Path, default=DEFAULT_METRICS_JSON)
     parser.add_argument("--e2e-json", type=Path, default=DEFAULT_E2E_JSON)
+    parser.add_argument("--task49-json", type=Path, default=DEFAULT_TASK49_JSON)
     parser.add_argument("--hero-png", type=Path, default=DEFAULT_HERO_PNG)
     parser.add_argument("--e2e-png", type=Path, default=DEFAULT_E2E_PNG)
     parser.add_argument("--e2e-linear-x-png", type=Path, default=DEFAULT_E2E_LINEAR_X_PNG)
@@ -3199,6 +3244,16 @@ def main(argv: list[str] | None = None) -> int:
 
     metrics = json.loads(args.metrics_json.read_text(encoding="utf-8"))
     e2e_metrics = json.loads(args.e2e_json.read_text(encoding="utf-8"))
+    if (
+        "suite_d_native_llama_cpp_1k_256k" not in e2e_metrics
+        and args.task49_json.is_file()
+    ):
+        t49 = json.loads(args.task49_json.read_text(encoding="utf-8"))
+        lcpp = t49.get("suite_2_native_llama_cpp_and_gguf_q4_k_m", {}).get(
+            "native_llama_cpp_cuda_1k_256k"
+        )
+        if isinstance(lcpp, dict):
+            e2e_metrics["suite_d_native_llama_cpp_1k_256k"] = lcpp
     render_architecture_diagram(args.arch_png)
     render_quantized_hero_chart(metrics, e2e_metrics, args.hero_png)
     render_e2e_speed_and_breakdown_chart(e2e_metrics, args.e2e_png)

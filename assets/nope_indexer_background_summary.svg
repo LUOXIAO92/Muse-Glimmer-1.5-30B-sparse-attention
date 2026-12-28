@@ -19,8 +19,8 @@
   <text x="46" y="457" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.2" font-weight="bold" fill="#334155" text-anchor="middle">Layers</text>
   <!-- Switchable Background Summary Sub-Container -->
   <rect x="506" y="374" width="210" height="238" rx="12" fill="#FAF5FF" stroke="#6D28D9" stroke-width="1.8" stroke-dasharray="6,4"/>
-  <text x="635" y="394" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10" font-weight="bold" fill="#5B21B6" text-anchor="middle">Background Summary</text>
-  <text x="635" y="409" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.5" font-weight="bold" fill="#6D28D9" text-anchor="middle">(ON / OFF)</text>
+  <text x="635" y="394" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.3" font-weight="bold" fill="#5B21B6" text-anchor="middle">Experimental BG Summary</text>
+  <text x="635" y="409" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.2" font-weight="bold" fill="#6D28D9" text-anchor="middle">(Default OFF)</text>
   <!-- Bottom-to-Top Orthogonal Rounded-Corner Dataflow Arrows -->
   <path d="M 498 804 L 498 750.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
   <circle cx="498" cy="764" r="3.5" fill="#1E293B"/>
@@ -73,7 +73,7 @@
   <g id="box-index-cache">
     <rect x="141.8" y="524.2" width="148" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
     <rect x="140" y="522" width="148" height="38" rx="8" fill="#BAE6FD" stroke="#1E293B" stroke-width="2"/>
-    <text x="214" y="544.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">4-Bit Index Cache</text>
+    <text x="214" y="544.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">INT4 Index Cache</text>
   </g>
   <g id="box-topk-select">
     <rect x="141.8" y="424.2" width="148" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
@@ -105,7 +105,7 @@
   <g id="box-salience-pool">
     <rect x="525.8" y="560.2" width="168" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
     <rect x="524" y="558" width="168" height="38" rx="8" fill="#DDD6FE" stroke="#1E293B" stroke-width="2"/>
-    <text x="608" y="580.71" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.6" font-weight="bold" fill="#0F172A" text-anchor="middle">64-Token Salience Pool</text>
+    <text x="608" y="580.71" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.6" font-weight="bold" fill="#0F172A" text-anchor="middle">64-Token Mean Pool</text>
   </g>
   <g id="box-dyadic-pyramid">
     <rect x="525.8" y="492.2" width="168" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
