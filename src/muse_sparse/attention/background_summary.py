@@ -756,3 +756,21 @@ HNSARCoarseCompressionBranch = BackgroundSummaryBranch
 HNSARBranchFusion = OnlineLSEBranchFusion
 HNSARFusionResult = BranchFusionResult
 _SharedHNSARKernelWorkspaces = _SharedKernelWorkspaces
+
+# Experimental Background Summary v2 opt-in re-exports (100% additive; all v1 APIs unchanged):
+from .experimental_bg_summary_v2 import (  # noqa: E402, F401
+    AdditiveBGBudgetPlan,
+    BlockSummaryV2Cache,
+    DEFAULT_BG_BUDGET_RATIO,
+    ExperimentalBackgroundSummaryV2,
+    ExperimentalBGv2Config,
+    ExperimentalBGv2Result,
+    GateMode,
+    build_block64_mean_and_energy,
+    compute_additive_bg_budget_plan,
+    compute_concentration_hard_gate,
+    compute_decode_n_rem_from_selected_pages,
+    compute_exact_selected_branch_stats,
+    compute_prefill_n_rem_from_tile_mask,
+    pool_dyadic_pyramid_with_energy,
+)
