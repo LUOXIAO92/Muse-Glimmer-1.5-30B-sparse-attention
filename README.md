@@ -133,7 +133,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 Across each of the 13 Global NoPE layers (`[3, 7, 11, ..., 51]`, `32 Q : 2 KV` with GQA group $g = \lfloor h / 16 \rfloor$, head dimension $d = 128$, and `rope_theta = 0`), the frozen backbone maps post-norm hidden states $h _ t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries and keys, values, and pre-output sigmoid gates (`gate_proj`):
 
 $$
-\tilde{q}_{t,h} = 3.87 \operatorname{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \operatorname{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
+\tilde{q}_{t,h} = 3.87 \mathrm{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \mathrm{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
 $$
 
 Whenever sequence length $N > B _ {\text{eff}}$ and `MUSE_SPARSE_BACKGROUND_SUMMARY=1`, `NoPE-Indexer` selects exact `P = 16` pages $\mathcal{S} _ {t,g}$ (combining fixed sink/tail anchors $\mathcal{S} _ {\text{anc}}$ and top-K retrieved pages $\mathcal{S} _ {\text{topk}}$), while unselected past tokens are compressed and merged in four stages:
@@ -143,7 +143,7 @@ Whenever sequence length $N > B _ {\text{eff}}$ and `MUSE_SPARSE_BACKGROUND_SUMM
 Every contiguous `64`-token block (`4` physical `P = 16` pages, valid token count $c _ n = \min(64, N - 64n)$) is pooled per KV head $g$ using value-salience weights $\pi _ {n,i}^{(g)}$ (masked to $-\infty$ for padded slots $i \ge c _ n$) and zero-initialized `SiLU` slot-residual MLPs with learnable intra-block slot embeddings $E _ K$ and $E _ V$ in $\mathbb{R}^{64 \times 128}$:
 
 $$
-\pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
+\pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
 $$
 
 $$
@@ -164,10 +164,10 @@ $$
 
 #### Stage 3 — Disjoint Remainder Count & Zero-Double-Counting Log-Mass Bias
 
-Over the physical `P = 16` pages $\mathcal{P} _ b$ inside super-block $b$ (each holding $v _ p = \operatorname{clamp}(N - 16p, 0, 16)$ valid tokens), pages already selected in $\mathcal{S} _ {t,g}$ are excluded from the remainder count $n _ {\text{rem},t,b}^{(g)}$ (zero double-counting), and any block overlapping or succeeding the active prefill query tile start $t _ {\text{start}}$ is masked out (zero future leakage), adding exact log-mass bias $+\ln n _ {\text{rem},t,b}^{(g)}$ only where $n _ {\text{rem},t,b}^{(g)} > 0$:
+Over the physical `P = 16` pages $\mathcal{P} _ b$ inside super-block $b$ (each holding $v _ p = \mathrm{clamp}(N - 16p, 0, 16)$ valid tokens), pages already selected in $\mathcal{S} _ {t,g}$ are excluded from the remainder count $n _ {\text{rem},t,b}^{(g)}$ (zero double-counting), and any block overlapping or succeeding the active prefill query tile start $t _ {\text{start}}$ is masked out (zero future leakage), adding exact log-mass bias $+\ln n _ {\text{rem},t,b}^{(g)}$ only where $n _ {\text{rem},t,b}^{(g)} > 0$:
 
 $$
-n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
+n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \frac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
 $$
 
 $$
@@ -183,7 +183,7 @@ $$
 $$
 
 $$
-u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \operatorname{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
+u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \mathrm{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
 $$
 
 Setting `MUSE_SPARSE_BACKGROUND_SUMMARY=0` on the identical `68.38 MiB` checkpoint forces $N _ {\text{bg}} = 0$ and $\lambda _ {\text{bg},t}^{(h)} = 0$ (so $u _ {\text{fused},t}^{(h)}$ equals $u _ {\text{slc},t}^{(h)}$), routing `100%` of $B _ {\text{eff}}$ to exact `P = 16` pages.

@@ -133,7 +133,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 在全部 13 个全局 NoPE 层（`[3, 7, 11, ..., 51]`，`32 Q : 2 KV`，GQA 组 $g = \lfloor h / 16 \rfloor$，头维数 $d = 128$，`rope_theta = 0`）中，冻结骨干将输入归一化后的隐状态 $h _ t \in \mathbb{R}^{6656}$ 映射为缩放 `qk_norm` 查询与键、值以及输出前 Sigmoid 门控（`gate_proj`）：
 
 $$
-\tilde{q}_{t,h} = 3.87 \operatorname{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \operatorname{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
+\tilde{q}_{t,h} = 3.87 \mathrm{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \mathrm{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
 $$
 
 当序列长度 $N > B _ {\text{eff}}$ 且 `MUSE_SPARSE_BACKGROUND_SUMMARY=1` 时，`NoPE-Indexer` 选出精确 `P = 16` 页集合 $\mathcal{S} _ {t,g}$ （由固定首尾锚点 $\mathcal{S} _ {\text{anc}}$ 与 Top-K 检索页 $\mathcal{S} _ {\text{topk}}$ 组成），同时对未选中的历史 Token 按以下四阶段压缩与无偏融合：
@@ -143,7 +143,7 @@ $$
 每 `64` 个连续 KV Token（`4` 个 `P = 16` 物理页，有效 Token 数 $c _ n = \min(64, N - 64n)$）按 KV 头 $g$ 计算价值显著性权重 $\pi _ {n,i}^{(g)}$ （对填充位置 $i \ge c _ n$ 掩码为 $-\infty$），并叠加带可学习块内槽位编码 $E _ K$ 与 $E _ V$ （维度 $\mathbb{R}^{64 \times 128}$）的零初始化 `SiLU` 槽位残差网络：
 
 $$
-\pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
+\pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
 $$
 
 $$
@@ -164,10 +164,10 @@ $$
 
 #### 阶段 3 —— 不相交剩余计数与零重复计数对数质量偏置
 
-在超块 $b$ 所含的物理页集合 $\mathcal{P} _ b$ （每页有效 Token 数为 $v _ p = \operatorname{clamp}(N - 16p, 0, 16)$）上，统计未选中计数 $n _ {\text{rem},t,b}^{(g)}$ 时严格剔除已选精确页 $\mathcal{S} _ {t,g}$ （杜绝重复计数），并对与当前 Prefill 查询瓦片起点 $t _ {\text{start}}$ 重叠或位于其后的超块清零（杜绝未来信息泄漏），仅对 $n _ {\text{rem},t,b}^{(g)} > 0$ 的超块注入精确对数质量偏置 $+\ln n _ {\text{rem},t,b}^{(g)}$：
+在超块 $b$ 所含的物理页集合 $\mathcal{P} _ b$ （每页有效 Token 数为 $v _ p = \mathrm{clamp}(N - 16p, 0, 16)$）上，统计未选中计数 $n _ {\text{rem},t,b}^{(g)}$ 时严格剔除已选精确页 $\mathcal{S} _ {t,g}$ （杜绝重复计数），并对与当前 Prefill 查询瓦片起点 $t _ {\text{start}}$ 重叠或位于其后的超块清零（杜绝未来信息泄漏），仅对 $n _ {\text{rem},t,b}^{(g)} > 0$ 的超块注入精确对数质量偏置 $+\ln n _ {\text{rem},t,b}^{(g)}$：
 
 $$
-n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
+n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \frac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
 $$
 
 $$
@@ -183,7 +183,7 @@ $$
 $$
 
 $$
-u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \operatorname{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
+u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \mathrm{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
 $$
 
 在同一 `68.38 MiB` 权重上设 `MUSE_SPARSE_BACKGROUND_SUMMARY=0` 即令 $N _ {\text{bg}} = 0$ 且 $\lambda _ {\text{bg},t}^{(h)} = 0$ （使 $u _ {\text{fused},t}^{(h)}$ 恒等于 $u _ {\text{slc},t}^{(h)}$），将 `100%` 的活跃预算 $B _ {\text{eff}}$ 分配给精确 `P = 16` 页。

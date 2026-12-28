@@ -133,7 +133,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 全 13 個のグローバル NoPE 層（`[3, 7, 11, ..., 51]`、`32 Q : 2 KV`、GQA グループ $g = \lfloor h / 16 \rfloor$、ヘッド次元 $d = 128$、`rope_theta = 0`）において、凍結バックボーンは入力正規化後の隠れ状態 $h _ t \in \mathbb{R}^{6656}$ をスケール付き `qk_norm` クエリ・キー、バリュー、および出力前シグモイドゲート（`gate_proj`）へ写像します：
 
 $$
-\tilde{q}_{t,h} = 3.87 \operatorname{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \operatorname{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
+\tilde{q}_{t,h} = 3.87 \mathrm{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \mathrm{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right)
 $$
 
 系列長 $N > B _ {\text{eff}}$ かつ `MUSE_SPARSE_BACKGROUND_SUMMARY=1` のとき、`NoPE-Indexer` は厳密 `P = 16` ページ集合 $\mathcal{S} _ {t,g}$ （固定アンカー $\mathcal{S} _ {\text{anc}}$ と Top-K 検索ページ $\mathcal{S} _ {\text{topk}}$ の和集合）を選択し、未選択の過去トークンを以下の 4 ステージで圧縮・統合します：
@@ -143,7 +143,7 @@ $$
 連続する `64` 個の KV トークン（`4` 個の `P = 16` 物理ページ、有効トークン数 $c _ n = \min(64, N - 64n)$）ごとに、KV ヘッド $g$ 別の価値顕著性重み $\pi _ {n,i}^{(g)}$ （パディング領域 $i \ge c _ n$ は $-\infty$ マスク）と学習可能なブロック内スロット埋め込み $E _ K$ および $E _ V$ （次元 $\mathbb{R}^{64 \times 128}$）を持つゼロ初期化 `SiLU` スロット残差 MLP により基底要約を生成します：
 
 $$
-\pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
+\pi_{n,i}^{(g)} = \frac{\exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle\right)}{\sum_{j=0}^{c_n - 1} \exp\left(\langle w_{\text{sal}}^{(g)}, V_{n,j}^{(g)} \rangle\right)}, \qquad \phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
 $$
 
 $$
@@ -164,10 +164,10 @@ $$
 
 #### ステージ 3 —— 非重複残余カウントと二重計上ゼロの対数質量バイアス
 
-超ブロック $b$ 内の物理ページ集合 $\mathcal{P} _ b$ （各ページの有効トークン数 $v _ p = \operatorname{clamp}(N - 16p, 0, 16)$）から選択済みページ $\mathcal{S} _ {t,g}$ を除外して残余トークン数 $n _ {\text{rem},t,b}^{(g)}$ を算出し（二重計上ゼロ）、現在の Prefill クエリタイル開始位置 $t _ {\text{start}}$ 以降と重なるブロックをゼロマスク（未来トークン漏洩ゼロ）したうえで、 $n _ {\text{rem},t,b}^{(g)} > 0$ の超ブロックにのみ対数質量バイアス $+\ln n _ {\text{rem},t,b}^{(g)}$ を加算します：
+超ブロック $b$ 内の物理ページ集合 $\mathcal{P} _ b$ （各ページの有効トークン数 $v _ p = \mathrm{clamp}(N - 16p, 0, 16)$）から選択済みページ $\mathcal{S} _ {t,g}$ を除外して残余トークン数 $n _ {\text{rem},t,b}^{(g)}$ を算出し（二重計上ゼロ）、現在の Prefill クエリタイル開始位置 $t _ {\text{start}}$ 以降と重なるブロックをゼロマスク（未来トークン漏洩ゼロ）したうえで、 $n _ {\text{rem},t,b}^{(g)} > 0$ の超ブロックにのみ対数質量バイアス $+\ln n _ {\text{rem},t,b}^{(g)}$ を加算します：
 
 $$
-n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
+n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \frac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
 $$
 
 $$
@@ -183,7 +183,7 @@ $$
 $$
 
 $$
-u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \operatorname{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
+u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \mathrm{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
 $$
 
 同一の `68.38 MiB` チェックポイント上で `MUSE_SPARSE_BACKGROUND_SUMMARY=0` を指定すると $N _ {\text{bg}} = 0$ かつ $\lambda _ {\text{bg},t}^{(h)} = 0$ （すなわち $u _ {\text{fused},t}^{(h)}$ が $u _ {\text{slc},t}^{(h)}$ と一致）となり、アクティブ予算 $B _ {\text{eff}}$ の `100%` が厳密 `P = 16` ページへ割り当てられます。

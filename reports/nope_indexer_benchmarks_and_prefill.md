@@ -240,7 +240,7 @@ Every binary evaluation suite below reports exact item count `n` and binomial st
 Across each of the 13 Global NoPE layers (`[3, 7, 11, ..., 51]`, `32 Q : 2 KV` with 16:1 GQA group $g = \lfloor h / 16 \rfloor$, head dimension $d = 128$, and `rope_theta = 0`), the frozen `30.5B` backbone maps post-norm hidden states $h _ t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries and keys, values, and pre-output sigmoid gates (`gate_proj`):
 
 $$
-\tilde{q}_{t,h} = 3.87 \operatorname{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \operatorname{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right) \in (0, 1)^d
+\tilde{q}_{t,h} = 3.87 \mathrm{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \mathrm{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right) \in (0, 1)^d
 $$
 
 Whenever $N \le B _ {\text{eff}}$, `NoPE-Indexer` executes unmodified causal dense attention (`is_dense_passthrough = True`, zero short-context drift). In the sparse regime ($N > B _ {\text{eff}}$), the decoupled Pure-NoPE `4×4 → P=16` indexer selects physical `16`-token pages $\mathcal{S} _ {t,g}$ (combining fixed sink/tail anchors $\mathcal{S} _ {\text{anc}}$ of `512` tokens for budgets $\ge 4096$ or `256` tokens for `1024..2048` with retrieved top-K pages $\mathcal{S} _ {\text{topk}}$), while the optional Background Summary branch ([`src/muse_sparse/attention/background_summary.py`](../src/muse_sparse/attention/background_summary.py)) summarizes unselected completed-past tokens in four stages:
@@ -254,7 +254,7 @@ a_{n,i}^{(g)} = \begin{cases} \langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangl
 $$
 
 $$
-\phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \operatorname{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
+\phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
 $$
 
 $$
@@ -287,7 +287,7 @@ where the dynamic page budget $B _ {\text{dyn}}$ rounds remaining token capacity
 
 #### Stage 3 — Disjoint Unselected Remainder & Zero-Double-Counting Mass Bias (`_compute_prefill_n_rem_from_tile_p16_mask`)
 
-Let $\mathcal{P} _ b$ denote the `4 * 2^m` physical `P = 16` pages inside super-block $b$, where page $p$ holds $v _ p = \operatorname{clamp}(N - 16p, 0, 16)$ valid tokens. Pages already selected in $\mathcal{S} _ {t,g}$ are **excluded** from the remainder count $n _ {\text{rem},t,b}^{(g)}$ (zero double-counting), and any super-block overlapping or succeeding the active prefill query tile start $t _ {\text{start}}$ is masked to zero (zero future-token leakage):
+Let $\mathcal{P} _ b$ denote the `4 * 2^m` physical `P = 16` pages inside super-block $b$, where page $p$ holds $v _ p = \mathrm{clamp}(N - 16p, 0, 16)$ valid tokens. Pages already selected in $\mathcal{S} _ {t,g}$ are **excluded** from the remainder count $n _ {\text{rem},t,b}^{(g)}$ (zero double-counting), and any super-block overlapping or succeeding the active prefill query tile start $t _ {\text{start}}$ is masked to zero (zero future-token leakage):
 
 $$
 n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p
@@ -296,7 +296,7 @@ $$
 During single-token decode at $t = N - 1$, the active trailing block is covered by the exact tail anchor $\mathcal{S} _ {\text{anc}}$, so counting unselected tokens outside $\mathcal{S} _ {t,g}$ inside $\mathcal{P} _ b$ is identically causal. Each query head $h$ in GQA group $g$ scores only super-blocks with $n _ {\text{rem},t,b}^{(g)} > 0$, adding exact log-cardinality bias $+\ln n _ {\text{rem},t,b}^{(g)}$:
 
 $$
-s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \dfrac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
+s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \frac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
 $$
 
 $$
@@ -318,11 +318,11 @@ $$
 $$
 
 $$
-\lambda_{\text{bg},t}^{(h)} = \begin{cases} \sigma\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right), & N_{\text{rem},t}^{(g)} > 0 \land \operatorname{BG} = 1 \\ 0, & N_{\text{rem},t}^{(g)} = 0 \lor \operatorname{BG} = 0 \end{cases}
+\lambda_{\text{bg},t}^{(h)} = \begin{cases} \sigma\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right), & N_{\text{rem},t}^{(g)} > 0 \land \mathrm{BG} = 1 \\ 0, & N_{\text{rem},t}^{(g)} = 0 \lor \mathrm{BG} = 0 \end{cases}
 $$
 
 $$
-u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \operatorname{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
+u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \mathrm{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
 $$
 
 - **Exact Partition-Merge Limit & Pre-Gate Placement**: When $\alpha _ h = 1$, $\gamma _ {\text{rem},t}^{(g)} = 1$, and $\psi _ {t,h} = 0$, the exact branch weight $1 - \lambda _ {\text{bg},t}^{(h)}$ recovers the exact two-partition softmax `Online-LSE` denominator identity in $O(1)$ register operations without re-scanning KV tokens:

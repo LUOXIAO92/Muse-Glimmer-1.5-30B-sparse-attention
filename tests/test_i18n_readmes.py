@@ -246,6 +246,37 @@ def _find_commonmark_bold_flanking_violations(text: str, source_name: str) -> li
 
 
 _TEXT_LIKE_COMMANDS: tuple[str, ...] = (r"\text", r"\mathrm", r"\operatorname")
+_GITHUB_DISALLOWED_MATH_MACROS: tuple[str, ...] = (
+    r"\operatorname",
+    r"\DeclareMathOperator",
+    r"\newcommand",
+    r"\renewcommand",
+    r"\providecommand",
+    r"\def",
+    r"\gdef",
+    r"\edef",
+    r"\xdef",
+    r"\let",
+    r"\futurelet",
+    r"\href",
+    r"\url",
+    r"\htmlClass",
+    r"\htmlId",
+    r"\htmlStyle",
+    r"\htmlData",
+    r"\cssId",
+    r"\class",
+    r"\style",
+    r"\bbox",
+    r"\unicode",
+    r"\mmlToken",
+    r"\require",
+    r"\includegraphics",
+    r"\dfrac",
+)
+_GITHUB_DISALLOWED_MATH_MACRO_RX = re.compile(
+    r"(?:" + "|".join(re.escape(m) for m in _GITHUB_DISALLOWED_MATH_MACROS) + r")(?![A-Za-z])"
+)
 _INLINE_FORBIDDEN_ESCAPES: tuple[str, ...] = (r"\_", r"\{", r"\}", r"\,", r"\;", r"\!")
 _DISPLAY_FORBIDDEN_ESCAPES: tuple[str, ...] = (r"\_", r"\{", r"\}")
 _ALLOWED_BEFORE_INLINE_MATH: frozenset[str] = frozenset({" ", "\t", "(", "["})
@@ -408,6 +439,11 @@ def _find_github_gfm_katex_math_violations(text: str, source_name: str) -> list[
                         violations.append(
                             f"{source_name}:{display_open_line}: forbidden '{esc_tok}' inside '$$' block"
                         )
+                for bad_macro in _GITHUB_DISALLOWED_MATH_MACRO_RX.findall(body):
+                    violations.append(
+                        f"{source_name}:{display_open_line}: GitHub-disallowed LaTeX macro "
+                        f"'{bad_macro}' inside '$$' block"
+                    )
                 in_display = False
                 display_buf = []
                 continue
@@ -513,6 +549,11 @@ def _find_github_gfm_katex_math_violations(text: str, source_name: str) -> list[
                         violations.append(
                             f"{source_name}:{line_no}: cmark-gfm unsafe escape '{esc_tok}' in inline math {span_repr!r}"
                         )
+                for bad_macro in _GITHUB_DISALLOWED_MATH_MACRO_RX.findall(inner):
+                    violations.append(
+                        f"{source_name}:{line_no}: GitHub-disallowed LaTeX macro "
+                        f"'{bad_macro}' in inline math {span_repr!r}"
+                    )
                 if inner.count("_") > 1:
                     violations.append(
                         f"{source_name}:{line_no}: >1 '_' ({inner.count('_')}) in inline math risks cmark-gfm <em> pairing: {span_repr!r}"
@@ -930,7 +971,20 @@ class TestMultilingualReadmes(unittest.TestCase):
                 "cross-span-brace-underscore-can-open-2",
                 r"group $\mathcal{G}_b$ slots $N_{\text{bg}}$ collide.",
             ),
+            ("underscore-in-mathrm", "$$\ny = \\mathrm{qk_norm}(x)\n$$\n"),
             ("underscore-in-operatorname", "$$\ny = \\operatorname{qk_norm}(x)\n$$\n"),
+            (
+                "disallowed-operatorname-display",
+                "$$\n\\tilde{q}_{t,h} = 3.87 \\operatorname{QKNorm}(W_Q^{(h)} h_t)\n$$\n",
+            ),
+            (
+                "disallowed-operatorname-inline",
+                "Valid tokens $v _ p = \\operatorname{clamp}(N - 16p, 0, 16)$ here.",
+            ),
+            (
+                "disallowed-dfrac-display",
+                "$$\ns = \\dfrac{a}{b}\n$$\n",
+            ),
             ("backtick-in-math", "Bad $`code`$ span."),
             ("cjk-no-space-inline", "超块$b$内"),
         )
@@ -939,8 +993,23 @@ class TestMultilingualReadmes(unittest.TestCase):
                 _find_github_gfm_katex_math_violations(sample, f"<neg-{label}>"),
                 f"Expected GFM+KaTeX math detector to reject [{label}]: {sample!r}",
             )
+        operatorname_viols = _find_github_gfm_katex_math_violations(
+            "$$\n\\tilde{q}_{t,h} = 3.87 \\operatorname{QKNorm}(W_Q^{(h)} h_t)\n$$\n",
+            "<neg-operatorname-exact>",
+        )
+        self.assertTrue(
+            any(r"\operatorname" in v for v in operatorname_viols),
+            f"Expected explicit \\operatorname violation, got: {operatorname_viols}",
+        )
 
         # Positive self-checks on valid GitHub-safe inline + column-0 multi-line display math:
+        self.assertEqual(
+            _find_github_gfm_katex_math_violations(
+                "$$\n\\tilde{q}_{t,h} = 3.87 \\mathrm{QKNorm}(W_Q^{(h)} h_t)\n$$\n",
+                "<pos-mathrm-qknorm>",
+            ),
+            [],
+        )
         self.assertEqual(
             _find_github_gfm_katex_math_violations(
                 r"Pages $\mathcal{S} _ {t,g}$ and $\mathcal{S} _ {\text{anc}}$ with group $\mathcal{G} _ b$ slots $N _ {\text{bg}}$.",
@@ -952,7 +1021,7 @@ class TestMultilingualReadmes(unittest.TestCase):
             "Across `rope_theta = 0` layers with group $g = \\lfloor h / 16 \\rfloor$ and超块 $b$，\n"
             "\n"
             "$$\n"
-            "\\tilde{q}_{t,h} = 3.87 \\operatorname{QKNorm}\\left(W_Q^{(h)} h_t\\right)\n"
+            "\\tilde{q}_{t,h} = 3.87 \\mathrm{QKNorm}\\left(W_Q^{(h)} h_t\\right)\n"
             "$$\n"
             "\n"
             "Next paragraph with `MUSE_SPARSE_MODE=nope_indexer` and $n _ {\\text{rem}} > 0$.\n"
