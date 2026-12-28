@@ -1,6 +1,6 @@
 # `NoPE-Indexer` Configuration, vLLM Docker Serving, & `BF16 / GGUF v3` Export Reference
 
-This reference covers all runtime controls for serving **`Muse-Glimmer-1.5-30B`** with **`NoPE-Indexer`** in Dockerized `vLLM`, packaging frozen `BF16` checkpoints with the companion indexer shard, exporting standards-compliant **`GGUF v3`** binaries, and running our bit-exact PyTorch+Triton `GGML` `Q4_K_M` evaluation engine.
+This reference covers all runtime controls for serving **`Muse-Glimmer-1.5-30B`** with **`NoPE-Indexer`** in Dockerized `vLLM`, one-click zero-dequantization fusion directly into community quantized **`GGUF v3`** models (`inject-gguf`), packaging frozen `BF16` checkpoints, and running our bit-exact PyTorch+Triton `GGML` `Q4_K_M` evaluation engine.
 
 ---
 
@@ -48,11 +48,46 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 
 ---
 
-## 2. One-Click `BF16` Packaging & Standards-Compliant `GGUF v3` Binary Export
+## 2. One-Click Community Quantized `GGUF v3` Fusion (`inject-gguf`) & `BF16` Packaging
 
-Because `NoPE-Indexer` leaves **100% of the `30.5B` language backbone and `1.8B ViT-G/14` vision encoder frozen**, packaging a HuggingFace `BF16` release directory requires zero weight merging or LoRA fusion — untouched base shards are zero-copy hardlinked (leaving the source checkpoint directory strictly read-only) while the 13-layer `NoPE-Indexer` tensors are unpacked from `weights/nope_indexer_fp8.safetensors` into a clean companion shard (`model-sparse-indexer.safetensors`) registered in `model.safetensors.index.json` and `config.json["sparse_indexer_config"]`.
+### 2.1 Zero-Dequantization One-Click Community Quantized GGUF Fusion (`inject-gguf`, Recommended)
 
-### CLI Subcommands ([`scripts/export_merged_bf16_and_gguf.py`](../scripts/export_merged_bf16_and_gguf.py))
+Because `NoPE-Indexer` keeps **100% of the `30.5B` language backbone strictly frozen** (zero LoRA or base-weight deltas), you do **not** need the `61 GB` `BF16` checkpoint—and you never need to merge in `BF16` and re-quantize—to use `NoPE-Indexer` with high-craft community quantizations (such as `GSQ-RCO-IQ3_S`, Unsloth Dynamic 2.0 `UD-Q4_K_XL` / `IQ4_XS` / `IQ2_XXS`, imatrix `IQ3_M` / `Q4_K_M`, `Q6_K`, or `MXFP4`).
+
+The `inject-gguf` subcommand in [`scripts/export_merged_bf16_and_gguf.py`](../scripts/export_merged_bf16_and_gguf.py) streams every base quantized tensor **byte-for-bit identically** (`0` dequantization, `0` re-quantization, `< 128 MiB` host RAM via `8 MiB` binary chunks), preserves every raw GGUF v3 metadata KV entry (`tokenizer.ggml.*` arrays, `quantize.imatrix.*`, integer/float value types, and custom fork `ggml_type` IDs), auto-detects `general.architecture` (`--arch auto`), and appends the high-precision 13-layer `NoPE-Indexer` tensors and metadata in seconds:
+
+```bash
+# 1. Fuse NoPE-Indexer directly into a single-file community quantized GGUF (e.g., GSQ-RCO-IQ3_S or Unsloth UD-Q4_K_XL):
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
+
+# 2. Fuse into a multi-shard split community GGUF (auto-discovers all 1..N shards and emits a unified GGUF):
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf
+
+# 3. Ultra-compact Q8_0 indexer projections (+67.7 MiB instead of +127.4 MiB F16) + optional Background Summary (+4.3 MiB):
+python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
+  --input-gguf ./Muse-Glimmer-1.5-30B-IQ4_XS.gguf \
+  --output-gguf ./Muse-Glimmer-1.5-30B-IQ4_XS-NoPE-Indexer-q8_0.gguf \
+  --indexer-type q8_0 \
+  --include-background-summary
+
+# 4. Inspect any community or injected GGUF v3 (reports backbone quant histogram + NoPE-Indexer tensors & metadata):
+python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
+  --gguf-path ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
+```
+
+Key `inject-gguf` guarantees:
+
+- **Bit-Exact Backbone Preservation**: Supports all official `llama.cpp` `ggml_type` formats (`0..39`, including `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `Q2_K`–`Q8_K`, `TQ1_0`, `TQ2_0`, `MXFP4`, `BF16`, `F16`, `F32`) plus opaque custom fork `ggml_type` IDs via sorted offset-span preservation. Every base tensor's raw payload SHA-256 is `100.0%` identical before and after fusion.
+- **Architecture Auto-Detection (`--arch auto`)**: Automatically reads `general.architecture` from the input GGUF (for example `muse_glimmer` or `gemma4`) so `{arch}.attention.indexer.*` keys match the community GGUF header without manual flags.
+- **Idempotent Upgrades & Read-Only Input Safety**: Re-running `inject-gguf` on an already-injected GGUF cleanly replaces `blk.{bid}.indexer.*` tensors and `*.attention.indexer.*` metadata (`--no-overwrite-indexer` disables replacement). In-place overwriting (`--output-gguf == --input-gguf`) is strictly rejected, and output files are written atomically via `.tmp` + `fsync` + `os.replace`.
+
+### 2.2 Full `BF16` Packaging (`merge-bf16`) & Direct `BF16 -> GGUF v3` Export (`export-gguf`)
+
+When starting from an unquantized HuggingFace `BF16` checkpoint directory instead of an existing community GGUF, untouched base shards (including the `1.8B ViT-G/14` vision encoder) are zero-copy hardlinked from the strictly read-only source directory while the 13-layer `NoPE-Indexer` tensors are unpacked from `weights/nope_indexer_fp8.safetensors` into `model-sparse-indexer.safetensors` and registered in `model.safetensors.index.json` and `config.json["sparse_indexer_config"]`:
 
 ```bash
 # 1. Package frozen BF16 HF directory + 13-layer NoPE-Indexer companion shard (strictly read-only base):
@@ -61,7 +96,7 @@ python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
   --indexer-path weights/nope_indexer_fp8.safetensors \
   --output-dir ./exports/muse-glimmer-1.5-30b-nope-indexer-bf16
 
-# 2. Export full standards-compliant GGUF v3 binary (streaming shard-by-shard, low host RAM):
+# 2. Export full standards-compliant GGUF v3 binary from a packaged BF16 HF directory:
 python3 scripts/export_merged_bf16_and_gguf.py export-gguf \
   --merged-model-dir ./exports/muse-glimmer-1.5-30b-nope-indexer-bf16 \
   --output-gguf ./exports/muse-glimmer-1.5-30b-nope-indexer-q8_0.gguf \
@@ -69,23 +104,20 @@ python3 scripts/export_merged_bf16_and_gguf.py export-gguf \
   --indexer-type f16 \
   --top-k 4096
 
-# 3. Export compact standalone NoPE-Indexer companion GGUF v3 (65 tensors across 13 Global layers):
+# 3. Export compact standalone NoPE-Indexer companion GGUF v3 (65 core tensors across 13 Global layers):
 python3 scripts/export_merged_bf16_and_gguf.py export-standalone-gguf \
   --indexer-path weights/nope_indexer_fp8.safetensors \
   --output-gguf ./exports/muse-glimmer-1.5-30b-nope-indexer-only-f16.gguf \
   --indexer-type f16 \
   --top-k 4096
-
-# 4. Verify GGUF v3 magic, alignment, metadata keys, and tensor specs:
-python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
-  --gguf-path ./exports/muse-glimmer-1.5-30b-nope-indexer-only-f16.gguf
 ```
 
-### GGUF v3 Tensor & Metadata Layout
+### 2.3 GGUF v3 Tensor & Metadata Layout
 
-- **Standard Header & Alignment**: `magic = b"GGUF"`, `version = 3`, `32`-byte tensor data alignment, reversed GGML dimension order, `1D` RMSNorm vectors always stored in `F32` with folded `(1 + w)` scale.
-- **Indexer Metadata Keys**: Emits `muse_glimmer.attention.indexer.{head_count, head_count_kv, key_length, top_k, page_size, subblock_size, q_tile_size, use_rope, enable_cmp, summary_kv_mode, layer_indices, precision, quantize_keep_regex}`.
-- **Indexer Tensor Slots (`13` Global Layers × `5` Tensors = `65` Tensors)**: `blk.{bid}.indexer.{attn_q_b, attn_k, q_norm, k_norm, proj}.weight` preserved in `F16` / `F32` / `BF16` / `Q8_0`.
+- **Standard Header & Alignment**: `magic = b"GGUF"`, `version = 3`, `32`-byte tensor data alignment (or input `general.alignment`), reversed GGML dimension order, `1D` RMSNorm vectors always stored in `F32` with folded `(1 + w)` scale (`norm_unit_offset = false`).
+- **Indexer Metadata Keys**: Emits `{arch}.attention.indexer.{head_count, head_count_kv, key_length, top_k, page_size, subblock_size, q_tile_size, use_rope, enable_cmp, summary_kv_mode, norm_unit_offset, precision, quantize_keep_regex, layer_indices}`.
+- **Core Indexer Tensor Slots (`13` Global Layers × `5` Tensors = `65` Tensors)**: `blk.{bid}.indexer.{attn_q_b, attn_k, q_norm, k_norm, proj}.weight` (`+127.4 MiB` in default `F16`, or `+67.7 MiB` in `Q8_0`).
+- **Optional Background Summary Slots (`--include-background-summary`, `+130` Tensors, `+4.3 MiB` in `F16`)**: Packs `13` Global Layers × `10` Online-LSE Background Summary tensors (`7` compression + `3` Online-LSE fusion parameters) under `blk.{bid}.indexer.bg_summary.*` (`1D` vectors in `F32`, `2D/3D` weights in `--indexer-type`) and sets `{arch}.attention.indexer.enable_cmp = true`.
 
 ---
 
