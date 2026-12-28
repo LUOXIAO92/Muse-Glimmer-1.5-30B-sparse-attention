@@ -71,17 +71,19 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 
 ### 方法 A：事前量子化済みコミュニティ GGUF へのワンクリック融合（`inject-gguf`、推奨：BF16 不要・再量子化ゼロ）
 
-`NoPE-Indexer` は `30.5B` 言語バックボーンを **100% 凍結**するため、`61 GB` の `BF16` チェックポイントを用意したり `BF16` に戻して再量子化したりすることなく、[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) の `inject-gguf` サブコマンドで任意のコミュニティ量子化済み単一 `.gguf` または分割 `*-00001-of-0000N.gguf`（`GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`、`MXFP4` など）へ 13 層インデクサーを直接融合できます。すべてのベース量子化テンソルは **100% ビット完全一致でストリーミング転写**され（ホスト RAM `< 128 MiB`、公式 `0..39` およびカスタム `ggml_type` ブロック・`imatrix`／トークナイザメタデータを完全保持し `general.architecture` を自動検出；標準 `f16` で `+127.4 MiB`、`--indexer-type q8_0` で `+67.7 MiB`、任意の `--include-background-summary` で `+4.3 MiB`）：
+`NoPE-Indexer` は `30.5B` 言語バックボーンを **100% 凍結**するため、`61 GB` の `BF16` チェックポイントを用意したり `BF16` に戻して再量子化したりすることなく、[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) の `inject-gguf` サブコマンドで任意のコミュニティ量子化済み単一 `.gguf` または分割 `*-00001-of-0000N.gguf`（`GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`、`MXFP4` など）へ 13 層インデクサーを直接融合できます。すべてのベース量子化テンソルは **100% ビット完全一致でストリーミング転写**され（ホスト RAM `< 128 MiB`、公式 `0..39` およびカスタム `ggml_type` ブロック・`imatrix`／トークナイザメタデータを完全保持し `general.architecture` を自動検出；標準 `f16` で `+127.4 MiB`、`--indexer-type q8_0` で `+67.7 MiB`、任意の `--include-background-summary` で `+4.3 MiB`）、必須引数 `--indexer-path` には HuggingFace `repo_id`（自動取得）、ローカル `.safetensors`、単独コンパニオン `.gguf`（`./nope_indexer_f16.gguf`）、またはダウンロード済み HuggingFace フォルダを明示指定します：
 
 ```bash
-# 1. 単一ファイルのコミュニティ量子化 GGUF へ直接融合（BF16 不要・逆量子化／再量子化ゼロ）：
+# 1. HuggingFace Hub から自動取得して単一コミュニティ量子化 GGUF へ直接融合（ローカル ./nope_indexer_fp8.safetensors や ./nope_indexer_f16.gguf も指定可能）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --indexer-path <hf-org>/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
-# 2. マルチシャード分割コミュニティ GGUF への融合（1..N シャード自動検出、任意の Q8_0 + Background Summary）：
+# 2. ローカル重みを用いてマルチシャード分割コミュニティ GGUF へ融合（1..N シャード自動検出、任意の Q8_0 + Background Summary）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --indexer-path weights/nope_indexer_fp8.safetensors \
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
   --indexer-type q8_0 --include-background-summary
 
@@ -92,7 +94,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 
 ### 方法 B：凍結 BF16 パッケージ化と GGUF v3 直接エクスポート（`merge-bf16` / `export-gguf`）
 
-HuggingFace `BF16` ディレクトリから構築する場合は、読み取り専用の凍結ベースシャードを変更せずゼロコピーで `NoPE-Indexer` コンパニオンシャード（`model-sparse-indexer.safetensors`）とパッケージ化し、標準準拠の **`GGUF v3`** バイナリ（`blk.{bid}.indexer.*` テンソルおよび `{arch}.attention.indexer.*` メタデータ付き）をストリーミング出力できます：
+HuggingFace `BF16` ディレクトリから構築する場合は、読み取り専用の凍結ベースシャードを変更せずゼロコピーで `NoPE-Indexer` コンパニオンシャード（`model-sparse-indexer.safetensors`）とパッケージ化し、標準準拠の **`GGUF v3`** バイナリ（`blk.{bid}.indexer.*` テンソルおよび `{arch}.attention.indexer.*` メタデータ付き；`export-standalone-gguf` や HuggingFace 公開用バンドル生成 `prepare-hf-release` は [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) を参照）をストリーミング出力できます：
 
 ```bash
 # 1. 凍結 BF16 ベースシャード + NoPE-Indexer コンパニオンシャードのゼロコピー構築：

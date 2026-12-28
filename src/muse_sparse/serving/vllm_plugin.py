@@ -361,9 +361,23 @@ class SparseServingConfig:
             src.get("MUSE_SPARSE_INDEXER_WEIGHTS_PATH", "").strip()
             or src.get("MUSE_SPARSE_WEIGHTS_PATH", "").strip()
         )
-        weights_path = (
-            Path(w_override) if w_override else DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
-        )
+        if w_override:
+            from ..export.merge_bf16_and_gguf import (
+                _parse_hf_hub_spec,
+                resolve_indexer_source,
+            )
+
+            cand_w = Path(w_override).expanduser()
+            if cand_w.is_dir() or (
+                not cand_w.exists() and _parse_hf_hub_spec(w_override) is not None
+            ):
+                weights_path = resolve_indexer_source(
+                    w_override, require_safetensors=True
+                ).resolved_path
+            else:
+                weights_path = cand_w
+        else:
+            weights_path = DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
         if weights_path.is_file() and weights_path.suffix.lower() == ".safetensors":
             try:
                 from safetensors import safe_open as _st_open
@@ -752,14 +766,22 @@ class VLLMPagedGlobalSparseRunner:
                 else:
                     core_m.config.enable_cmp = False
         else:
-            if not self.config.weights_path.is_file():
-                raise FileNotFoundError(
-                    f"NoPE-Indexer checkpoint not found at {self.config.weights_path}. "
-                    "Set MUSE_SPARSE_INDEXER_WEIGHTS_PATH or ensure weights/nope_indexer_fp8.safetensors exists."
-                )
-            has_bg = _checkpoint_has_background_summary(self.config.weights_path)
+            resolved_w_path = self.config.weights_path
+            if not resolved_w_path.is_file():
+                from ..export.merge_bf16_and_gguf import resolve_indexer_source
+
+                try:
+                    resolved_w_path = resolve_indexer_source(
+                        resolved_w_path, require_safetensors=True
+                    ).resolved_path
+                except FileNotFoundError as exc:
+                    raise FileNotFoundError(
+                        f"NoPE-Indexer checkpoint not found at {self.config.weights_path}. "
+                        "Set MUSE_SPARSE_INDEXER_WEIGHTS_PATH or ensure weights/nope_indexer_fp8.safetensors exists."
+                    ) from exc
+            has_bg = _checkpoint_has_background_summary(resolved_w_path)
             cores, _ = load_nope_indexer_checkpoint(
-                self.config.weights_path,
+                resolved_w_path,
                 config_overrides={
                     "budget_cap": self.config.budget_cap,
                     "budget_ratio": self.config.budget_ratio,

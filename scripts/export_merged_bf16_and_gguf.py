@@ -30,21 +30,30 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from muse_sparse.export.merge_bf16_and_gguf import (  # noqa: E402
+    DEFAULT_GITHUB_REPO_URL,
+    DEFAULT_HF_RELEASE_REPO_ID,
     export_merged_model_to_gguf,
     export_standalone_indexer_gguf,
     inject_indexer_into_quantized_gguf,
     merge_bf16_checkpoint,
+    prepare_hf_release_bundle,
     read_gguf_v3,
 )
 from muse_sparse.runtime.env import (  # noqa: E402
     DEFAULT_BF16_MODEL_PATH,
-    DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+)
+
+_INDEXER_PATH_HELP = (
+    "Explicit NoPE-Indexer weight source (required): local .safetensors "
+    "(e.g. weights/nope_indexer_fp8.safetensors), standalone companion .gguf "
+    "(e.g. ./nope_indexer_f16.gguf), local HuggingFace directory, or HuggingFace repo_id "
+    "(e.g. <hf-org>/Muse-Glimmer-1.5-30B-NoPE-Indexer)."
 )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="One-click community quantized GGUF fusion, BF16 packaging, and GGUF v3 exporter."
+        description="One-click community quantized GGUF fusion, BF16 packaging, GGUF v3 & HuggingFace release exporter."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -70,8 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_inj.add_argument(
         "--indexer-path",
         type=str,
-        default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
-        help="Path to bundled NoPE-Indexer safetensors (default: weights/nope_indexer_fp8.safetensors).",
+        required=True,
+        help=_INDEXER_PATH_HELP,
     )
     p_inj.add_argument(
         "--arch",
@@ -116,7 +125,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("--base-model-dir", type=str, default=DEFAULT_BF16_MODEL_PATH)
     p_merge.add_argument("--output-dir", type=str, required=True)
     p_merge.add_argument(
-        "--indexer-path", type=str, default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+        "--indexer-path",
+        type=str,
+        required=True,
+        help=_INDEXER_PATH_HELP,
     )
     p_merge.add_argument(
         "--include-background-summary",
@@ -143,7 +155,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export compact standalone NoPE-Indexer companion GGUF v3.",
     )
     p_comp.add_argument(
-        "--indexer-path", type=str, default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+        "--indexer-path",
+        type=str,
+        required=True,
+        help=_INDEXER_PATH_HELP,
     )
     p_comp.add_argument("--output-gguf", type=str, required=True)
     p_comp.add_argument("--arch", type=str, default="muse_glimmer")
@@ -156,6 +171,40 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also include 13-layer Background Summary tensors in the companion GGUF.",
     )
+
+    p_hf = sub.add_parser(
+        "prepare-hf-release",
+        help=(
+            "Build a ready-to-upload HuggingFace repository bundle "
+            "(safetensors + f16/q8_0 standalone GGUFs + benchmark charts + LICENSE + Model Card)."
+        ),
+    )
+    p_hf.add_argument(
+        "--indexer-path",
+        type=str,
+        required=True,
+        help=_INDEXER_PATH_HELP,
+    )
+    p_hf.add_argument(
+        "--output-dir",
+        type=str,
+        required=True,
+        help="Target directory for the HuggingFace release bundle (e.g. ./exports/hf-nope-indexer).",
+    )
+    p_hf.add_argument(
+        "--hf-repo-id",
+        type=str,
+        default=DEFAULT_HF_RELEASE_REPO_ID,
+        help=f"HuggingFace repo_id shown in Model Card usage examples (default: {DEFAULT_HF_RELEASE_REPO_ID}).",
+    )
+    p_hf.add_argument(
+        "--github-repo-url",
+        type=str,
+        default=DEFAULT_GITHUB_REPO_URL,
+        help="GitHub repository URL linked in the generated HuggingFace Model Card.",
+    )
+    p_hf.add_argument("--arch", type=str, default="muse_glimmer")
+    p_hf.add_argument("--top-k", type=int, default=4096)
 
     p_ver = sub.add_parser("verify-gguf", help="Inspect & validate any GGUF v3 file.")
     p_ver.add_argument("--gguf-path", type=str, required=True)
@@ -183,7 +232,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = merge_bf16_checkpoint(
             base_model_dir=args.base_model_dir,
             output_dir=args.output_dir,
-            indexer_path=args.indexer_path or None,
+            indexer_path=args.indexer_path,
             include_background_summary=bool(args.include_background_summary),
             copy_all_shards=bool(args.copy_all_shards),
         )
@@ -211,6 +260,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             indexer_type=args.indexer_type,
             default_top_k=int(args.top_k),
             include_background_summary=bool(args.include_background_summary),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.command == "prepare-hf-release":
+        res = prepare_hf_release_bundle(
+            indexer_path=args.indexer_path,
+            output_dir=args.output_dir,
+            hf_repo_id=args.hf_repo_id,
+            github_repo_url=args.github_repo_url,
+            default_top_k=int(args.top_k),
+            arch=args.arch,
         )
         print(json.dumps(res, indent=2))
         return 0

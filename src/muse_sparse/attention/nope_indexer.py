@@ -3910,7 +3910,12 @@ def load_hnsar_v3_checkpoint(
         if sf.metadata() is not None:
             meta = dict(sf.metadata())
         for k in sf.keys():
-            raw_tensors[k] = sf.get_tensor(k)
+            canon_k = (
+                k[len("model.language_model.") :]
+                if k.startswith("model.language_model.")
+                else (k[len("model.") :] if k.startswith("model.") else k)
+            )
+            raw_tensors[canon_k] = sf.get_tensor(k)
 
     layer_indices = tuple(
         int(x)

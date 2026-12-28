@@ -71,17 +71,19 @@ Full 19-variable Docker & serving reference: [`reports/configuration_and_gguf_ex
 
 ### Option A: One-Click Fusion with Pre-Quantized Community GGUFs (`inject-gguf` — Zero BF16 Required, Zero Re-Quantization)
 
-Because `NoPE-Indexer` keeps **100% of the `30.5B` language backbone strictly frozen**, you do **not** need the `61 GB` `BF16` checkpoint—and never need to dequantize or re-quantize—to pair `NoPE-Indexer` with community quantizations (`GSQ-RCO-IQ3_S`, Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`, `Q4_K_M`, `MXFP4`, single `.gguf` or multi-shard split `*-00001-of-0000N.gguf`). The `inject-gguf` subcommand in [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) streams every base quantized tensor **100% bit-for-bit identically** (`< 128 MiB` host RAM, preserving all official `0..39` and custom `ggml_type` blocks, `imatrix` / tokenizer metadata, and auto-detected `general.architecture`) while appending the 13-layer `NoPE-Indexer` tensors (`+127.4 MiB` in default `f16`, `+67.7 MiB` with `--indexer-type q8_0`, plus optional `+4.3 MiB` `--include-background-summary`):
+Because `NoPE-Indexer` keeps **100% of the `30.5B` language backbone strictly frozen**, you do **not** need the `61 GB` `BF16` checkpoint—and never need to dequantize or re-quantize—to pair `NoPE-Indexer` with community quantizations (`GSQ-RCO-IQ3_S`, Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`, `Q4_K_M`, `MXFP4`, single `.gguf` or multi-shard split `*-00001-of-0000N.gguf`). The `inject-gguf` subcommand in [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) streams every base quantized tensor **100% bit-for-bit identically** (`< 128 MiB` host RAM, preserving all official `0..39` and custom `ggml_type` blocks, `imatrix` / tokenizer metadata, and auto-detected `general.architecture`) while appending the 13-layer `NoPE-Indexer` tensors (`+127.4 MiB` in default `f16`, `+67.7 MiB` with `--indexer-type q8_0`, plus optional `+4.3 MiB` `--include-background-summary`). Pass `--indexer-path` explicitly as a HuggingFace `repo_id` (auto-download), local `.safetensors`, standalone companion `.gguf` (`./nope_indexer_f16.gguf`), or downloaded HuggingFace folder:
 
 ```bash
-# 1. Fuse NoPE-Indexer directly into any single-file community quantized GGUF (zero BF16, zero re-quant):
+# 1. Fuse directly from HuggingFace Hub (or pass --indexer-path ./nope_indexer_fp8.safetensors / ./nope_indexer_f16.gguf):
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --indexer-path <hf-org>/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
-# 2. Fuse into a multi-shard split community GGUF (auto-discovers shards 1..N; optional Q8_0 + Background Summary):
+# 2. Fuse into a multi-shard split community GGUF using local weights (auto-discovers shards 1..N; Q8_0 + Background Summary):
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --indexer-path weights/nope_indexer_fp8.safetensors \
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
   --indexer-type q8_0 --include-background-summary
 
@@ -92,7 +94,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 
 ### Option B: Frozen BF16 Packaging & Direct GGUF v3 Export (`merge-bf16` / `export-gguf`)
 
-When starting from a HuggingFace `BF16` directory, zero-copy link the strictly read-only base shards alongside the 13-layer `NoPE-Indexer` companion shard (`model-sparse-indexer.safetensors`) and stream standards-compliant **`GGUF v3`** binaries (`blk.{bid}.indexer.*` + `{arch}.attention.indexer.*` metadata):
+When starting from a HuggingFace `BF16` directory, zero-copy link the strictly read-only base shards alongside the 13-layer `NoPE-Indexer` companion shard (`model-sparse-indexer.safetensors`) and stream standards-compliant **`GGUF v3`** binaries (`blk.{bid}.indexer.*` + `{arch}.attention.indexer.*` metadata; see [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) for `export-standalone-gguf` and `prepare-hf-release`):
 
 ```bash
 # 1. Zero-copy package frozen BF16 base shards + NoPE-Indexer companion shard:

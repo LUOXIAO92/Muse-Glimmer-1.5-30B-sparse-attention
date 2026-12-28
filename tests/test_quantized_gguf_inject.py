@@ -26,11 +26,16 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import types
 from typing import Any, Sequence
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -38,9 +43,11 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from safetensors import safe_open  # noqa: E402
+from safetensors.torch import save_file as save_safetensors_file  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
+from muse_sparse.attention import load_nope_indexer_checkpoint  # noqa: E402
 from muse_sparse.export.merge_bf16_and_gguf import (  # noqa: E402
     GGML_TYPE_TRAITS,
     GGMLType,
@@ -48,9 +55,13 @@ from muse_sparse.export.merge_bf16_and_gguf import (  # noqa: E402
     GGUF_MAGIC,
     GGUF_VERSION,
     GGUFValueType,
+    export_standalone_indexer_gguf,
     inject_indexer_into_quantized_gguf,
+    merge_bf16_checkpoint,
+    prepare_hf_release_bundle,
     read_gguf_v3,
     resolve_gguf_input_shards,
+    resolve_indexer_source,
 )
 from muse_sparse.kv_cache.summary_quantization import (  # noqa: E402
     dequantize_fp8_e4m3_per_vector,
@@ -59,6 +70,7 @@ from muse_sparse.runtime.env import (  # noqa: E402
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
     GLOBAL_NOPE_LAYER_INDICES,
 )
+from muse_sparse.serving import SparseServingConfig  # noqa: E402
 
 
 def _load_export_cli_module() -> Any:
@@ -483,6 +495,7 @@ class TestQuantizedGGUFInject(unittest.TestCase):
             stats = inject_indexer_into_quantized_gguf(
                 input_gguf_path=in_gguf,
                 output_gguf_path=out_gguf,
+                indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
                 indexer_type="q8_0",
                 default_top_k=8192,
                 include_background_summary=True,
@@ -613,25 +626,39 @@ class TestQuantizedGGUFInject(unittest.TestCase):
 
             # Safety guard 1: Refuse overwriting any input shard in place (direct or symlink):
             with self.assertRaises(ValueError):
-                inject_indexer_into_quantized_gguf(input_gguf_path=s1, output_gguf_path=s1)
+                inject_indexer_into_quantized_gguf(
+                    input_gguf_path=s1,
+                    output_gguf_path=s1,
+                    indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+                )
             with self.assertRaises(ValueError):
-                inject_indexer_into_quantized_gguf(input_gguf_path=s1, output_gguf_path=s2)
+                inject_indexer_into_quantized_gguf(
+                    input_gguf_path=s1,
+                    output_gguf_path=s2,
+                    indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+                )
             sym_s2 = tmp_p / "alias_to_shard2.gguf"
             os.symlink(s2, sym_s2)
             with self.assertRaises(ValueError):
-                inject_indexer_into_quantized_gguf(input_gguf_path=s1, output_gguf_path=sym_s2)
+                inject_indexer_into_quantized_gguf(
+                    input_gguf_path=s1,
+                    output_gguf_path=sym_s2,
+                    indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+                )
 
             # Safety guard 2: Refuse writing inside read-only `/models/` root:
             with self.assertRaises(PermissionError):
                 inject_indexer_into_quantized_gguf(
                     input_gguf_path=s1,
                     output_gguf_path="/models/Muse-Glimmer-1.5-30B/forbidden.gguf",
+                    indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
                 )
 
             unified = tmp_p / "Model-UD-Q4_K_XL-NoPE-Indexer.gguf"
             st_split = inject_indexer_into_quantized_gguf(
                 input_gguf_path=s1,
                 output_gguf_path=unified,
+                indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
                 indexer_type="q8_0",
                 default_top_k=4096,
             )
@@ -655,6 +682,7 @@ class TestQuantizedGGUFInject(unittest.TestCase):
                 inject_indexer_into_quantized_gguf(
                     input_gguf_path=unified,
                     output_gguf_path=re_out,
+                    indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
                     overwrite_indexer=False,
                 )
 
@@ -662,6 +690,7 @@ class TestQuantizedGGUFInject(unittest.TestCase):
             st_up = inject_indexer_into_quantized_gguf(
                 input_gguf_path=unified,
                 output_gguf_path=re_out,
+                indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
                 indexer_type="f16",
                 default_top_k=2048,
                 overwrite_indexer=True,
@@ -720,6 +749,8 @@ class TestQuantizedGGUFInject(unittest.TestCase):
                         str(in_gguf),
                         "--output-gguf",
                         str(out_gguf),
+                        "--indexer-path",
+                        str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
                         "--indexer-type",
                         "q8_0",
                         "--top-k",
@@ -754,6 +785,549 @@ class TestQuantizedGGUFInject(unittest.TestCase):
                 ver_json["indexer_metadata"]["muse_glimmer.attention.indexer.precision"],
                 "q8_0",
             )
+
+    def test_06_explicit_required_indexer_path_and_exports_gitignore(self) -> None:
+        cli = _load_export_cli_module()
+        parser = cli.build_parser()
+
+        # 1. CLI subcommands MUST reject missing `--indexer-path` (`SystemExit` from argparse):
+        missing_flag_cases = (
+            ["inject-gguf", "--input-gguf", "in.gguf", "--output-gguf", "out.gguf"],
+            ["merge-bf16", "--base-model-dir", "base", "--output-dir", "out"],
+            ["export-standalone-gguf", "--output-gguf", "solo.gguf"],
+            ["prepare-hf-release", "--output-dir", "hf_out"],
+        )
+        for argv in missing_flag_cases:
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit, msg=f"Expected SystemExit for {argv}"):
+                    parser.parse_args(argv)
+
+        # 2. Python API functions MUST reject `None` or blank `indexer_path` with `ValueError`:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            in_gguf = tmp_p / "base.gguf"
+            _write_synthetic_raw_gguf_v3(
+                in_gguf,
+                raw_kv_items=[
+                    (
+                        "general.architecture",
+                        struct.pack("<I", int(GGUFValueType.STRING)) + _pack_str("muse_glimmer"),
+                    )
+                ],
+                raw_tensors=[
+                    (
+                        "blk.0.ffn_gate.weight",
+                        (4, 256),
+                        int(GGMLType.IQ3_S),
+                        _deterministic_bytes("req_idx_iq3s", 110 * 4),
+                    )
+                ],
+            )
+            base_hf = tmp_p / "base_hf"
+            base_hf.mkdir()
+            (base_hf / "config.json").write_text("{}", encoding="utf-8")
+            save_safetensors_file(
+                {"model.language_model.layers.0.input_layernorm.weight": torch.ones(8)},
+                str(base_hf / "model.safetensors"),
+            )
+
+            for bad_idx in (None, "", "   "):
+                with self.assertRaises(ValueError):
+                    resolve_indexer_source(bad_idx)
+                with self.assertRaises(ValueError):
+                    inject_indexer_into_quantized_gguf(
+                        input_gguf_path=in_gguf,
+                        output_gguf_path=tmp_p / "out.gguf",
+                        indexer_path=bad_idx,
+                    )
+                with self.assertRaises(ValueError):
+                    merge_bf16_checkpoint(
+                        base_model_dir=base_hf,
+                        output_dir=tmp_p / "merged_hf",
+                        indexer_path=bad_idx,
+                    )
+                with self.assertRaises(ValueError):
+                    export_standalone_indexer_gguf(
+                        indexer_path=bad_idx,  # type: ignore[arg-type]
+                        output_gguf_path=tmp_p / "solo.gguf",
+                    )
+                with self.assertRaises(ValueError):
+                    prepare_hf_release_bundle(
+                        indexer_path=bad_idx,  # type: ignore[arg-type]
+                        output_dir=tmp_p / "hf_bundle",
+                    )
+
+        # 3. `exports/` is ignored by `.gitignore`, while `weights/nope_indexer_fp8.safetensors` is tracked:
+        proc_exports = subprocess.run(
+            ["git", "check-ignore", "-q", "exports/hf-staging"],
+            cwd=str(REPO_ROOT),
+            check=False,
+        )
+        self.assertEqual(proc_exports.returncode, 0, "exports/ must be gitignored")
+        proc_weights = subprocess.run(
+            ["git", "check-ignore", "-q", "weights/nope_indexer_fp8.safetensors"],
+            cwd=str(REPO_ROOT),
+            check=False,
+        )
+        self.assertNotEqual(
+            proc_weights.returncode,
+            0,
+            "weights/nope_indexer_fp8.safetensors must NOT be gitignored",
+        )
+
+    def test_07_standalone_gguf_source_roundtrip_without_double_norm_offset(self) -> None:
+        raw_kvs = [
+            (
+                "general.architecture",
+                struct.pack("<I", int(GGUFValueType.STRING)) + _pack_str("muse_glimmer"),
+            ),
+        ]
+        raw_tensors = [
+            (
+                "blk.0.ffn_gate.weight",
+                (4, 256),
+                int(GGMLType.IQ3_S),
+                _deterministic_bytes("gguf_src_roundtrip_iq3s", 110 * 4),
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            backbone_gguf = tmp_p / "backbone.gguf"
+            _write_synthetic_raw_gguf_v3(
+                backbone_gguf, raw_kv_items=raw_kvs, raw_tensors=raw_tensors
+            )
+
+            # Safety guard: passing a full backbone `.gguf` as `--indexer-path` must fail cleanly!
+            with self.assertRaises(ValueError):
+                resolve_indexer_source(backbone_gguf)
+            with self.assertRaises(ValueError):
+                inject_indexer_into_quantized_gguf(
+                    input_gguf_path=backbone_gguf,
+                    output_gguf_path=tmp_p / "bad_out.gguf",
+                    indexer_path=backbone_gguf,
+                )
+
+            # Export standalone `nope_indexer_f16.gguf` (including Background Summary):
+            solo_f16 = tmp_p / "nope_indexer_f16.gguf"
+            export_standalone_indexer_gguf(
+                indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+                output_gguf_path=solo_f16,
+                indexer_type="f16",
+                include_background_summary=True,
+            )
+            res_solo = resolve_indexer_source(solo_f16)
+            self.assertEqual(res_solo.source_kind, "gguf")
+            self.assertEqual(res_solo.via, "file")
+
+            # (a) Inject from `.safetensors` vs inject from standalone `.gguf` -> must be 100% identical!
+            out_from_st = tmp_p / "injected_from_st.gguf"
+            out_from_gguf = tmp_p / "injected_from_solo_gguf.gguf"
+            inject_indexer_into_quantized_gguf(
+                input_gguf_path=backbone_gguf,
+                output_gguf_path=out_from_st,
+                indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+                indexer_type="f16",
+                include_background_summary=True,
+            )
+            inject_indexer_into_quantized_gguf(
+                input_gguf_path=backbone_gguf,
+                output_gguf_path=out_from_gguf,
+                indexer_path=solo_f16,
+                indexer_type="f16",
+                include_background_summary=True,
+            )
+
+            p_st = read_gguf_v3(out_from_st, load_tensors=False)
+            p_gg = read_gguf_v3(out_from_gguf, load_tensors=False)
+            idx_keys = sorted(k for k in p_st.tensor_specs if ".indexer." in k)
+            self.assertEqual(len(idx_keys), 195)
+            self.assertEqual(idx_keys, sorted(k for k in p_gg.tensor_specs if ".indexer." in k))
+            self.assertFalse(p_gg.metadata["muse_glimmer.attention.indexer.norm_unit_offset"])
+
+            t_st = read_gguf_v3(out_from_st, tensor_names=idx_keys).tensors
+            t_gg = read_gguf_v3(out_from_gguf, tensor_names=idx_keys).tensors
+            assert t_st is not None and t_gg is not None
+            for k in idx_keys:
+                self.assertTrue(
+                    torch.equal(t_st[k], t_gg[k]),
+                    f"Mismatch between safetensors->GGUF and standalone.gguf->GGUF on {k} (double +1.0 norm bug?)",
+                )
+
+            # (b) Convert standalone `.gguf` -> `merge-bf16` (`model-sparse-indexer.safetensors`),
+            # verifying `(t - 1.0)` unfolding back to HF unit-offset RMSNorm convention!
+            base_hf = tmp_p / "base_hf"
+            base_hf.mkdir()
+            (base_hf / "config.json").write_text("{}", encoding="utf-8")
+            save_safetensors_file(
+                {"model.language_model.layers.0.input_layernorm.weight": torch.ones(8, dtype=torch.bfloat16)},
+                str(base_hf / "model.safetensors"),
+            )
+            merged_from_gguf = tmp_p / "merged_from_gguf"
+            m_info = merge_bf16_checkpoint(
+                base_model_dir=base_hf,
+                output_dir=merged_from_gguf,
+                indexer_path=solo_f16,
+                include_background_summary=True,
+            )
+            self.assertEqual(m_info["indexer_shard"]["source_kind"], "gguf")
+            self.assertEqual(m_info["indexer_shard"]["num_tensors"], 195)
+            self.assertTrue(m_info["sparse_indexer_config"]["norm_unit_offset"])
+
+            comp_st_path = merged_from_gguf / "model-sparse-indexer.safetensors"
+            with (
+                safe_open(str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS), framework="pt", device="cpu") as sf_orig,
+                safe_open(str(comp_st_path), framework="pt", device="cpu") as sf_comp,
+            ):
+                for bid in GLOBAL_NOPE_LAYER_INDICES:
+                    for norm_leaf in ("q_norm.weight", "k_norm.weight"):
+                        orig_w = sf_orig.get_tensor(f"layers.{bid}.self_attn.indexer.{norm_leaf}").float()
+                        unfolded_w = sf_comp.get_tensor(
+                            f"model.language_model.layers.{bid}.self_attn.indexer.{norm_leaf}"
+                        ).float()
+                        # Effective `(1.0 + w)` scale must match bit-for-bit in float32!
+                        self.assertTrue(
+                            torch.equal(1.0 + orig_w, 1.0 + unfolded_w),
+                            f"Unfolded HF norm scale drifted on layer {bid} {norm_leaf}",
+                        )
+                        self.assertLess(
+                            float((orig_w - unfolded_w).abs().max().item()),
+                            1e-6,
+                        )
+
+            # Verify `load_nope_indexer_checkpoint` loads `model-sparse-indexer.safetensors` cleanly:
+            loaded_cores, _ = load_nope_indexer_checkpoint(
+                comp_st_path,
+                config_overrides={"prefill_backend": "reference", "budget_cap": 4096},
+                device="cpu",
+            )
+            self.assertEqual(len(loaded_cores), 13)
+
+            # And re-injecting from `model-sparse-indexer.safetensors` reproduces the exact folded norms:
+            out_from_comp = tmp_p / "injected_from_companion_st.gguf"
+            inject_indexer_into_quantized_gguf(
+                input_gguf_path=backbone_gguf,
+                output_gguf_path=out_from_comp,
+                indexer_path=comp_st_path,
+                indexer_type="f16",
+                include_background_summary=True,
+            )
+            t_comp = read_gguf_v3(out_from_comp, tensor_names=idx_keys).tensors
+            assert t_comp is not None
+            for k in idx_keys:
+                self.assertTrue(
+                    torch.equal(t_st[k], t_comp[k]),
+                    f"Companion safetensors -> inject-gguf mismatch on {k}",
+                )
+
+    def test_08_local_directory_and_mocked_hf_hub_repo_id_resolution(self) -> None:
+        class _FakeEntryNotFoundError(Exception):
+            pass
+
+        _FakeEntryNotFoundError.__name__ = "EntryNotFoundError"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            backbone_gguf = tmp_p / "backbone_only.gguf"
+            _write_synthetic_raw_gguf_v3(
+                backbone_gguf,
+                raw_kv_items=[
+                    (
+                        "general.architecture",
+                        struct.pack("<I", int(GGUFValueType.STRING)) + _pack_str("muse_glimmer"),
+                    )
+                ],
+                raw_tensors=[
+                    (
+                        "blk.0.ffn_gate.weight",
+                        (4, 256),
+                        int(GGMLType.IQ3_S),
+                        _deterministic_bytes("dir_hf_iq3s", 110 * 4),
+                    )
+                ],
+            )
+
+            # 1. Directory containing `nope_indexer_fp8.safetensors`:
+            dir_st = tmp_p / "hf_local_dir_st"
+            dir_st.mkdir()
+            shutil.copy2(
+                DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+                dir_st / "nope_indexer_fp8.safetensors",
+            )
+            r_dir_st = resolve_indexer_source(dir_st)
+            self.assertEqual(r_dir_st.source_kind, "safetensors")
+            self.assertEqual(r_dir_st.via, "directory")
+            self.assertEqual(r_dir_st.resolved_path, dir_st / "nope_indexer_fp8.safetensors")
+
+            # 2. Directory containing only standalone `nope_indexer_f16.gguf`:
+            dir_gguf = tmp_p / "hf_local_dir_gguf"
+            dir_gguf.mkdir()
+            solo_f16 = dir_gguf / "nope_indexer_f16.gguf"
+            export_standalone_indexer_gguf(
+                indexer_path=DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+                output_gguf_path=solo_f16,
+                indexer_type="f16",
+            )
+            r_dir_gguf = resolve_indexer_source(dir_gguf)
+            self.assertEqual(r_dir_gguf.source_kind, "gguf")
+            self.assertEqual(r_dir_gguf.via, "directory")
+            self.assertEqual(r_dir_gguf.resolved_path, solo_f16)
+
+            # Directory containing ONLY a full backbone GGUF must raise ValueError:
+            dir_bad = tmp_p / "dir_with_only_backbone_gguf"
+            dir_bad.mkdir()
+            shutil.copy2(backbone_gguf, dir_bad / "Muse-Glimmer-30B-Q4_K_M.gguf")
+            with self.assertRaises(ValueError):
+                resolve_indexer_source(dir_bad)
+
+            # Missing relative local `.safetensors` path must NOT trigger HF Hub lookup:
+            with self.assertRaises(FileNotFoundError):
+                resolve_indexer_source("nonexistent_subdir/missing_weights.safetensors")
+
+            # 3. Mocked offline `huggingface_hub.hf_hub_download` across repo_id, @rev:file, hf://, and HTTPS URLs:
+            recorded_calls: list[tuple[str, str, str | None]] = []
+
+            def _fake_hf_hub_download(
+                repo_id: str,
+                filename: str,
+                revision: str | None = None,
+                **_kwargs: Any,
+            ) -> str:
+                recorded_calls.append((repo_id, filename, revision))
+                if repo_id == "example-org/gguf-only-repo":
+                    if filename != "nope_indexer_f16.gguf":
+                        raise _FakeEntryNotFoundError(f"404 Entry Not Found: {filename}")
+                    return str(solo_f16)
+                if filename.endswith(".gguf"):
+                    return str(solo_f16)
+                return str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+
+            fake_hf_mod = types.ModuleType("huggingface_hub")
+            fake_hf_mod.hf_hub_download = _fake_hf_hub_download  # type: ignore[attr-defined]
+
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod}):
+                # (a) Standard `<org>/<repo>` -> hits first candidate `nope_indexer_fp8.safetensors`:
+                r_hf1 = resolve_indexer_source("example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer")
+                self.assertEqual(r_hf1.source_kind, "safetensors")
+                self.assertEqual(r_hf1.via, "hf_hub")
+                self.assertEqual(
+                    recorded_calls[-1],
+                    ("example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer", "nope_indexer_fp8.safetensors", None),
+                )
+
+                # (b) Explicit `<org>/<repo>@<rev>:<filename>` for standalone `.gguf`:
+                r_hf2 = resolve_indexer_source("example-org/repo@v1.0:nope_indexer_f16.gguf")
+                self.assertEqual(r_hf2.source_kind, "gguf")
+                self.assertEqual(r_hf2.via, "hf_hub")
+                self.assertEqual(
+                    recorded_calls[-1],
+                    ("example-org/repo", "nope_indexer_f16.gguf", "v1.0"),
+                )
+
+                # (c) Full HuggingFace HTTPS URL & `/resolve/<rev>/<file>` URL & `hf://` URI:
+                r_hf3 = resolve_indexer_source(
+                    "https://huggingface.co/example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer"
+                )
+                self.assertEqual(r_hf3.source_kind, "safetensors")
+                r_hf4 = resolve_indexer_source(
+                    "https://huggingface.co/example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer/resolve/main/nope_indexer_f16.gguf"
+                )
+                self.assertEqual(r_hf4.source_kind, "gguf")
+                self.assertEqual(
+                    recorded_calls[-1],
+                    ("example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer", "nope_indexer_f16.gguf", "main"),
+                )
+                r_hf5 = resolve_indexer_source(
+                    "hf://example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer/nope_indexer_fp8.safetensors"
+                )
+                self.assertEqual(r_hf5.source_kind, "safetensors")
+
+                # (d) Automatic candidate fallback when repo only hosts `nope_indexer_f16.gguf`:
+                r_hf_fb = resolve_indexer_source("example-org/gguf-only-repo")
+                self.assertEqual(r_hf_fb.source_kind, "gguf")
+                self.assertEqual(r_hf_fb.resolved_path, solo_f16)
+
+                # End-to-end `inject-gguf` using mocked HuggingFace `repo_id`:
+                out_hf_inj = tmp_p / "injected_via_hf_repo_id.gguf"
+                st_hf_inj = inject_indexer_into_quantized_gguf(
+                    input_gguf_path=backbone_gguf,
+                    output_gguf_path=out_hf_inj,
+                    indexer_path="example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+                    indexer_type="q8_0",
+                )
+                self.assertEqual(st_hf_inj["num_indexer_tensors"], 65)
+
+                # (e) `vLLM` `MUSE_SPARSE_INDEXER_WEIGHTS_PATH` resolves local dir & HF `repo_id`,
+                # while keeping default bundled fallback when unset:
+                cfg_unset = SparseServingConfig.from_env({})
+                self.assertEqual(cfg_unset.weights_path, DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+
+                cfg_dir = SparseServingConfig.from_env(
+                    {"MUSE_SPARSE_INDEXER_WEIGHTS_PATH": str(dir_st)}
+                )
+                self.assertEqual(cfg_dir.weights_path, dir_st / "nope_indexer_fp8.safetensors")
+
+                cfg_hf = SparseServingConfig.from_env(
+                    {
+                        "MUSE_SPARSE_INDEXER_WEIGHTS_PATH": (
+                            "example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer"
+                        )
+                    }
+                )
+                self.assertEqual(cfg_hf.weights_path, DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+
+    def test_09_prepare_hf_release_cli_and_zero_leak_model_card(self) -> None:
+        from test_i18n_readmes import _find_commonmark_bold_flanking_violations
+        from test_public_release_hygiene import _FORBIDDEN_HEX_PATTERNS
+
+        cli = _load_export_cli_module()
+        forbidden_tokens = [
+            (label, bytes.fromhex(hx).decode("utf-8"))
+            for label, hx in _FORBIDDEN_HEX_PATTERNS
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            bundle_dir = tmp_p / "Muse-Glimmer-1.5-30B-NoPE-Indexer-HF"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main(
+                    [
+                        "prepare-hf-release",
+                        "--indexer-path",
+                        str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
+                        "--output-dir",
+                        str(bundle_dir),
+                        "--hf-repo-id",
+                        "example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(buf.getvalue())
+
+            expected_files = [
+                "LICENSE",
+                "README.md",
+                "assets/nope_indexer_e2e_speed_and_breakdown.png",
+                "assets/nope_indexer_quantized_hero.png",
+                "nope_indexer_f16.gguf",
+                "nope_indexer_fp8.safetensors",
+                "nope_indexer_manifest.json",
+                "nope_indexer_q8_0.gguf",
+            ]
+            self.assertEqual(summary["files"], expected_files)
+            for rel in expected_files:
+                self.assertTrue((bundle_dir / rel).is_file(), f"Missing HF bundle file: {rel}")
+
+            # 1. Verify exact SHA-256 & byte sizes in `nope_indexer_manifest.json`:
+            manifest = json.loads((bundle_dir / "nope_indexer_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                manifest["artifacts"]["nope_indexer_fp8"]["sha256"],
+                hashlib.sha256(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS.read_bytes()).hexdigest(),
+            )
+            for art_key in ("nope_indexer_fp8", "nope_indexer_f16_gguf", "nope_indexer_q8_0_gguf"):
+                art = manifest["artifacts"][art_key]
+                art_path = bundle_dir / art["file"]
+                self.assertEqual(art_path.stat().st_size, int(art["size_bytes"]))
+                self.assertEqual(
+                    hashlib.sha256(art_path.read_bytes()).hexdigest(),
+                    art["sha256"],
+                )
+
+            # Both standalone companion GGUFs include all 195 tensors (65 core + 130 BG summary):
+            for gguf_name in ("nope_indexer_f16.gguf", "nope_indexer_q8_0.gguf"):
+                p_solo = read_gguf_v3(bundle_dir / gguf_name, load_tensors=False)
+                self.assertEqual(len(p_solo.tensor_specs), 195)
+                self.assertTrue(p_solo.metadata["muse_glimmer.attention.indexer.enable_cmp"])
+
+            # 2. Verify HuggingFace `README.md` Model Card frontmatter, concise usage, charts, & zero leaks:
+            card_text = (bundle_dir / "README.md").read_text(encoding="utf-8")
+            self.assertTrue(card_text.startswith("---\n"), "HF Model Card must start with YAML frontmatter")
+            fm_match = re.match(r"^---\n(.*?)\n---\n", card_text, flags=re.DOTALL)
+            self.assertIsNotNone(fm_match, "Invalid YAML frontmatter block in HF Model Card")
+            assert fm_match is not None
+            fm_body = fm_match.group(1)
+            for req_fm in (
+                "license: other",
+                "license_name: mitnc-1.0",
+                "license_link: LICENSE",
+                "library_name: safetensors",
+                "pipeline_tag: image-text-to-text",
+                "tags:",
+                "- sparse-attention",
+                "- gguf",
+                "- vllm",
+            ):
+                self.assertIn(req_fm, fm_body)
+
+            for req_body in (
+                "--indexer-path example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+                "--indexer-path ./nope_indexer_fp8.safetensors",
+                "docker compose up -d",
+                "merge-bf16",
+                "![Quantized Hero Benchmarks](assets/nope_indexer_quantized_hero.png)",
+                "![All-Linear 1k-256k End-to-End Speed & 39-SWA Breakdown](assets/nope_indexer_e2e_speed_and_breakdown.png)",
+                "MIT + NO CLAUDE License (MITNC-1.0)",
+            ):
+                self.assertIn(req_body, card_text)
+
+            # Concise HF Model Card must have zero `$$` LaTeX walls, zero CommonMark bold bugs, zero personal leaks:
+            self.assertNotIn("$$", card_text)
+            self.assertEqual(
+                _find_commonmark_bold_flanking_violations(card_text, "HF_BUNDLE_README.md"),
+                [],
+            )
+            for label, token in forbidden_tokens:
+                hay = card_text.lower() if label.startswith("forbidden_") else card_text
+                self.assertNotIn(token, hay, f"Leak [{label}] detected in generated HF Model Card")
+
+            # 3. Verify `bundle_dir` itself works seamlessly as `--indexer-path` for `inject-gguf`:
+            in_gguf = tmp_p / "community_base.gguf"
+            out_gguf = tmp_p / "community_fused.gguf"
+            _write_synthetic_raw_gguf_v3(
+                in_gguf,
+                raw_kv_items=[
+                    (
+                        "general.architecture",
+                        struct.pack("<I", int(GGUFValueType.STRING)) + _pack_str("muse_glimmer"),
+                    )
+                ],
+                raw_tensors=[
+                    (
+                        "blk.0.ffn_gate.weight",
+                        (4, 256),
+                        int(GGMLType.IQ3_S),
+                        _deterministic_bytes("hf_bundle_inject_iq3s", 110 * 4),
+                    )
+                ],
+            )
+            st_bundle_inj = inject_indexer_into_quantized_gguf(
+                input_gguf_path=in_gguf,
+                output_gguf_path=out_gguf,
+                indexer_path=bundle_dir,
+            )
+            self.assertEqual(st_bundle_inj["num_indexer_tensors"], 65)
+
+            # 4. Also verify `prepare_hf_release_bundle` from a standalone `.gguf` source:
+            repacked_dir = tmp_p / "repacked_from_f16_gguf"
+            repacked_res = prepare_hf_release_bundle(
+                indexer_path=bundle_dir / "nope_indexer_f16.gguf",
+                output_dir=repacked_dir,
+                hf_repo_id="example-org/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+            )
+            self.assertEqual(repacked_res["source_kind"], "gguf")
+            self.assertTrue((repacked_dir / "nope_indexer_fp8.safetensors").is_file())
+            with (
+                safe_open(str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS), framework="pt", device="cpu") as sf_ref,
+                safe_open(str(repacked_dir / "nope_indexer_fp8.safetensors"), framework="pt", device="cpu") as sf_rep,
+            ):
+                self.assertEqual(len(list(sf_rep.keys())), len(list(sf_ref.keys())))
+                self.assertTrue(
+                    torch.equal(
+                        1.0 + sf_ref.get_tensor("layers.3.self_attn.indexer.q_norm.weight").float(),
+                        1.0 + sf_rep.get_tensor("layers.3.self_attn.indexer.q_norm.weight").float(),
+                    )
+                )
 
 
 if __name__ == "__main__":

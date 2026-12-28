@@ -71,17 +71,19 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 
 ### 方式 A：直接融合任意社区预量化 GGUF（`inject-gguf`，推荐：无需 BF16、零重算量化）
 
-由于 `NoPE-Indexer` 保持 `30.5B` 语言骨干 **100% 冻结**，无需下载 `61 GB` `BF16` 原始权重，也绝无需回退 `BF16` 重新量化，即可通过 [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) 的 `inject-gguf` 子命令，将 13 层索引器直接流式融合进任意社区预量化单文件 `.gguf` 或多卷分片 `*-00001-of-0000N.gguf`（如 `GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`、`MXFP4`）。全部基础量化张量 **100% 按位无损直通拷贝**（主机内存开销 `< 128 MiB`，完整保留官方 `0..39` 与社区自定义 `ggml_type` 量化块、`imatrix` / 分词器元数据并自动识别 `general.architecture`；默认 `f16` 仅增 `+127.4 MiB`，`--indexer-type q8_0` 仅增 `+67.7 MiB`，可选 `--include-background-summary` 仅增 `+4.3 MiB`）：
+由于 `NoPE-Indexer` 保持 `30.5B` 语言骨干 **100% 冻结**，无需下载 `61 GB` `BF16` 原始权重，也绝无需回退 `BF16` 重新量化，即可通过 [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) 的 `inject-gguf` 子命令，将 13 层索引器直接流式融合进任意社区预量化单文件 `.gguf` 或多卷分片 `*-00001-of-0000N.gguf`（如 `GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`、`MXFP4`）。全部基础量化张量 **100% 按位无损直通拷贝**（主机内存开销 `< 128 MiB`，完整保留官方 `0..39` 与社区自定义 `ggml_type` 量化块、`imatrix` / 分词器元数据并自动识别 `general.architecture`；默认 `f16` 仅增 `+127.4 MiB`，`--indexer-type q8_0` 仅增 `+67.7 MiB`，可选 `--include-background-summary` 仅增 `+4.3 MiB`）。通过必填参数 `--indexer-path` 显式指定 HuggingFace `repo_id`（自动下载）、本地 `.safetensors`、独立伴随 `.gguf`（如 `./nope_indexer_f16.gguf`）或已下载的 HuggingFace 目录：
 
 ```bash
-# 1. 一键将 NoPE-Indexer 无损注入任意单文件社区量化 GGUF（无需 BF16、零反量化/重算量化）：
+# 1. 直接从 HuggingFace 自动拉取索引器并无损注入单文件社区量化 GGUF（也可传本地 ./nope_indexer_fp8.safetensors 或 ./nope_indexer_f16.gguf）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --indexer-path <hf-org>/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
-# 2. 一键注入多分片社区量化 GGUF（自动发现 1..N 分片；可选 Q8_0 索引器 + 背景摘要权重）：
+# 2. 使用本地权重注入多分片社区量化 GGUF（自动发现 1..N 分片；可选 Q8_0 索引器 + 背景摘要权重）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --indexer-path weights/nope_indexer_fp8.safetensors \
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
   --indexer-type q8_0 --include-background-summary
 
@@ -92,7 +94,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 
 ### 方式 B：冻结 BF16 打包与 GGUF v3 直接导出（`merge-bf16` / `export-gguf`）
 
-若从 HuggingFace `BF16` 原始目录出发，可零拷贝硬链接只读基础分片与独立 `model-sparse-indexer.safetensors` 伴随分片，并流式导出标准 **`GGUF v3`** 二进制文件（含 `blk.{bid}.indexer.*` 权重与 `{arch}.attention.indexer.*` 元数据）：
+若从 HuggingFace `BF16` 原始目录出发，可零拷贝硬链接只读基础分片与独立 `model-sparse-indexer.safetensors` 伴随分片，并流式导出标准 **`GGUF v3`** 二进制文件（含 `blk.{bid}.indexer.*` 权重与 `{arch}.attention.indexer.*` 元数据；`export-standalone-gguf` 与一键构建 HuggingFace 发布目录的 `prepare-hf-release` 详见 [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)）：
 
 ```bash
 # 1. 零拷贝打包冻结 BF16 基础分片 + NoPE-Indexer 伴随分片：

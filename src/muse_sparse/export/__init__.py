@@ -1,6 +1,8 @@
-"""One-click frozen BF16 ``NoPE-Indexer`` packaging and standards-compliant GGUF v3 exporter."""
+"""One-click frozen BF16 ``NoPE-Indexer`` packaging, community GGUF fusion, and HF release exporter."""
 
 from .merge_bf16_and_gguf import (
+    DEFAULT_GITHUB_REPO_URL,
+    DEFAULT_HF_RELEASE_REPO_ID,
     GGMLType,
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
@@ -10,17 +12,25 @@ from .merge_bf16_and_gguf import (
     GGUFTensorSpec,
     GGUFv3Writer,
     INDEXER_COMPANION_SHARD_NAME,
+    ResolvedIndexerSource,
     dequantize_ggml_q8_0,
     encode_tensor_to_ggml_bytes,
     export_merged_model_to_gguf,
     export_standalone_indexer_gguf,
+    inject_indexer_into_quantized_gguf,
+    map_gguf_indexer_tensor_name_to_hf,
     map_hf_tensor_name_to_gguf,
     merge_bf16_checkpoint,
+    prepare_hf_release_bundle,
     quantize_ggml_q8_0,
     read_gguf_v3,
+    resolve_gguf_input_shards,
+    resolve_indexer_source,
 )
 
 __all__ = [
+    "DEFAULT_GITHUB_REPO_URL",
+    "DEFAULT_HF_RELEASE_REPO_ID",
     "GGMLType",
     "GGUFParsedFile",
     "GGUFTensorSpec",
@@ -30,12 +40,18 @@ __all__ = [
     "GGUF_VERSION",
     "GGUFv3Writer",
     "INDEXER_COMPANION_SHARD_NAME",
+    "ResolvedIndexerSource",
     "dequantize_ggml_q8_0",
     "encode_tensor_to_ggml_bytes",
     "export_merged_model_to_gguf",
     "export_standalone_indexer_gguf",
+    "inject_indexer_into_quantized_gguf",
+    "map_gguf_indexer_tensor_name_to_hf",
     "map_hf_tensor_name_to_gguf",
     "merge_bf16_checkpoint",
+    "prepare_hf_release_bundle",
     "quantize_ggml_q8_0",
     "read_gguf_v3",
+    "resolve_gguf_input_shards",
+    "resolve_indexer_source",
 ]

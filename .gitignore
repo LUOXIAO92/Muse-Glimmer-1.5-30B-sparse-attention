@@ -230,6 +230,7 @@ __marimo__/
 *.gguf
 *.npz
 checkpoints/
+exports/
 replay_cache/
 shared_cache/
 activations/
