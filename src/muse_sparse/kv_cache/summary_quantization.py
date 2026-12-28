@@ -33,6 +33,13 @@ try:
 except ImportError:
     flashinfer = None  # type: ignore[assignment]
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+
 import torch
 
 SummaryKVMode = Literal["bfloat16", "fp8_e4m3", "nvfp4", "q4_0"]
@@ -99,7 +106,7 @@ def bytes_per_summary_vector(mode: SummaryKVMode, dim: int = 128) -> int:
 def estimate_indexer_cache_bytes(
     seq_len: int,
     *,
-    mode: SummaryKVMode = "nvfp4",
+    mode: SummaryKVMode = "q4_0",
     num_global_layers: int = 13,
     num_kv_heads: int = 2,
     subblock_size: int = 4,
@@ -292,8 +299,54 @@ def dequantize_fp8_e4m3_per_vector(
     return (q_fp8.float() * scale_f32.float().unsqueeze(-1)).to(out_dtype)
 
 
+if triton is not None:
+
+    @triton.jit
+    def _triton_quantize_q4_0_blocks_kernel(
+        x_ptr,
+        packed_ptr,
+        scales_ptr,
+        total_blocks,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Bit-exact GGML_TYPE_Q4_0 quantization across 32-element blocks on CUDA."""
+        pid = tl.program_id(0)
+        b_offs = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+        b_mask = b_offs < total_blocks
+        idx32 = tl.arange(0, 32)
+        x_b = tl.load(
+            x_ptr + b_offs[:, None].to(tl.int64) * 32 + idx32[None, :],
+            mask=b_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+
+        abs_x = tl.abs(x_b)
+        max_abs = tl.max(abs_x, axis=1, keep_dims=True)
+        idx32_2d = idx32[None, :]
+        first_idx = tl.min(tl.where(abs_x == max_abs, idx32_2d, 32), axis=1, keep_dims=True)
+        signed_max = tl.sum(tl.where(idx32_2d == first_idx, x_b, 0.0), axis=1)
+
+        d_f16 = (signed_max / -8.0).to(tl.float16)
+        d_f32 = d_f16.to(tl.float32)[:, None]
+        inv_d = tl.where(d_f32 != 0.0, 1.0 / d_f32, 0.0)
+        q = tl.minimum(tl.maximum(tl.floor(x_b * inv_d + 8.5), 0.0), 15.0).to(tl.uint8)
+        q_pairs = tl.trans(tl.reshape(q, (BLOCK_M, 2, 16)), (0, 2, 1))
+        q_lo, q_hi = tl.split(q_pairs)
+        packed = q_lo | (q_hi << 4)
+
+        j16 = tl.arange(0, 16)
+        tl.store(
+            packed_ptr + b_offs[:, None].to(tl.int64) * 16 + j16[None, :],
+            packed,
+            mask=b_mask[:, None],
+        )
+        tl.store(scales_ptr + b_offs.to(tl.int64), d_f16, mask=b_mask)
+
+
 def quantize_ggml_q4_0_summary(
     x: torch.Tensor,
+    *,
+    use_triton: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``[..., D]`` (`D % 32 == 0`) into exact ``GGML_TYPE_Q4_0`` ``(packed_u8, scales_f16)``.
 
@@ -318,6 +371,22 @@ def quantize_ggml_q4_0_summary(
             torch.empty((*lead_shape, dim // 2), dtype=torch.uint8, device=x.device),
             torch.empty((*lead_shape, n_blocks), dtype=torch.float16, device=x.device),
         )
+
+    total_blocks = n_rows * n_blocks
+    if use_triton and triton is not None and x.is_cuda and total_blocks >= 32:
+        x_contig = x if x.is_contiguous() else x.contiguous()
+        packed_out = torch.empty((*lead_shape, dim // 2), dtype=torch.uint8, device=x.device)
+        scales_out = torch.empty((*lead_shape, n_blocks), dtype=torch.float16, device=x.device)
+        block_m = 32
+        _triton_quantize_q4_0_blocks_kernel[(triton.cdiv(total_blocks, block_m),)](
+            x_contig,
+            packed_out,
+            scales_out,
+            total_blocks,
+            BLOCK_M=block_m,
+            num_warps=4,
+        )
+        return packed_out, scales_out
 
     x_blk = x.float().reshape(n_rows, n_blocks, Q4_0_BLOCK_SIZE)
     max_idx = x_blk.abs().argmax(dim=-1, keepdim=True)

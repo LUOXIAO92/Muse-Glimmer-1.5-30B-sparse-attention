@@ -53,8 +53,8 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         self.assertTrue(cfg_default.enabled)
         self.assertEqual(cfg_default.mode, "nope_indexer")
         self.assertEqual(cfg_default.budget_cap, 4096)
-        self.assertTrue(cfg_default.background_summary)
-        self.assertEqual(cfg_default.index_cache_mode, "nvfp4")
+        self.assertFalse(cfg_default.background_summary)
+        self.assertEqual(cfg_default.index_cache_mode, "q4_0")
         self.assertEqual(cfg_default.weights_path, DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
 
         cfg_extreme = SparseServingConfig.from_env(

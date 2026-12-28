@@ -41,10 +41,12 @@ import torch.nn.functional as F
 from ..attention.nope_indexer import (
     NoPEIndexerCore,
     _run_triton_p16_block_sparse_prefill,
+    _run_triton_p16_block_sparse_prefill_from_sel_pages,
     _run_triton_v3_prefill_cmp_fuse,
     build_prefill_tile_page16_mask,
     compute_nope_indexer_budget_plan,
     load_nope_indexer_checkpoint,
+    run_triton_build_prefill_sorted_sel_pages,
 )
 from ..kv_cache.summary_quantization import (
     IndexCacheMode,
@@ -58,6 +60,7 @@ from .triton_nope_decode import (
     pack_cmp_fusion_weights,
     run_triton_cudagraph_sparse_decode_v3,
     run_triton_score_prefill_tiles_p16_quant,
+    update_v3_subblock4_cache_from_slot_mapping,
     update_v3_subblock4_cache_static_decode,
 )
 
@@ -297,8 +300,10 @@ class SparseServingConfig:
     budget_ratio: float | None = None
     fractional_min_budget: int = 1024
     fractional_hard_cap: int = 16384
-    background_summary: bool = True
-    index_cache_mode: IndexCacheMode = "nvfp4"
+    # [Experimental] Background Summary (default False = OFF; 100% budget to exact P=16 pages)
+    background_summary: bool = False
+    # Default 4-bit INT4 (GGML_TYPE_Q4_0, 72 B/vec); also supports nvfp4 (fp4), fp8_e4m3 (fp8), bfloat16 (bf16)
+    index_cache_mode: IndexCacheMode = "q4_0"
     q_tile_size: int = 16
     weights_path: Path = DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
     log_every: int = 64
@@ -337,6 +342,7 @@ class SparseServingConfig:
             default_hard_cap=hard_c,
         )
 
+        # [Experimental] Background Summary defaults to False (0) when env var is unset:
         bg_raw = (
             src.get("MUSE_SPARSE_BACKGROUND_SUMMARY", "").strip()
             or src.get("MUSE_SPARSE_ENABLE_CMP", "").strip()
@@ -345,14 +351,15 @@ class SparseServingConfig:
         bg_summary = (
             _parse_bool_flag(bg_raw, "MUSE_SPARSE_BACKGROUND_SUMMARY")
             if has_bg_env
-            else True
+            else False
         )
 
+        # Index Cache defaults to INT4 (`q4_0`, 72 B/vec) when env var is unset:
         cache_raw = (
             src.get("MUSE_SPARSE_INDEX_CACHE", "").strip()
             or src.get("MUSE_SPARSE_SUMMARY_KV_MODE", "").strip()
         )
-        index_cache_mode = normalize_index_cache_mode(cache_raw if cache_raw else "fp4")
+        index_cache_mode = normalize_index_cache_mode(cache_raw if cache_raw else "int4")
 
         q_tile_raw = src.get("MUSE_SPARSE_Q_TILE_SIZE", "").strip()
         q_tile_size = int(q_tile_raw) if q_tile_raw else 16
@@ -384,10 +391,9 @@ class SparseServingConfig:
 
                 with _st_open(str(weights_path), framework="pt", device="cpu") as _sf:
                     _meta = _sf.metadata() or {}
-                if not has_bg_env and "enable_cmp" in _meta:
-                    bg_summary = _meta["enable_cmp"] == "1"
-                if not cache_raw and "summary_kv_mode" in _meta:
-                    index_cache_mode = normalize_index_cache_mode(_meta["summary_kv_mode"])
+                # NOTE: Never let embedded checkpoint header metadata (`enable_cmp="1"`,
+                # `summary_kv_mode="nvfp4"`) override runtime defaults (`background_summary=False`,
+                # `index_cache_mode="q4_0"`) when env vars are unset!
                 if not q_tile_raw and "q_tile_size" in _meta:
                     q_tile_size = int(_meta["q_tile_size"])
             except Exception:  # noqa: BLE001
@@ -481,9 +487,9 @@ class PagedGlobalBlockSummaryCache:
         num_kv_heads: int = 2,
         page_size: int = 16,
         head_dim: int = 128,
-        index_cache_mode: IndexCacheMode = "nvfp4",
+        index_cache_mode: IndexCacheMode = "q4_0",
         indexer_head_dim: int = 128,
-        enable_cmp: bool = True,
+        enable_cmp: bool = False,
         device: torch.device | str = "cuda",
     ) -> None:
         if page_size != 16:
@@ -565,19 +571,20 @@ class PagedGlobalBlockSummaryCache:
             return
         k_in = k_idx_raw[:n_tok]
 
-        if n_tok <= 64 and int(torch.unique(slots.clamp_min(0) // 16).numel()) == n_tok:
-            if self.blk64_tag is not None:
-                valid_s = slots >= 0
-                tok0_mask = valid_s & ((slots % 16) == 0)
-                if bool(tok0_mask.any().item()):
-                    p0 = torch.div(slots[tok0_mask].long(), 16, rounding_mode="floor")
-                    self.blk64_tag[p0, 0] = -1
-            update_v3_subblock4_cache_static_decode(
+        # Zero-host-sync fused Triton fastpath on CUDA (`0` `.item()`, `0` `torch.unique`):
+        if (
+            k_in.is_cuda
+            and self.num_kv_heads == 2
+            and self.indexer_head_dim == 128
+        ):
+            update_v3_subblock4_cache_from_slot_mapping(
                 k_idx_raw=k_in,
                 slot_mapping=slots,
                 k_norm_weight=k_norm_weight,
                 idx_partial_sum=self.idx_partial_sum,
                 idx_k_sub4=self.idx_k_sub4,
+                num_actual_tokens=n_tok,
+                blk64_tag=self.blk64_tag,
                 norm_eps=norm_eps,
             )
             return
@@ -804,12 +811,60 @@ class VLLMPagedGlobalSparseRunner:
                 core_m.indexer.attn_k_proj.to(dtype=torch.bfloat16)
                 if core_m.indexer.head_proj is not None:
                     core_m.indexer.head_proj.to(dtype=torch.bfloat16)
+                core_m.indexer._get_fused_qhk_weight_bf16()
         self.indexer_cores = cores
         self._cmp_packs: dict[int, dict[str, Any] | None] = {
             int(k_str): pack_cmp_fusion_weights(core_m) for k_str, core_m in cores.items()
         }
         self._summary_caches: dict[int, PagedGlobalBlockSummaryCache] = {}
         self._decode_scratch: StaticNoPEDecodeScratch | None = None
+        self._step_meta_sig: tuple[int, int, int, int, int, int, int] | None = None
+        self._step_meta_last_layer: int = 10**9
+        self._step_meta_lists: tuple[list[int], list[int]] | None = None
+
+    def _read_step_batch_seq_metadata(
+        self,
+        layer_idx: int,
+        attn_metadata: Any,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_actual_tokens: int,
+        max_seq_len: int,
+    ) -> tuple[list[int], list[int]]:
+        """Read `(query_start_loc, seq_lens)` at most once per 52-layer step (0x if CPU mirror present)."""
+        sig = (
+            id(attn_metadata),
+            int(query_start_loc.data_ptr()),
+            int(query_start_loc.numel()),
+            int(seq_lens.data_ptr()),
+            int(seq_lens.numel()),
+            int(num_actual_tokens),
+            int(max_seq_len),
+        )
+        if (
+            self._step_meta_lists is not None
+            and self._step_meta_sig == sig
+            and int(layer_idx) > self._step_meta_last_layer
+        ):
+            self._step_meta_last_layer = int(layer_idx)
+            return self._step_meta_lists
+
+        q_cpu_attr = getattr(attn_metadata, "query_start_loc_cpu", None)
+        if isinstance(q_cpu_attr, torch.Tensor) and not q_cpu_attr.is_cuda and q_cpu_attr.numel() == query_start_loc.numel():
+            q_list = [int(x) for x in q_cpu_attr.tolist()]
+        else:
+            q_list = [int(x) for x in query_start_loc.detach().cpu().tolist()]
+
+        s_cpu_attr = getattr(attn_metadata, "seq_lens_cpu", None)
+        if isinstance(s_cpu_attr, torch.Tensor) and not s_cpu_attr.is_cuda and s_cpu_attr.numel() == seq_lens.numel():
+            s_list = [int(x) for x in s_cpu_attr.tolist()]
+        else:
+            s_list = [int(x) for x in seq_lens.detach().cpu().tolist()]
+
+        self._step_meta_sig = sig
+        self._step_meta_last_layer = int(layer_idx)
+        self._step_meta_lists = (q_list, s_list)
+        return q_list, s_list
 
     def _get_or_init_decode_scratch(
         self,
@@ -1166,55 +1221,106 @@ class VLLMPagedGlobalSparseRunner:
                 1, self.num_kv_heads, num_tiles, tile_sz, num_pages
             ).amax(dim=3)
 
-        tile_page_mask = build_prefill_tile_page16_mask(
-            tile_page_scores=tile_page_scores,
-            seq_len=seq_len,
-            q_offset=q_offset,
-            q_len=q_len,
-            q_tile_size=tile_sz,
-            qt_start=qt_start,
-            config=core.config,
-            budget_cap=self.config.budget_cap,
-            budget_ratio=self.config.budget_ratio,
-            enable_cmp=bg_on,
-        )
-
-        max_sel_bound = (
-            None
-            if plan.is_dense_passthrough
-            else min(
-                num_pages,
-                max(plan.total_slc_pages16, (plan.effective_budget + 15) // 16)
-                + ((tile_sz + 15) // 16)
-                + 2,
+        # Analytical O(1) active-token telemetry for the final query tile (`0` GPU `.item()` syncs!):
+        if plan.is_dense_passthrough:
+            slc_act = seq_len
+            cmp_act = 0
+        else:
+            qt_last = qt_start + num_tiles - 1
+            t_first_last = max(q_offset, qt_last * tile_sz)
+            t_last_p = (seq_len - 1) // 16
+            tail_p_eff = max(1, plan.tail_pages16)
+            t_tail_start_last = min(t_first_last // 16, max(0, t_last_p + 1 - tail_p_eff))
+            sink_p_eff = min(num_pages, plan.sink_pages16)
+            anc_p_last = sink_p_eff + max(0, num_pages - max(sink_p_eff, t_tail_start_last))
+            avail_cand_last = max(0, t_tail_start_last - sink_p_eff)
+            k_take_last = min(avail_cand_last, plan.slc_dyn_pages16)
+            sel_pages_last = anc_p_last + k_take_last
+            slc_act = min(seq_len, max(0, sel_pages_last * 16 - (num_pages * 16 - seq_len)))
+            cmp_act = (
+                min(plan.cmp_total_blocks, t_first_last // plan.cmp_block_size)
+                if (bg_on and plan.cmp_total_blocks > 0)
+                else 0
             )
-        )
-        u_slc_thd, lse_slc_th = self._attend_p16_tile_sparse_prefill_from_paged_kv(
-            q_thd=q_thd,
-            k_pages=k_pages,
-            v_pages=v_pages,
-            req_blocks=req_blocks,
-            tile_page_mask_2kv=tile_page_mask,
-            seq_len=seq_len,
-            q_offset=q_offset,
-            q_tile_size=tile_sz,
-            qt_start=qt_start,
-            max_sel_pages=max_sel_bound,
-        )
-        p_valid_tok = torch.clamp(
-            seq_len - torch.arange(num_pages, device=q_thd.device, dtype=torch.int32) * 16,
-            min=0,
-            max=16,
-        )
-        slc_act = int(
-            (tile_page_mask[0, :, -1, :].to(torch.int32) * p_valid_tok.unsqueeze(0))
-            .sum(dim=-1)
-            .float()
-            .mean()
-            .item()
+
+        need_cmp_merge = bool(
+            bg_on and (not plan.is_dense_passthrough) and plan.cmp_total_blocks > 0 and (seq_len // 64) > 0
         )
 
-        if (not bg_on) or plan.is_dense_passthrough or plan.cmp_total_blocks <= 0 or (seq_len // 64) <= 0:
+        if (
+            q_thd.is_cuda
+            and self.head_dim == 128
+            and self.gqa_group_size == 16
+            and (not plan.is_dense_passthrough)
+        ):
+            # Direct mask-free GPU Top-K + Anchor page index builder (`0` dense boolean masks!):
+            sel_p, sel_cnt, n_rem_direct = run_triton_build_prefill_sorted_sel_pages(
+                tile_page_scores=tile_page_scores,
+                seq_len=seq_len,
+                q_offset=q_offset,
+                q_len=q_len,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                config=core.config,
+                budget_cap=self.config.budget_cap,
+                budget_ratio=self.config.budget_ratio,
+                enable_cmp=bg_on,
+                compute_n_rem=need_cmp_merge,
+            )
+            u_bhsd, lse_bhs = _run_triton_p16_block_sparse_prefill_from_sel_pages(
+                q_tilde_bhsd=q_thd.transpose(0, 1).unsqueeze(0),
+                k_tilde_bhsd=k_pages,
+                v_bhsd=v_pages,
+                sel_p_bgrm=sel_p,
+                sel_cnt_bgr=sel_cnt,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                q_offset=q_offset,
+                sm_scale=self.sm_scale,
+                req_blocks=req_blocks,
+                seq_len=seq_len,
+            )
+            u_slc_thd = u_bhsd[0].transpose(0, 1).contiguous()
+            lse_slc_th = lse_bhs[0].transpose(0, 1).contiguous()
+            tile_page_mask: torch.Tensor | None = None
+        else:
+            n_rem_direct = None
+            tile_page_mask = build_prefill_tile_page16_mask(
+                tile_page_scores=tile_page_scores,
+                seq_len=seq_len,
+                q_offset=q_offset,
+                q_len=q_len,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                config=core.config,
+                budget_cap=self.config.budget_cap,
+                budget_ratio=self.config.budget_ratio,
+                enable_cmp=bg_on,
+            )
+            max_sel_bound = (
+                None
+                if plan.is_dense_passthrough
+                else min(
+                    num_pages,
+                    max(plan.total_slc_pages16, (plan.effective_budget + 15) // 16)
+                    + ((tile_sz + 15) // 16)
+                    + 2,
+                )
+            )
+            u_slc_thd, lse_slc_th = self._attend_p16_tile_sparse_prefill_from_paged_kv(
+                q_thd=q_thd,
+                k_pages=k_pages,
+                v_pages=v_pages,
+                req_blocks=req_blocks,
+                tile_page_mask_2kv=tile_page_mask,
+                seq_len=seq_len,
+                q_offset=q_offset,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                max_sel_pages=max_sel_bound,
+            )
+
+        if not need_cmp_merge:
             return u_slc_thd, min(seq_len, slc_act)
 
         assert core.cmp_branch is not None and core.fusion is not None
@@ -1231,18 +1337,21 @@ class VLLMPagedGlobalSparseRunner:
         k_cmp, v_cmp = core.cmp_branch.pool_dyadic_pyramid(
             k_cmp64, v_cmp64, dyadic_level_m=plan.dyadic_level_m, valid_counts64=valid_c64
         )
-        n_rem_tile = NoPEIndexerCore._compute_prefill_n_rem_from_tile_p16_mask(
-            tile_page_mask_2kv=tile_page_mask,
-            seq_len=seq_len,
-            q_tile_size=tile_sz,
-            qt_start=qt_start,
-            q_offset=q_offset,
-            q_len=q_len,
-            dyadic_level_m=plan.dyadic_level_m,
-            base_cmp_block_size=core.config.base_cmp_block_size,
-        )
+        if n_rem_direct is not None:
+            n_rem_tile = n_rem_direct
+        else:
+            assert tile_page_mask is not None
+            n_rem_tile = NoPEIndexerCore._compute_prefill_n_rem_from_tile_p16_mask(
+                tile_page_mask_2kv=tile_page_mask,
+                seq_len=seq_len,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                q_offset=q_offset,
+                q_len=q_len,
+                dyadic_level_m=plan.dyadic_level_m,
+                base_cmp_block_size=core.config.base_cmp_block_size,
+            )
         slc_cap_prefill = float(max(1, plan.anchor_tokens + plan.slc_dyn_tokens))
-        cmp_act = int((n_rem_tile[0, :, -1, :] > 0).sum(dim=-1).float().mean().item())
         if (
             q_thd.is_cuda
             and self.head_dim == 128
@@ -1496,7 +1605,7 @@ class VLLMPagedGlobalSparseRunner:
         key: torch.Tensor,
         value: torch.Tensor,
         gate_sig: torch.Tensor,
-        q_idx: torch.Tensor,
+        q_idx: torch.Tensor | None,
         k_idx_raw: torch.Tensor,
         head_w: torch.Tensor | None,
         kv_cache: torch.Tensor,
@@ -1552,6 +1661,7 @@ class VLLMPagedGlobalSparseRunner:
             )
         )
         if is_pure_decode_cg:
+            assert q_idx is not None
             k_pages, v_pages = PagedGlobalBlockSummaryCache.split_vllm_kv_cache(
                 kv_cache, head_dim=self.head_dim
             )
@@ -1615,14 +1725,16 @@ class VLLMPagedGlobalSparseRunner:
         )
 
         # Keep cached `blk64_k_cmp` / `blk64_v_cmp` 100% up-to-date even during dense-passthrough prefill
-        # so subsequent FULL-CUDAGraph decode steps crossing `budget` have zero missing block64 entries!
+        # when [Experimental] BG ON is enabled:
+        meta_lists: tuple[list[int], list[int]] | None = None
         if num_actual_tokens > 0 and bg_on and core.cmp_branch is not None:
-            q_starts_cmp = query_start_loc.detach().cpu().tolist()
-            s_lens_cmp = seq_lens.detach().cpu().tolist()
-            for req_i, s_len_raw in enumerate(s_lens_cmp):
-                if int(q_starts_cmp[req_i + 1]) - int(q_starts_cmp[req_i]) <= 0:
+            meta_lists = self._read_step_batch_seq_metadata(
+                layer_idx, attn_metadata, query_start_loc, seq_lens, num_actual_tokens, max_seq_len
+            )
+            q_starts_cmp, s_lens_cmp = meta_lists
+            for req_i, s_len_i in enumerate(s_lens_cmp):
+                if q_starts_cmp[req_i + 1] - q_starts_cmp[req_i] <= 0:
                     continue
-                s_len_i = int(s_len_raw)
                 if s_len_i >= 64:
                     num_p_i = (s_len_i + 15) // 16
                     summary_cache.update_cmp64_for_request(
@@ -1640,11 +1752,16 @@ class VLLMPagedGlobalSparseRunner:
             )
             return
 
+        assert q_idx is not None, "q_idx must be projected for sparse prefill/decode batches."
+
         if output.shape[0] > num_actual_tokens:
             output[num_actual_tokens:].zero_()
 
-        q_starts_cpu = query_start_loc.detach().cpu().tolist()
-        s_lens_cpu = seq_lens.detach().cpu().tolist()
+        if meta_lists is None:
+            meta_lists = self._read_step_batch_seq_metadata(
+                layer_idx, attn_metadata, query_start_loc, seq_lens, num_actual_tokens, max_seq_len
+            )
+        q_starts_cpu, s_lens_cpu = meta_lists
 
         any_prefill = False
         any_decode = False
@@ -2006,11 +2123,50 @@ def _register_vllm_custom_op_and_compilation_hooks() -> None:
             output.zero_()
             return
         core: NoPEIndexerCore = runner.indexer_cores[str(layer_idx)]  # type: ignore[assignment]
-        q_idx_5d, hw_4d = core.indexer.project_queries(hidden_states)
-        k_raw_4d = core.indexer.project_raw_keys(hidden_states)
-        q_idx_tok = q_idx_5d[0].permute(2, 0, 1, 3).contiguous()
-        k_idx_tok = k_raw_4d[0].permute(1, 0, 2).contiguous()
-        hw_tok = hw_4d[0].permute(2, 0, 1).contiguous() if hw_4d is not None else None
+        geom = runner._extract_paged_batch_geometry(attn_metadata, layer_slot_mapping)
+        is_dense_prefill_only = False
+        n_active_tok: int | None = None
+        if geom is None:
+            is_dense_prefill_only = True
+        else:
+            num_actual_tokens, max_seq_len, _qsl, seq_lens, _bt, _sm = geom
+            is_capturing = bool(query.is_cuda and torch.cuda.is_current_stream_capturing())
+            has_budget = (
+                runner.config.budget_cap is not None
+                or runner.config.budget_ratio is not None
+            )
+            is_pure_decode_cg = (
+                query.is_cuda
+                and has_budget
+                and int(query.shape[0]) > 0
+                and int(query.shape[0]) <= int(seq_lens.shape[0])
+                and (
+                    is_capturing
+                    or int(getattr(attn_metadata, "max_query_len", 0)) == 1
+                )
+            )
+            if not is_pure_decode_cg:
+                n_active_tok = max(0, int(num_actual_tokens))
+                if (
+                    num_actual_tokens <= 0
+                    or runner.config.is_dense_passthrough_for_len(max_seq_len)
+                ):
+                    is_dense_prefill_only = True
+
+        h_proj = (
+            hidden_states[:n_active_tok]
+            if (n_active_tok is not None and n_active_tok < int(hidden_states.shape[0]))
+            else hidden_states
+        )
+        if is_dense_prefill_only:
+            # Skip redundant q_idx, q_norm, and head_w projections during <= budget dense prefill!
+            k_idx_tok = core.indexer.project_raw_keys_tokens(h_proj)
+            q_idx_tok = None
+            hw_tok = None
+        else:
+            # Single-GEMM `[W_q; W_head; W_k]` (`[772, 6656]`) + fused Triton `q_norm + softplus`:
+            q_idx_tok, k_idx_tok, hw_tok = core.indexer.project_qkh_fused_tokens(h_proj)
+
         runner.forward_global_layer(
             layer_idx=layer_idx,
             attn_layer=attn_layer,

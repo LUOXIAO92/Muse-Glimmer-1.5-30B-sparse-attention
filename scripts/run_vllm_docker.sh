@@ -24,8 +24,8 @@ Environment overrides:
   MUSE_SPARSE_ENABLE              1 (NoPE-Indexer active) | 0 (dense vLLM baseline)
   MUSE_SPARSE_MODE                nope_indexer (default, auto-loads weights/nope_indexer_fp8.safetensors)
   MUSE_SPARSE_BUDGET              4096 (default) | 1024 (extreme) | 2048 | 8192 | 16384 | top_2pct | top_1pct
-  MUSE_SPARSE_BACKGROUND_SUMMARY  1 (default, Background Summary ON) | 0 (OFF)
-  MUSE_SPARSE_INDEX_CACHE         fp4 (default, 4-bit FP4 72 B/vec) | int4 | fp8 | bf16
+  MUSE_SPARSE_BACKGROUND_SUMMARY  0 (default, OFF) | 1 ([Experimental] Background Summary ON)
+  MUSE_SPARSE_INDEX_CACHE         int4 (default, 4-bit INT4 Q4_0 72 B/vec) | fp4 | fp8 | bf16
   LANGUAGE_MODEL_ONLY             0 (default, full Vision + Text multimodal) | 1 (text-only)
   MAX_MODEL_LEN                   Maximum context length (default: 65536)
   GPU_MEMORY_UTILIZATION          vLLM GPU memory fraction (default: 0.88)

@@ -67,6 +67,7 @@ from ..attention.nope_indexer import (
     HNSARv3Core,
     HNSARv3GlobalAttention,
     HNSARv3KVSession,
+    compute_hnsar_v3_budget_plan,
     load_hnsar_v3_checkpoint,
 )
 from ..kv_cache.summary_quantization import (
@@ -1580,15 +1581,18 @@ def attach_phase3_indexer_to_model(
     model: Any,
     checkpoint_path: str | Path = DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
     *,
-    enable_cmp: bool = True,
-    summary_kv_mode: str = "nvfp4",
+    enable_cmp: bool = False,
+    summary_kv_mode: str = "q4_0",
     budget_cap: int = 8192,
     q_tile_size: int = 16,
     prefill_backend: str | None = None,
     background_summary: bool | None = None,
     index_cache_mode: str | None = None,
 ) -> tuple[dict[int, HNSARv3GlobalAttention], dict[str, Any]]:
-    """Attach the 13-layer NoPE-Indexer cleanly onto NVFP4, GGUF Q4, or BF16 models."""
+    """Attach the 13-layer NoPE-Indexer cleanly onto NVFP4, GGUF Q4, or BF16 models.
+
+    Defaults to INT4 (`q4_0`, `72 B/vec`) Index Cache and `[Experimental]` Background Summary OFF.
+    """
     model.restore_global_nope_attention()
     dev = model.device
     eff_cmp = bool(enable_cmp) if background_summary is None else bool(background_summary)
@@ -1789,10 +1793,10 @@ class GGUFQ4StaticCUDAGraphRunner:
             (1, 1, int(self.config.vocab_size)), dtype=torch.bfloat16, device=self.device
         )
 
-        # Mode / sparse runtime state:
+        # Mode / sparse runtime state (default INT4 q4_0 + [Experimental] Background Summary OFF):
         self.sparse_mode: bool = False
         self.budget_cap: int = 4096
-        self.enable_cmp: bool = True
+        self.enable_cmp: bool = False
         self.installed_global: dict[int, HNSARv3GlobalAttention] = {}
         self.kv_sessions: dict[int, HNSARv3KVSession] = {}
         self.idx_partial_sums: dict[int, torch.Tensor] = {}
@@ -1827,9 +1831,9 @@ class GGUFQ4StaticCUDAGraphRunner:
         sparse_mode: bool,
         installed_global: Mapping[int, HNSARv3GlobalAttention] | None = None,
         budget_cap: int = 4096,
-        enable_cmp: bool = True,
+        enable_cmp: bool = False,
     ) -> None:
-        """Configure dense ``full_attention`` vs ``nope_indexer`` (`4k/1k`, `BG ON/OFF`) & allocate sessions."""
+        """Configure dense ``full_attention`` vs ``nope_indexer`` (`4k/1k`, `[Experimental]` `BG OFF/ON`) & allocate sessions."""
         self._release_graph_and_sessions()
         self.sparse_mode = bool(sparse_mode)
         self.budget_cap = int(budget_cap)
@@ -1852,6 +1856,12 @@ class GGUFQ4StaticCUDAGraphRunner:
             for l_idx in self.global_layer_indices:
                 mod = self.installed_global[l_idx]
                 core = mod.hnsar_v3
+                if self.device.type == "cuda":
+                    core.indexer.attn_q_proj.to(dtype=torch.bfloat16)
+                    core.indexer.attn_k_proj.to(dtype=torch.bfloat16)
+                    if core.indexer.head_proj is not None:
+                        core.indexer.head_proj.to(dtype=torch.bfloat16)
+                    core.indexer._get_fused_qhk_weight_bf16()
                 self.kv_sessions[l_idx] = HNSARv3KVSession(
                     batch_size=1,
                     max_seq_len=self.max_seq_len,
@@ -1989,9 +1999,6 @@ class GGUFQ4StaticCUDAGraphRunner:
                         self.glob_v[l_idx][:, q0:q1].copy_(v)
 
                         gate_flat = torch.sigmoid(base_attn.gate_proj(h_norm))
-                        gate_bhsd = gate_flat.view(
-                            1, clen, self.num_q_heads, self.head_dim
-                        ).transpose(1, 2)
 
                         sess = self.kv_sessions[l_idx]
                         sess.append(
@@ -2000,22 +2007,45 @@ class GGUFQ4StaticCUDAGraphRunner:
                             v.transpose(1, 2),
                             core,
                         )
-                        res = core.forward_prefill(
-                            hidden_states_q=h_norm,
-                            hidden_states_k=h_norm,
-                            q_tilde_bhsd=q.transpose(1, 2),
-                            k_tilde_bhsd=self.glob_k[l_idx][:, :q1].transpose(1, 2),
-                            v_bhsd=self.glob_v[l_idx][:, :q1].transpose(1, 2),
-                            gate_bhsd=gate_bhsd,
+                        chunk_plan = compute_hnsar_v3_budget_plan(
+                            seq_len=q1,
                             budget_cap=self.budget_cap,
+                            budget_ratio=core.config.budget_ratio,
                             enable_cmp=self.enable_cmp,
-                            summary_kv_mode=self.index_cache_mode,
-                            kv_session=sess,
-                            q_offset=q0,
-                            session_already_updated=True,
+                            fractional_min_budget=core.config.fractional_min_budget,
+                            fractional_hard_cap=core.config.fractional_hard_cap,
                         )
-                        u_flat = res.u_fused.transpose(1, 2).reshape(1, clen, -1).contiguous()
-                        attn_out = base_attn.o_proj(u_flat * gate_flat)
+                        if chunk_plan.is_dense_passthrough:
+                            # Skip q_idx, q_norm, head_w, and BHSD transpose overhead during <= budget prefill!
+                            u = self._flash_attn_func(
+                                q,
+                                self.glob_k[l_idx][:, :q1],
+                                self.glob_v[l_idx][:, :q1],
+                                causal=True,
+                                softmax_scale=float(core.config.sm_scale),
+                            )
+                            u_flat = u.reshape(1, clen, -1) * gate_flat
+                            attn_out = base_attn.o_proj(u_flat)
+                        else:
+                            gate_bhsd = gate_flat.view(
+                                1, clen, self.num_q_heads, self.head_dim
+                            ).transpose(1, 2)
+                            res = core.forward_prefill(
+                                hidden_states_q=h_norm,
+                                hidden_states_k=h_norm,
+                                q_tilde_bhsd=q.transpose(1, 2),
+                                k_tilde_bhsd=self.glob_k[l_idx][:, :q1].transpose(1, 2),
+                                v_bhsd=self.glob_v[l_idx][:, :q1].transpose(1, 2),
+                                gate_bhsd=gate_bhsd,
+                                budget_cap=self.budget_cap,
+                                enable_cmp=self.enable_cmp,
+                                summary_kv_mode=self.index_cache_mode,
+                                kv_session=sess,
+                                q_offset=q0,
+                                session_already_updated=True,
+                            )
+                            u_flat = res.u_fused.transpose(1, 2).reshape(1, clen, -1).contiguous()
+                            attn_out = base_attn.o_proj(u_flat * gate_flat)
                     else:
                         attn = getattr(layer.self_attn, "base_attn", layer.self_attn)
                         q = attn.q_proj(h_norm).view(1, clen, self.num_q_heads, self.head_dim)
@@ -2103,10 +2133,7 @@ class GGUFQ4StaticCUDAGraphRunner:
                     self.glob_v[l_idx].index_copy_(1, self.pos_i64_gpu, v)
 
                     gate_flat = torch.sigmoid(base_attn.gate_proj(h_norm))
-                    q_idx_5d, hw_4d = core.indexer.project_queries(h_norm)
-                    q_idx_4d = q_idx_5d.squeeze(3)
-                    hw_3d = hw_4d.squeeze(3) if hw_4d is not None else None
-                    k_idx_raw = core.indexer.project_raw_keys(h_norm).squeeze(2)
+                    q_idx_4d, k_idx_raw, hw_3d = core.indexer.project_qkh_fused_tokens(h_norm)
 
                     sess = self.kv_sessions[l_idx]
                     self._run_triton_sparse_decode(

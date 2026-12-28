@@ -761,15 +761,16 @@ if triton is not None:
         CACHE_MODE: tl.constexpr,
         IS_PAGED: tl.constexpr,
         WRITE_ANCHORS: tl.constexpr,
+        TILES_PER_CTA: tl.constexpr,
         IDX_SM_SCALE: tl.constexpr,
     ):
-        """In-register 4-bit (`nvfp4`/`q4_0`), `fp8_e4m3`, or `bf16` decode page scorer (`BLOCK_P=16`).
+        """In-register 4-bit (`nvfp4`/`q4_0`), `fp8_e4m3`, or `bf16` decode page scorer (`16 * TILES_PER_CTA` pages/CTA).
 
         Zero intermediate FP32 key materialization; inactive CTAs exit immediately!
         """
         b = tl.program_id(0)
         g = tl.program_id(1)
-        tile_id = tl.program_id(2)
+        cta_tile_id = tl.program_id(2)
 
         p_base = b * 8
         is_sparse = tl.load(plan_buf_ptr + p_base + 0)
@@ -786,38 +787,30 @@ if triton is not None:
         mid_end = tl.load(plan_buf_ptr + p_base + 7)
         tail_start = num_pages - tail_p
 
-        p0 = tile_id * 16
+        cta_p0 = cta_tile_id * (16 * TILES_PER_CTA)
+        cta_p1 = cta_p0 + (16 * TILES_PER_CTA)
         if WRITE_ANCHORS:
-            if p0 >= num_pages:
+            if cta_p0 >= num_pages:
                 return
         else:
-            if (p0 >= mid_end) or (p0 + 16 <= sink_p):
+            if (cta_p0 >= mid_end) or (cta_p1 <= sink_p):
                 return
 
-        p_offs = p0 + tl.arange(0, 16)
-        p_valid = p_offs < num_pages
-        p_cand = (p_offs >= sink_p) & (p_offs < mid_end)
-
-        # Fast-path when WRITE_ANCHORS=True and entire tile is anchor-only (zero indexer key loads!):
-        if WRITE_ANCHORS and ((p0 >= mid_end) or (p0 + 16 <= sink_p)):
-            is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
-            anc_vals = tl.where(is_anc, 1.0e6, float("-inf"))
-            tl.store(out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs, anc_vals, mask=p_valid)
+        # Fast-path when WRITE_ANCHORS=True and entire CTA span is anchor-only (zero indexer key loads!):
+        if WRITE_ANCHORS and ((cta_p0 >= mid_end) or (cta_p1 <= sink_p)):
+            for sub_t in tl.static_range(0, TILES_PER_CTA):
+                p0 = cta_p0 + sub_t * 16
+                if p0 < num_pages:
+                    p_offs = p0 + tl.arange(0, 16)
+                    p_valid = p_offs < num_pages
+                    is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
+                    anc_vals = tl.where(is_anc, 1.0e6, float("-inf"))
+                    tl.store(
+                        out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs,
+                        anc_vals,
+                        mask=p_valid,
+                    )
             return
-
-        u_offs = tl.arange(0, 64)
-        u_p_glob = p0 + (u_offs >> 2)
-        u_sub = u_offs & 3
-        u_cand = (u_p_glob >= sink_p) & (u_p_glob < mid_end)
-
-        if IS_PAGED:
-            phys_u = tl.load(bt_ptr + b * bt_stride + u_p_glob, mask=u_cand, other=0).to(tl.int64)
-            row_base_d = phys_u * sd_0 + g * sd_1 + u_sub * sd_2
-            row_base_s = phys_u * ss_0 + g * ss_1 + u_sub * ss_2
-        else:
-            u_glob = (u_p_glob * 4 + u_sub).to(tl.int64)
-            row_base_d = b * sd_0 + g * sd_1 + u_glob * sd_2
-            row_base_s = b * ss_0 + g * ss_1 + u_glob * ss_2
 
         h16 = tl.arange(0, 16)
         h_mask = h16 < H_R
@@ -829,42 +822,72 @@ if triton is not None:
             w_16 = tl.where(h_mask, 1.0, 0.0)
 
         q_bg = q_idx_ptr + b * sq_b + g * sq_g
+        u_offs = tl.arange(0, 64)
 
-        if CACHE_MODE == 0:
-            # BF16 keys
+        if (CACHE_MODE == 0) or (CACHE_MODE == 1):
             d128 = tl.arange(0, 128)
             q_16 = tl.load(
                 q_bg + h16[:, None] * sq_r + d128[None, :] * sq_d,
                 mask=h_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
-            k_64 = tl.load(
-                idx_data_ptr + row_base_d[:, None] + d128[None, :] * sd_d,
-                mask=u_cand[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            dots = tl.dot(k_64, tl.trans(q_16), input_precision="tf32") * IDX_SM_SCALE
-        elif CACHE_MODE == 1:
-            # FP8 E4M3FN keys + per-vector FP32 scale
-            d128 = tl.arange(0, 128)
-            q_16 = tl.load(
-                q_bg + h16[:, None] * sq_r + d128[None, :] * sq_d,
-                mask=h_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            k_fp8 = tl.load(
-                idx_data_ptr + row_base_d[:, None] + d128[None, :] * sd_d,
-                mask=u_cand[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            s_64 = tl.load(idx_scale_ptr + row_base_s, mask=u_cand, other=0.0).to(tl.float32)
-            dots = tl.dot(k_fp8 * s_64[:, None], tl.trans(q_16), input_precision="tf32") * IDX_SM_SCALE
+            for sub_t in tl.static_range(0, TILES_PER_CTA):
+                p0 = cta_p0 + sub_t * 16
+                if WRITE_ANCHORS or ((p0 < mid_end) and (p0 + 16 > sink_p)):
+                    p_offs = p0 + tl.arange(0, 16)
+                    p_valid = p_offs < num_pages
+                    p_cand = (p_offs >= sink_p) & (p_offs < mid_end)
+                    if WRITE_ANCHORS and ((p0 >= mid_end) or (p0 + 16 <= sink_p)):
+                        is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
+                        tl.store(
+                            out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs,
+                            tl.where(is_anc, 1.0e6, float("-inf")),
+                            mask=p_valid,
+                        )
+                    else:
+                        u_p_glob = p0 + (u_offs >> 2)
+                        u_sub = u_offs & 3
+                        u_cand = (u_p_glob >= sink_p) & (u_p_glob < mid_end)
+                        if IS_PAGED:
+                            phys_u = tl.load(
+                                bt_ptr + b * bt_stride + u_p_glob, mask=u_cand, other=0
+                            ).to(tl.int64)
+                            row_base_d = phys_u * sd_0 + g * sd_1 + u_sub * sd_2
+                            row_base_s = phys_u * ss_0 + g * ss_1 + u_sub * ss_2
+                        else:
+                            u_glob = (u_p_glob * 4 + u_sub).to(tl.int64)
+                            row_base_d = b * sd_0 + g * sd_1 + u_glob * sd_2
+                            row_base_s = b * ss_0 + g * ss_1 + u_glob * ss_2
+                        k_64 = tl.load(
+                            idx_data_ptr + row_base_d[:, None] + d128[None, :] * sd_d,
+                            mask=u_cand[:, None],
+                            other=0.0,
+                        ).to(tl.float32)
+                        if CACHE_MODE == 1:
+                            s_64 = tl.load(idx_scale_ptr + row_base_s, mask=u_cand, other=0.0).to(
+                                tl.float32
+                            )
+                            k_64 = k_64 * s_64[:, None]
+                        dots = tl.dot(k_64, tl.trans(q_16), input_precision="tf32") * IDX_SM_SCALE
+                        act = tl.maximum(dots, 0.0) * w_16[None, :]
+                        page_sc = tl.max(tl.reshape(tl.sum(act, axis=1), (16, 4)), axis=1)
+                        out_base = out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs
+                        if WRITE_ANCHORS:
+                            is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
+                            eff_sc = tl.where(
+                                is_anc,
+                                1.0e6,
+                                tl.where(p_cand, tl.minimum(page_sc, 1.0e5), float("-inf")),
+                            )
+                            tl.store(out_base, eff_sc, mask=p_valid)
+                        else:
+                            tl.store(out_base, page_sc, mask=p_cand)
         elif CACHE_MODE == 2:
             # NVFP4 keys: packed [64] uint8 (even=lo, odd=hi) + [8] FP8 group-16 scales
             j64 = tl.arange(0, 64)
+            g8 = tl.arange(0, 8)
             d_lo = j64 * 2
             d_hi = j64 * 2 + 1
-            grp = j64 >> 3
             q_lo = tl.load(
                 q_bg + h16[:, None] * sq_r + d_lo[None, :] * sq_d,
                 mask=h_mask[:, None],
@@ -875,67 +898,139 @@ if triton is not None:
                 mask=h_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
-            packed = tl.load(
-                idx_data_ptr + row_base_d[:, None] + j64[None, :] * sd_d,
-                mask=u_cand[:, None],
-                other=0,
-            ).to(tl.uint32)
-            s_val = tl.load(
-                idx_scale_ptr + row_base_s[:, None] + grp[None, :] * ss_d,
-                mask=u_cand[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            k_lo = _fp4_e2m1_nibble_to_fp32(packed & 0x0F) * s_val
-            dots = tl.dot(k_lo, tl.trans(q_lo), input_precision="tf32")
-            k_hi = _fp4_e2m1_nibble_to_fp32((packed >> 4) & 0x0F) * s_val
-            dots = (dots + tl.dot(k_hi, tl.trans(q_hi), input_precision="tf32")) * IDX_SM_SCALE
+            for sub_t in tl.static_range(0, TILES_PER_CTA):
+                p0 = cta_p0 + sub_t * 16
+                if WRITE_ANCHORS or ((p0 < mid_end) and (p0 + 16 > sink_p)):
+                    p_offs = p0 + tl.arange(0, 16)
+                    p_valid = p_offs < num_pages
+                    p_cand = (p_offs >= sink_p) & (p_offs < mid_end)
+                    if WRITE_ANCHORS and ((p0 >= mid_end) or (p0 + 16 <= sink_p)):
+                        is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
+                        tl.store(
+                            out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs,
+                            tl.where(is_anc, 1.0e6, float("-inf")),
+                            mask=p_valid,
+                        )
+                    else:
+                        u_p_glob = p0 + (u_offs >> 2)
+                        u_sub = u_offs & 3
+                        u_cand = (u_p_glob >= sink_p) & (u_p_glob < mid_end)
+                        if IS_PAGED:
+                            phys_u = tl.load(
+                                bt_ptr + b * bt_stride + u_p_glob, mask=u_cand, other=0
+                            ).to(tl.int64)
+                            row_base_d = phys_u * sd_0 + g * sd_1 + u_sub * sd_2
+                            row_base_s = phys_u * ss_0 + g * ss_1 + u_sub * ss_2
+                        else:
+                            u_glob = (u_p_glob * 4 + u_sub).to(tl.int64)
+                            row_base_d = b * sd_0 + g * sd_1 + u_glob * sd_2
+                            row_base_s = b * ss_0 + g * ss_1 + u_glob * ss_2
+                        packed = tl.load(
+                            idx_data_ptr + row_base_d[:, None] + j64[None, :] * sd_d,
+                            mask=u_cand[:, None],
+                            other=0,
+                        ).to(tl.uint32)
+                        s_8 = tl.load(
+                            idx_scale_ptr + row_base_s[:, None] + g8[None, :] * ss_d,
+                            mask=u_cand[:, None],
+                            other=0.0,
+                        ).to(tl.float32)
+                        s_val = tl.reshape(tl.broadcast_to(s_8[:, :, None], (64, 8, 8)), (64, 64))
+                        k_lo = _fp4_e2m1_nibble_to_fp32(packed & 0x0F) * s_val
+                        dots = tl.dot(k_lo, tl.trans(q_lo), input_precision="tf32")
+                        k_hi = _fp4_e2m1_nibble_to_fp32((packed >> 4) & 0x0F) * s_val
+                        dots = (dots + tl.dot(k_hi, tl.trans(q_hi), input_precision="tf32")) * IDX_SM_SCALE
+                        act = tl.maximum(dots, 0.0) * w_16[None, :]
+                        page_sc = tl.max(tl.reshape(tl.sum(act, axis=1), (16, 4)), axis=1)
+                        out_base = out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs
+                        if WRITE_ANCHORS:
+                            is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
+                            eff_sc = tl.where(
+                                is_anc,
+                                1.0e6,
+                                tl.where(p_cand, tl.minimum(page_sc, 1.0e5), float("-inf")),
+                            )
+                            tl.store(out_base, eff_sc, mask=p_valid)
+                        else:
+                            tl.store(out_base, page_sc, mask=p_cand)
         else:
-            # GGML Q4_0 keys: packed [4, 16] uint8 (lo=first 16, hi=last 16) + [4] FP16 scales
+            # Optimized GGML Q4_0 (INT4) keys: coalesced [64, 4] FP16 scale load + vectorized uint8
+            # nibble shifts + native FP16 TensorCore `tl.dot` (FP32 accumulate, 2x-4x faster than TF32!)
             j64 = tl.arange(0, 64)
+            b4 = tl.arange(0, 4)
             blk = j64 >> 4
             in_blk = j64 & 15
             d_lo = (blk << 5) + in_blk
             d_hi = d_lo + 16
-            q_lo = tl.load(
-                q_bg + h16[:, None] * sq_r + d_lo[None, :] * sq_d,
-                mask=h_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            q_hi = tl.load(
-                q_bg + h16[:, None] * sq_r + d_hi[None, :] * sq_d,
-                mask=h_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            packed = tl.load(
-                idx_data_ptr + row_base_d[:, None] + j64[None, :] * sd_d,
-                mask=u_cand[:, None],
-                other=0,
+            q_lo_f16 = tl.trans(
+                tl.load(
+                    q_bg + h16[:, None] * sq_r + d_lo[None, :] * sq_d,
+                    mask=h_mask[:, None],
+                    other=0.0,
+                ).to(tl.float16)
             )
-            s_val = tl.load(
-                idx_scale_ptr + row_base_s[:, None] + blk[None, :] * ss_d,
-                mask=u_cand[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            k_lo = ((packed & 0x0F).to(tl.float32) - 8.0) * s_val
-            dots = tl.dot(k_lo, tl.trans(q_lo), input_precision="tf32")
-            k_hi = ((packed >> 4).to(tl.float32) - 8.0) * s_val
-            dots = (dots + tl.dot(k_hi, tl.trans(q_hi), input_precision="tf32")) * IDX_SM_SCALE
-
-        act = tl.maximum(dots, 0.0) * w_16[None, :]
-        sub4_sc = tl.sum(act, axis=1)
-        page_sc = tl.max(tl.reshape(sub4_sc, (16, 4)), axis=1)
-
-        out_base = out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs
-        if WRITE_ANCHORS:
-            is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
-            eff_sc = tl.where(
-                is_anc,
-                1.0e6,
-                tl.where(p_cand, tl.minimum(page_sc, 1.0e5), float("-inf")),
+            q_hi_f16 = tl.trans(
+                tl.load(
+                    q_bg + h16[:, None] * sq_r + d_hi[None, :] * sq_d,
+                    mask=h_mask[:, None],
+                    other=0.0,
+                ).to(tl.float16)
             )
-            tl.store(out_base, eff_sc, mask=p_valid)
-        else:
-            tl.store(out_base, page_sc, mask=p_cand)
+            for sub_t in tl.static_range(0, TILES_PER_CTA):
+                p0 = cta_p0 + sub_t * 16
+                if WRITE_ANCHORS or ((p0 < mid_end) and (p0 + 16 > sink_p)):
+                    p_offs = p0 + tl.arange(0, 16)
+                    p_valid = p_offs < num_pages
+                    p_cand = (p_offs >= sink_p) & (p_offs < mid_end)
+                    if WRITE_ANCHORS and ((p0 >= mid_end) or (p0 + 16 <= sink_p)):
+                        is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
+                        tl.store(
+                            out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs,
+                            tl.where(is_anc, 1.0e6, float("-inf")),
+                            mask=p_valid,
+                        )
+                    else:
+                        u_p_glob = p0 + (u_offs >> 2)
+                        u_sub = u_offs & 3
+                        u_cand = (u_p_glob >= sink_p) & (u_p_glob < mid_end)
+                        if IS_PAGED:
+                            phys_u = tl.load(
+                                bt_ptr + b * bt_stride + u_p_glob, mask=u_cand, other=0
+                            ).to(tl.int64)
+                            row_base_d = phys_u * sd_0 + g * sd_1 + u_sub * sd_2
+                            row_base_s = phys_u * ss_0 + g * ss_1 + u_sub * ss_2
+                        else:
+                            u_glob = (u_p_glob * 4 + u_sub).to(tl.int64)
+                            row_base_d = b * sd_0 + g * sd_1 + u_glob * sd_2
+                            row_base_s = b * ss_0 + g * ss_1 + u_glob * ss_2
+                        packed = tl.load(
+                            idx_data_ptr + row_base_d[:, None] + j64[None, :] * sd_d,
+                            mask=u_cand[:, None],
+                            other=0,
+                        )
+                        s_4 = tl.load(
+                            idx_scale_ptr + row_base_s[:, None] + b4[None, :] * ss_d,
+                            mask=u_cand[:, None],
+                            other=0.0,
+                        ).to(tl.float16)
+                        s_64 = tl.reshape(tl.broadcast_to(s_4[:, :, None], (64, 4, 16)), (64, 64))
+                        k_lo = (((packed & 0x0F).to(tl.int8) - 8).to(tl.float16)) * s_64
+                        dots = tl.dot(k_lo, q_lo_f16)
+                        k_hi = (((packed >> 4).to(tl.int8) - 8).to(tl.float16)) * s_64
+                        dots = (dots + tl.dot(k_hi, q_hi_f16)) * IDX_SM_SCALE
+                        act = tl.maximum(dots, 0.0) * w_16[None, :]
+                        page_sc = tl.max(tl.reshape(tl.sum(act, axis=1), (16, 4)), axis=1)
+                        out_base = out_scores_ptr + (b * 2 + g) * scores_stride_g + p_offs
+                        if WRITE_ANCHORS:
+                            is_anc = p_valid & ((p_offs < sink_p) | (p_offs >= tail_start))
+                            eff_sc = tl.where(
+                                is_anc,
+                                1.0e6,
+                                tl.where(p_cand, tl.minimum(page_sc, 1.0e5), float("-inf")),
+                            )
+                            tl.store(out_base, eff_sc, mask=p_valid)
+                        else:
+                            tl.store(out_base, page_sc, mask=p_cand)
 
     # ==========================================================================
     # Kernel 3: Active-Range 4-Pass IEEE-754 Radix Top-K + `sel_blk64_cnt`
@@ -1831,18 +1926,11 @@ if triton is not None:
                 )
                 s_page = tl.where(causal_ok, s_page, float("-inf"))
                 tl.store(out_row_base + p_idx * so_p, tl.max(s_page, axis=0), mask=p_idx < p_cta_end)
-        else:
+        elif CACHE_MODE == 2:
             j64 = tl.arange(0, 64)
-            if CACHE_MODE == 2:
-                d_lo = j64 * 2
-                d_hi = j64 * 2 + 1
-                s_idx = j64 >> 3
-            else:
-                blk = j64 >> 4
-                in_blk = j64 & 15
-                d_lo = (blk << 5) + in_blk
-                d_hi = d_lo + 16
-                s_idx = blk
+            g8 = tl.arange(0, 8)
+            d_lo = j64 * 2
+            d_hi = j64 * 2 + 1
 
             q_lo = tl.load(
                 q_row_base + d_lo[None, :] * sq_d, mask=m_valid[:, None], other=0.0
@@ -1869,23 +1957,17 @@ if triton is not None:
                     idx_data_ptr + rb_d[:, None] + j64[None, :] * sd_d,
                     mask=u_valid[:, None],
                     other=0,
-                )
-                s_val = tl.load(
-                    idx_scale_ptr + rb_s[:, None] + s_idx[None, :] * ss_d,
+                ).to(tl.uint32)
+                s_8 = tl.load(
+                    idx_scale_ptr + rb_s[:, None] + g8[None, :] * ss_d,
                     mask=u_valid[:, None],
                     other=0.0,
                 ).to(tl.float32)
-                if CACHE_MODE == 2:
-                    p_u = packed.to(tl.uint32)
-                    k_lo = _fp4_e2m1_nibble_to_fp32(p_u & 0x0F) * s_val
-                    dots = tl.dot(q_lo, tl.trans(k_lo), input_precision="tf32")
-                    k_hi = _fp4_e2m1_nibble_to_fp32((p_u >> 4) & 0x0F) * s_val
-                    dots = (dots + tl.dot(q_hi, tl.trans(k_hi), input_precision="tf32")) * SM_SCALE
-                else:
-                    k_lo = ((packed & 0x0F).to(tl.float32) - 8.0) * s_val
-                    dots = tl.dot(q_lo, tl.trans(k_lo), input_precision="tf32")
-                    k_hi = ((packed >> 4).to(tl.float32) - 8.0) * s_val
-                    dots = (dots + tl.dot(q_hi, tl.trans(k_hi), input_precision="tf32")) * SM_SCALE
+                s_val = tl.reshape(tl.broadcast_to(s_8[:, :, None], (64, 8, 8)), (64, 64))
+                k_lo = _fp4_e2m1_nibble_to_fp32(packed & 0x0F) * s_val
+                dots = tl.dot(q_lo, tl.trans(k_lo), input_precision="tf32")
+                k_hi = _fp4_e2m1_nibble_to_fp32((packed >> 4) & 0x0F) * s_val
+                dots = (dots + tl.dot(q_hi, tl.trans(k_hi), input_precision="tf32")) * SM_SCALE
 
                 act = tl.maximum(dots, 0.0) * w_tile[:, None]
                 s_sub4 = tl.sum(tl.reshape(act, (16, H_R, 64)), axis=1)
@@ -1900,6 +1982,268 @@ if triton is not None:
                 )
                 s_page = tl.where(causal_ok, s_page, float("-inf"))
                 tl.store(out_row_base + p_idx * so_p, tl.max(s_page, axis=0), mask=p_idx < p_cta_end)
+        else:
+            # Optimized CACHE_MODE == 3 (GGML Q4_0 INT4): coalesced [64, 4] FP16 scale load +
+            # vectorized uint8 nibble shifts + native FP16 TensorCore `tl.dot` (FP32 accumulate!)
+            j64 = tl.arange(0, 64)
+            b4 = tl.arange(0, 4)
+            blk = j64 >> 4
+            in_blk = j64 & 15
+            d_lo = (blk << 5) + in_blk
+            d_hi = d_lo + 16
+
+            q_lo_f16 = tl.load(
+                q_row_base + d_lo[None, :] * sq_d, mask=m_valid[:, None], other=0.0
+            ).to(tl.float16)
+            q_hi_f16 = tl.load(
+                q_row_base + d_hi[None, :] * sq_d, mask=m_valid[:, None], other=0.0
+            ).to(tl.float16)
+
+            for p0 in range(p_cta_start, p_cta_end, 16):
+                u_p_glob = p0 + (u_local >> 2)
+                u_sub = u_local & 3
+                u_idx = p0 * 4 + u_local
+                u_valid = (u_idx < u_len) & (u_p_glob < p_cta_end)
+                if IS_PAGED:
+                    phys_u = tl.load(bt_ptr + u_p_glob, mask=u_valid, other=0).to(tl.int64)
+                    rb_d = phys_u * sd_0 + g * sd_1 + u_sub * sd_2
+                    rb_s = phys_u * ss_0 + g * ss_1 + u_sub * ss_2
+                else:
+                    u64 = u_idx.to(tl.int64)
+                    rb_d = b * sd_0 + g * sd_1 + u64 * sd_2
+                    rb_s = b * ss_0 + g * ss_1 + u64 * ss_2
+
+                packed = tl.load(
+                    idx_data_ptr + rb_d[:, None] + j64[None, :] * sd_d,
+                    mask=u_valid[:, None],
+                    other=0,
+                )
+                s_4 = tl.load(
+                    idx_scale_ptr + rb_s[:, None] + b4[None, :] * ss_d,
+                    mask=u_valid[:, None],
+                    other=0.0,
+                ).to(tl.float16)
+                s_64 = tl.reshape(tl.broadcast_to(s_4[:, :, None], (64, 4, 16)), (64, 64))
+                k_lo = (((packed & 0x0F).to(tl.int8) - 8).to(tl.float16)) * s_64
+                dots = tl.dot(q_lo_f16, tl.trans(k_lo))
+                k_hi = (((packed >> 4).to(tl.int8) - 8).to(tl.float16)) * s_64
+                dots = (dots + tl.dot(q_hi_f16, tl.trans(k_hi))) * SM_SCALE
+
+                act = tl.maximum(dots, 0.0) * w_tile[:, None]
+                s_sub4 = tl.sum(tl.reshape(act, (16, H_R, 64)), axis=1)
+                s_sub4 = tl.where(u_valid[None, :], s_sub4, float("-inf"))
+                s_page = tl.max(tl.reshape(s_sub4, (16, 16, 4)), axis=2)
+
+                p_idx = p0 + p_local
+                causal_ok = (
+                    t_valid_16[:, None]
+                    & (((p_idx[None, :] + 1) * 16) <= t_glob_16[:, None])
+                    & (p_idx[None, :] < p_cta_end)
+                )
+                s_page = tl.where(causal_ok, s_page, float("-inf"))
+                tl.store(out_row_base + p_idx * so_p, tl.max(s_page, axis=0), mask=p_idx < p_cta_end)
+
+    # ==========================================================================
+    # Kernel 7: Zero-Host-Sync Fused `slot_mapping` & Contiguous Sub4 Builders
+    # ==========================================================================
+
+    @triton.jit
+    def _triton_update_subblock4_from_slot_mapping_kernel(
+        k_idx_raw_ptr,
+        ski_t,
+        ski_g,
+        ski_d,
+        slot_mapping_ptr,
+        k_norm_w_ptr,
+        idx_partial_ptr,
+        sip_p,
+        sip_g,
+        sip_d,
+        idx_data_ptr,
+        sid_p,
+        sid_g,
+        sid_u,
+        sid_d,
+        idx_scale_ptr,
+        sis_p,
+        sis_g,
+        sis_u,
+        sis_d,
+        blk64_tag_ptr,
+        n_tok,
+        HAS_BLK64_TAG: tl.constexpr,
+        CACHE_MODE: tl.constexpr,
+        BLOCK_TOK: tl.constexpr,
+        NORM_EPS: tl.constexpr,
+    ):
+        """Zero-host-sync fused 4-token linear-mean + (1+w) k_norm + 4-bit/FP8/BF16 cache builder.
+
+        Replaces `torch.unique(..., return_inverse=True)` + `scatter_reduce_` + `5x .item()`
+        across all prefill, chunked-prefill, mixed-batch, and decode `slot_mapping` lengths.
+        """
+        pid_t = tl.program_id(0)
+        g = tl.program_id(1)
+
+        t_start = pid_t * BLOCK_TOK
+        if t_start >= n_tok:
+            return
+        t_end = tl.minimum(t_start + BLOCK_TOK, n_tok)
+
+        d128 = tl.arange(0, 128)
+        kw = tl.load(k_norm_w_ptr + d128).to(tl.float32)
+        zero64 = tl.zeros((), dtype=tl.int64)
+
+        for i in range(t_start, t_end):
+            i64 = i + zero64
+            slot_i = tl.load(slot_mapping_ptr + i64).to(tl.int64)
+            is_page_leader = slot_i >= 0
+            if i > 0:
+                prev_slot = tl.load(slot_mapping_ptr + (i64 - 1)).to(tl.int64)
+                is_page_leader = is_page_leader & (~((prev_slot >= 0) & ((prev_slot >> 4) == (slot_i >> 4))))
+
+            if is_page_leader:
+                phys = slot_i >> 4
+                cur_j = i
+                has_more_in_page = cur_j < n_tok
+                while has_more_in_page:
+                    cj64 = cur_j + zero64
+                    s_cur = tl.load(slot_mapping_ptr + cj64).to(tl.int64)
+                    flat_key = s_cur >> 2
+                    toff0 = (s_cur & 15).to(tl.int32)
+                    sub = toff0 >> 2
+                    intra0 = toff0 & 3
+                    if HAS_BLK64_TAG:
+                        if (g == 0) & (toff0 == 0):
+                            tl.store(blk64_tag_ptr + phys * 3 + 0, -1)
+
+                    sum_k = tl.load(
+                        k_idx_raw_ptr + cj64 * ski_t + g * ski_g + d128 * ski_d
+                    ).to(tl.float32)
+                    cnt = 1
+                    min_intra = intra0
+                    max_intra = intra0
+
+                    nxt_j = cur_j + 1
+                    scan_sub = nxt_j < n_tok
+                    while scan_sub:
+                        nj64 = nxt_j + zero64
+                        s_next = tl.load(slot_mapping_ptr + nj64).to(tl.int64)
+                        same_sub = (s_next >= 0) & ((s_next >> 2) == flat_key)
+                        if same_sub:
+                            toff_n = (s_next & 15).to(tl.int32)
+                            if HAS_BLK64_TAG:
+                                if (g == 0) & (toff_n == 0):
+                                    tl.store(blk64_tag_ptr + phys * 3 + 0, -1)
+                            intra_n = toff_n & 3
+                            min_intra = tl.minimum(min_intra, intra_n)
+                            max_intra = tl.maximum(max_intra, intra_n)
+                            sum_k += tl.load(
+                                k_idx_raw_ptr + nj64 * ski_t + g * ski_g + d128 * ski_d
+                            ).to(tl.float32)
+                            cnt += 1
+                            nxt_j += 1
+                            scan_sub = nxt_j < n_tok
+                        else:
+                            scan_sub = False
+
+                    part_ptrs = idx_partial_ptr + phys * sip_p + g * sip_g + d128 * sip_d
+                    if min_intra > 0:
+                        sum_k += tl.load(part_ptrs).to(tl.float32)
+                        cnt += min_intra
+
+                    if max_intra < 3:
+                        tl.store(part_ptrs, sum_k.to(idx_partial_ptr.dtype.element_ty))
+
+                    k_mean = sum_k / cnt.to(tl.float32)
+                    rms_inv = tl.rsqrt(tl.sum(k_mean * k_mean, axis=0) * (1.0 / 128.0) + NORM_EPS)
+                    k_bar = k_mean * rms_inv * (1.0 + kw)
+                    d_row_ptr = idx_data_ptr + phys * sid_p + g * sid_g + sub * sid_u
+                    s_row_ptr = idx_scale_ptr + phys * sis_p + g * sis_g + sub * sis_u
+                    _store_quant_vec128(k_bar, d_row_ptr, sid_d, s_row_ptr, sis_d, CACHE_MODE)
+
+                    cur_j = nxt_j
+                    if cur_j < n_tok:
+                        s_peek = tl.load(slot_mapping_ptr + (cur_j + zero64)).to(tl.int64)
+                        has_more_in_page = (s_peek >= 0) & ((s_peek >> 4) == phys)
+                    else:
+                        has_more_in_page = False
+
+    @triton.jit
+    def _triton_append_contiguous_subblock4_kernel(
+        k_raw_ptr,
+        skr_b,
+        skr_g,
+        skr_t,
+        skr_d,
+        tail_buf_ptr,
+        stb_b,
+        stb_g,
+        stb_u,
+        stb_d,
+        k_norm_w_ptr,
+        idx_data_ptr,
+        sid_b,
+        sid_g,
+        sid_u,
+        sid_d,
+        idx_scale_ptr,
+        sis_b,
+        sis_g,
+        sis_u,
+        sis_d,
+        tail_len,
+        seq_add,
+        u_base,
+        n_commit,
+        new_tail_len,
+        CACHE_MODE: tl.constexpr,
+        NORM_EPS: tl.constexpr,
+    ):
+        """Fused contiguous 4-token linear-mean + (1+w) k_norm + 4-bit/FP8/BF16 cache append."""
+        pid_c = tl.program_id(0)
+        bg = tl.program_id(1)
+        b = bg >> 1
+        g = bg & 1
+
+        d128 = tl.arange(0, 128)
+        k_bg_ptr = k_raw_ptr + b * skr_b + g * skr_g
+        tb_bg_ptr = tail_buf_ptr + b * stb_b + g * stb_g
+        zero64 = tl.zeros((), dtype=tl.int64)
+
+        if pid_c < n_commit:
+            sum_k = tl.zeros((128,), dtype=tl.float32)
+            for s in tl.static_range(0, 4):
+                v = pid_c * 4 + s
+                if v < tail_len:
+                    vec = tl.load(tb_bg_ptr + (v + zero64) * stb_u + d128 * stb_d).to(tl.float32)
+                else:
+                    t_idx = (v - tail_len) + zero64
+                    vec = tl.load(k_bg_ptr + t_idx * skr_t + d128 * skr_d).to(tl.float32)
+                sum_k += vec
+
+            k_mean = sum_k * 0.25
+            rms_inv = tl.rsqrt(tl.sum(k_mean * k_mean, axis=0) * (1.0 / 128.0) + NORM_EPS)
+            kw = tl.load(k_norm_w_ptr + d128).to(tl.float32)
+            k_bar = k_mean * rms_inv * (1.0 + kw)
+
+            u_out = (u_base + pid_c) + zero64
+            d_row_ptr = idx_data_ptr + b * sid_b + g * sid_g + u_out * sid_u
+            s_row_ptr = idx_scale_ptr + b * sis_b + g * sis_g + u_out * sis_u
+            _store_quant_vec128(k_bar, d_row_ptr, sid_d, s_row_ptr, sis_d, CACHE_MODE)
+
+        # Only pid_c == 0 touches tail_buf_ptr (strictly after reading tail_buf_ptr for pid_c == 0):
+        if (pid_c == 0) and (new_tail_len > 0):
+            if n_commit == 0:
+                for r_i in range(0, seq_add):
+                    dst_u = (tail_len + r_i) + zero64
+                    vec = tl.load(k_bg_ptr + (r_i + zero64) * skr_t + d128 * skr_d).to(tl.float32)
+                    tl.store(tb_bg_ptr + dst_u * stb_u + d128 * stb_d, vec)
+            else:
+                src_start = seq_add - new_tail_len
+                for r_i in range(0, new_tail_len):
+                    src_t = (src_start + r_i) + zero64
+                    vec = tl.load(k_bg_ptr + src_t * skr_t + d128 * skr_d).to(tl.float32)
+                    tl.store(tb_bg_ptr + (r_i + zero64) * stb_u + d128 * stb_d, vec)
 
 
 # ==============================================================================
@@ -1948,6 +2292,138 @@ def _quant_tensor_ptrs_and_strides(
 
 
 @torch.no_grad()
+def update_v3_subblock4_cache_from_slot_mapping(
+    k_idx_raw: torch.Tensor,
+    slot_mapping: torch.Tensor | None,
+    k_norm_weight: torch.Tensor,
+    idx_partial_sum: torch.Tensor,
+    idx_k_sub4: QuantizedSummaryTensor,
+    *,
+    num_actual_tokens: int | None = None,
+    blk64_tag: torch.Tensor | None = None,
+    norm_eps: float = 1e-5,
+) -> None:
+    """Zero-host-sync fused Triton `slot_mapping` 4-token sub-block cache updater (`1..262,144+` tokens)."""
+    if slot_mapping is None or slot_mapping.numel() == 0:
+        return
+    slots = slot_mapping.reshape(-1)
+    n_tok = min(int(slots.numel()), int(k_idx_raw.shape[0]))
+    if num_actual_tokens is not None and int(num_actual_tokens) < n_tok:
+        n_tok = int(num_actual_tokens)
+    if n_tok <= 0:
+        return
+
+    assert triton is not None and k_idx_raw.is_cuda, "Triton slot_mapping updater requires CUDA + Triton."
+    assert int(k_idx_raw.shape[1]) == 2 and int(k_idx_raw.shape[2]) == 128
+
+    slots_c = slots[:n_tok] if slots.stride(0) == 1 else slots[:n_tok].contiguous()
+    kw_c = k_norm_weight if k_norm_weight.stride(0) == 1 else k_norm_weight.contiguous()
+    dummy_s = idx_partial_sum.view(-1)[:1]
+    idx_d, sid0, sid1, sid2, sidd, idx_s, sis0, sis1, sis2, sisd = _quant_tensor_ptrs_and_strides(
+        idx_k_sub4, idx_k_sub4.data, dummy_s, is_paged=True
+    )
+    cache_mode_id = _CACHE_MODE_TO_ID[normalize_summary_kv_mode(idx_k_sub4.mode)]
+    has_tag = blk64_tag is not None
+    tag_arg = blk64_tag if blk64_tag is not None else slots_c
+    block_tok = 1 if n_tok <= 64 else 16
+
+    _triton_update_subblock4_from_slot_mapping_kernel[(triton.cdiv(n_tok, block_tok), 2)](
+        k_idx_raw,
+        k_idx_raw.stride(0),
+        k_idx_raw.stride(1),
+        k_idx_raw.stride(2),
+        slots_c,
+        kw_c,
+        idx_partial_sum,
+        idx_partial_sum.stride(0),
+        idx_partial_sum.stride(1),
+        idx_partial_sum.stride(2),
+        idx_d,
+        sid0,
+        sid1,
+        sid2,
+        sidd,
+        idx_s,
+        sis0,
+        sis1,
+        sis2,
+        sisd,
+        tag_arg,
+        n_tok,
+        HAS_BLK64_TAG=has_tag,
+        CACHE_MODE=cache_mode_id,
+        BLOCK_TOK=block_tok,
+        NORM_EPS=float(norm_eps),
+        num_warps=2 if block_tok == 1 else 4,
+        num_stages=1,
+    )
+
+
+@torch.no_grad()
+def append_contiguous_subblock4_triton(
+    k_raw_bgsd: torch.Tensor,
+    tail_idx_k_raw: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    idx_k_sub4_cache: QuantizedSummaryTensor,
+    *,
+    num_committed_sub4: int,
+    tail_sub4_len: int,
+    norm_eps: float = 1e-5,
+) -> tuple[int, int]:
+    """Fused zero-sync Triton contiguous 4-token sub-block append for `HNSARv3KVSession.append`."""
+    bsz, h_kv, seq_add, dim = k_raw_bgsd.shape
+    if seq_add <= 0:
+        return int(num_committed_sub4), int(tail_sub4_len)
+    assert triton is not None and k_raw_bgsd.is_cuda and h_kv == 2 and dim == 128
+
+    total_new = int(tail_sub4_len) + int(seq_add)
+    n_commit = total_new // 4
+    new_tail_len = total_new % 4
+
+    kw_c = k_norm_weight if k_norm_weight.stride(0) == 1 else k_norm_weight.contiguous()
+    dummy_s = tail_idx_k_raw.view(-1)[:1]
+    idx_d, sid0, sid1, sid2, sidd, idx_s, sis0, sis1, sis2, sisd = _quant_tensor_ptrs_and_strides(
+        idx_k_sub4_cache, idx_k_sub4_cache.data, dummy_s, is_paged=False
+    )
+    cache_mode_id = _CACHE_MODE_TO_ID[normalize_summary_kv_mode(idx_k_sub4_cache.mode)]
+    grid_c = max(1, n_commit)
+
+    _triton_append_contiguous_subblock4_kernel[(grid_c, bsz * 2)](
+        k_raw_bgsd,
+        k_raw_bgsd.stride(0),
+        k_raw_bgsd.stride(1),
+        k_raw_bgsd.stride(2),
+        k_raw_bgsd.stride(3),
+        tail_idx_k_raw,
+        tail_idx_k_raw.stride(0),
+        tail_idx_k_raw.stride(1),
+        tail_idx_k_raw.stride(2),
+        tail_idx_k_raw.stride(3),
+        kw_c,
+        idx_d,
+        sid0,
+        sid1,
+        sid2,
+        sidd,
+        idx_s,
+        sis0,
+        sis1,
+        sis2,
+        sisd,
+        int(tail_sub4_len),
+        int(seq_add),
+        int(num_committed_sub4),
+        n_commit,
+        new_tail_len,
+        CACHE_MODE=cache_mode_id,
+        NORM_EPS=float(norm_eps),
+        num_warps=2,
+        num_stages=1,
+    )
+    return int(num_committed_sub4) + n_commit, new_tail_len
+
+
+@torch.no_grad()
 def update_v3_subblock4_cache_static_decode(
     k_idx_raw: torch.Tensor,
     slot_mapping: torch.Tensor | None,
@@ -1958,6 +2434,17 @@ def update_v3_subblock4_cache_static_decode(
 ) -> None:
     """Zero-host-sync static-shape O(1) 4-token sub-block indexer cache update for pure decode."""
     if slot_mapping is None or slot_mapping.numel() == 0:
+        return
+    if triton is not None and k_idx_raw.is_cuda and int(k_idx_raw.shape[-1]) == 128 and int(k_idx_raw.shape[1]) == 2:
+        update_v3_subblock4_cache_from_slot_mapping(
+            k_idx_raw=k_idx_raw,
+            slot_mapping=slot_mapping,
+            k_norm_weight=k_norm_weight,
+            idx_partial_sum=idx_partial_sum,
+            idx_k_sub4=idx_k_sub4,
+            num_actual_tokens=int(k_idx_raw.shape[0]),
+            norm_eps=norm_eps,
+        )
         return
     bsz = int(k_idx_raw.shape[0])
     slots = slot_mapping.reshape(-1)[:bsz]
@@ -2118,7 +2605,7 @@ def run_triton_score_prefill_tiles_p16_quant(
         IS_PAGED=is_paged,
         SM_SCALE=float(dim**-0.5),
         num_warps=4,
-        num_stages=2,
+        num_stages=3 if cache_mode_id == 3 else 2,
     )
     if sub_ratio == 1:
         return tile_scores16.view(bsz, h_kv, num_tiles, num_pages), qt_start
@@ -2168,7 +2655,8 @@ def run_triton_decode_score_4bit(
         idx_k_sub4, idx_k_sub4.data, dummy_s, is_paged=is_paged
     )
     cache_mode_id = _CACHE_MODE_TO_ID[normalize_summary_kv_mode(idx_k_sub4.mode)]
-    n_tiles = triton.cdiv(max_pages, 16)
+    tiles_per_cta = 4 if max_pages >= 256 else 1
+    n_tiles = triton.cdiv(max_pages, 16 * tiles_per_cta)
 
     _triton_nope_decode_score_kernel[(bsz, 2, n_tiles)](
         q_idx,
@@ -2201,9 +2689,10 @@ def run_triton_decode_score_4bit(
         CACHE_MODE=cache_mode_id,
         IS_PAGED=is_paged,
         WRITE_ANCHORS=write_anchors,
+        TILES_PER_CTA=tiles_per_cta,
         IDX_SM_SCALE=float(dim**-0.5),
         num_warps=4,
-        num_stages=1,
+        num_stages=2 if tiles_per_cta > 1 else 1,
     )
     return out_scores
 
@@ -2576,7 +3065,8 @@ def run_triton_cudagraph_sparse_decode_v3(
     # 2. Fused in-register 4-bit/FP8/BF16 decode page scoring (exits immediately if dense or out-of-range!):
     has_hw = head_w is not None
     hw_arg = head_w if head_w is not None else q_idx[..., 0]
-    n_score_tiles = triton.cdiv(max_bt_pages, 16)
+    tiles_per_cta = 4 if max_bt_pages >= 256 else 1
+    n_score_tiles = triton.cdiv(max_bt_pages, 16 * tiles_per_cta)
     _triton_nope_decode_score_kernel[(bsz, 2, n_score_tiles)](
         q_idx,
         q_idx.stride(0),
@@ -2608,9 +3098,10 @@ def run_triton_cudagraph_sparse_decode_v3(
         CACHE_MODE=cache_mode_id,
         IS_PAGED=is_paged,
         WRITE_ANCHORS=False,
+        TILES_PER_CTA=tiles_per_cta,
         IDX_SM_SCALE=float(int(q_idx.shape[-1]) ** -0.5),
         num_warps=4,
-        num_stages=1,
+        num_stages=2 if tiles_per_cta > 1 else 1,
     )
 
     # 3. Active-range bit-exact 32-bit IEEE-754 radix top-k + `sel_blk64_cnt` (exits immediately if dense!):
