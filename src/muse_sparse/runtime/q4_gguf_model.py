@@ -66,6 +66,7 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 from ..attention.nope_indexer import (
     HNSARv3Core,
     HNSARv3GlobalAttention,
+    HNSARv3KVSession,
     load_hnsar_v3_checkpoint,
 )
 from ..kv_cache.summary_quantization import (
@@ -555,67 +556,118 @@ if triton is not None:
         n_rows,
         n_sb,
         k_cols,
-        BLOCK_N: tl.constexpr,
+        BLOCK_SB: tl.constexpr,
     ):
-        """Fused register-dequantizing GGML_TYPE_Q4_K GEMV for decode M <= 8."""
-        pid_n = tl.program_id(0)
+        """High-bandwidth coalesced single-row GGML_TYPE_Q4_K GEMV for decode M <= 8.
+
+        Loads 3x uint32 packed scale words (unpacked over 4 sub-block pairs in registers),
+        full 128-byte coalesced ``qs`` super-blocks, and contiguous 256-element ``x`` tiles
+        across ``BLOCK_SB`` super-blocks per step (`~1,240–1,280 GB/s` on RTX 5090 GDDR7).
+        """
+        n_id = tl.program_id(0)
         pid_m = tl.program_id(1)
-        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        n_mask = n_offs < n_rows
-        j32 = tl.arange(0, 32)
-        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        if n_id >= n_rows:
+            return
+
         x_row = x_ptr + pid_m * k_cols
+        sb_local = tl.arange(0, BLOCK_SB)
+        j128 = tl.arange(0, 128)
+        j256 = tl.arange(0, 256)
+        c4 = tl.arange(0, 4)
+        sc_u32_ptr = scales_ptr.to(tl.pointer_type(tl.uint32))
 
-        for sb in range(0, n_sb):
-            sb_idx = n_offs * n_sb + sb
-            d_val = tl.load(d_ptr + sb_idx, mask=n_mask, other=0.0).to(tl.float32)
-            dm_val = tl.load(dmin_ptr + sb_idx, mask=n_mask, other=0.0).to(tl.float32)
-            sc_base = sb_idx * 12
-            qs_base = sb_idx * 128
-            x_sb = x_row + sb * 256
+        acc = 0.0
+        for sb0 in range(0, n_sb, BLOCK_SB):
+            sb_offs = sb0 + sb_local
+            sb_mask = sb_offs < n_sb
+            sb_idx = n_id * n_sb + sb_offs
 
-            for c in tl.static_range(4):
-                if c < 2:
-                    s_e = tl.load(scales_ptr + sc_base + (2 * c), mask=n_mask, other=0)
-                    m_e = tl.load(scales_ptr + sc_base + (2 * c + 4), mask=n_mask, other=0)
-                    s_o = tl.load(scales_ptr + sc_base + (2 * c + 1), mask=n_mask, other=0)
-                    m_o = tl.load(scales_ptr + sc_base + (2 * c + 5), mask=n_mask, other=0)
-                    sc_e = (s_e & 63).to(tl.float32)
-                    mn_e = (m_e & 63).to(tl.float32)
-                    sc_o = (s_o & 63).to(tl.float32)
-                    mn_o = (m_o & 63).to(tl.float32)
-                else:
-                    b_e = tl.load(scales_ptr + sc_base + (2 * c + 4), mask=n_mask, other=0)
-                    hi_se = tl.load(scales_ptr + sc_base + (2 * c - 4), mask=n_mask, other=0)
-                    hi_me = tl.load(scales_ptr + sc_base + (2 * c), mask=n_mask, other=0)
-                    b_o = tl.load(scales_ptr + sc_base + (2 * c + 5), mask=n_mask, other=0)
-                    hi_so = tl.load(scales_ptr + sc_base + (2 * c - 3), mask=n_mask, other=0)
-                    hi_mo = tl.load(scales_ptr + sc_base + (2 * c + 1), mask=n_mask, other=0)
-                    sc_e = ((b_e & 0x0F) | ((hi_se >> 6) << 4)).to(tl.float32)
-                    mn_e = ((b_e >> 4) | ((hi_me >> 6) << 4)).to(tl.float32)
-                    sc_o = ((b_o & 0x0F) | ((hi_so >> 6) << 4)).to(tl.float32)
-                    mn_o = ((b_o >> 4) | ((hi_mo >> 6) << 4)).to(tl.float32)
+            d_val = tl.load(d_ptr + sb_idx, mask=sb_mask, other=0.0).to(tl.float32)
+            dm_val = tl.load(dmin_ptr + sb_idx, mask=sb_mask, other=0.0).to(tl.float32)
 
-                de = d_val * sc_e
-                me = dm_val * mn_e
-                do = d_val * sc_o
-                mo = dm_val * mn_o
+            w0 = tl.load(sc_u32_ptr + sb_idx * 3 + 0, mask=sb_mask, other=0)[:, None]
+            w1 = tl.load(sc_u32_ptr + sb_idx * 3 + 1, mask=sb_mask, other=0)[:, None]
+            w2 = tl.load(sc_u32_ptr + sb_idx * 3 + 2, mask=sb_mask, other=0)[:, None]
 
-                x_e = tl.load(x_sb + (2 * c) * 32 + j32).to(tl.float32)
-                x_o = tl.load(x_sb + (2 * c + 1) * 32 + j32).to(tl.float32)
-                sum_xe = tl.sum(x_e, axis=0)
-                sum_xo = tl.sum(x_o, axis=0)
+            c0 = c4[None, :] == 0
+            c1 = c4[None, :] == 1
+            c2 = c4[None, :] == 2
 
-                packed = tl.load(
-                    qs_ptr + qs_base[:, None] + c * 32 + j32[None, :],
-                    mask=n_mask[:, None],
-                    other=0,
-                )
-                dot_e = tl.sum((packed & 0x0F).to(tl.float32) * x_e[None, :], axis=1)
-                dot_o = tl.sum((packed >> 4).to(tl.float32) * x_o[None, :], axis=1)
-                acc += dot_e * de - me * sum_xe + dot_o * do - mo * sum_xo
+            sc_e = tl.where(
+                c0,
+                w0 & 63,
+                tl.where(
+                    c1,
+                    (w0 >> 16) & 63,
+                    tl.where(
+                        c2,
+                        (w2 & 15) | (((w0 >> 6) & 3) << 4),
+                        ((w2 >> 16) & 15) | (((w0 >> 22) & 3) << 4),
+                    ),
+                ),
+            ).to(tl.float32) * d_val[:, None]
+            sc_o = tl.where(
+                c0,
+                (w0 >> 8) & 63,
+                tl.where(
+                    c1,
+                    (w0 >> 24) & 63,
+                    tl.where(
+                        c2,
+                        ((w2 >> 8) & 15) | (((w0 >> 14) & 3) << 4),
+                        ((w2 >> 24) & 15) | (((w0 >> 30) & 3) << 4),
+                    ),
+                ),
+            ).to(tl.float32) * d_val[:, None]
+            mn_e = tl.where(
+                c0,
+                w1 & 63,
+                tl.where(
+                    c1,
+                    (w1 >> 16) & 63,
+                    tl.where(
+                        c2,
+                        ((w2 >> 4) & 15) | (((w1 >> 6) & 3) << 4),
+                        ((w2 >> 20) & 15) | (((w1 >> 22) & 3) << 4),
+                    ),
+                ),
+            ).to(tl.float32) * dm_val[:, None]
+            mn_o = tl.where(
+                c0,
+                (w1 >> 8) & 63,
+                tl.where(
+                    c1,
+                    (w1 >> 24) & 63,
+                    tl.where(
+                        c2,
+                        ((w2 >> 12) & 15) | (((w1 >> 14) & 3) << 4),
+                        ((w2 >> 28) & 15) | (((w1 >> 30) & 3) << 4),
+                    ),
+                ),
+            ).to(tl.float32) * dm_val[:, None]
 
-        tl.store(y_ptr + pid_m * n_rows + n_offs, acc.to(tl.bfloat16), mask=n_mask)
+            packed = tl.load(
+                qs_ptr + sb_idx[:, None] * 128 + j128[None, :],
+                mask=sb_mask[:, None],
+                other=0,
+            )
+            packed_3d = tl.reshape(packed, (BLOCK_SB, 4, 32))
+
+            x_all = tl.load(
+                x_row + sb_offs[:, None] * 256 + j256[None, :],
+                mask=sb_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            x_42 = tl.reshape(x_all, (BLOCK_SB, 4, 2, 32))
+            x_e, x_o = tl.split(x_42.trans(0, 1, 3, 2))
+
+            dot_e = tl.sum((packed_3d & 0x0F).to(tl.float32) * x_e, axis=2)
+            dot_o = tl.sum((packed_3d >> 4).to(tl.float32) * x_o, axis=2)
+            sum_xe = tl.sum(x_e, axis=2)
+            sum_xo = tl.sum(x_o, axis=2)
+            acc += tl.sum(dot_e * sc_e - mn_e * sum_xe + dot_o * sc_o - mn_o * sum_xo)
+
+        tl.store(y_ptr + pid_m * n_rows + n_id, acc.to(tl.bfloat16))
 
     @triton.jit
     def _triton_dequant_q6_k_kernel(
@@ -678,54 +730,53 @@ if triton is not None:
         n_rows,
         n_sb,
         k_cols,
-        BLOCK_N: tl.constexpr,
+        BLOCK_SB: tl.constexpr,
     ):
-        """Fused register-dequantizing GGML_TYPE_Q6_K GEMV for decode M <= 8."""
-        pid_n = tl.program_id(0)
+        """High-bandwidth coalesced single-row GGML_TYPE_Q6_K GEMV (`~1,550–1,586 GB/s` on RTX 5090)."""
+        n_id = tl.program_id(0)
         pid_m = tl.program_id(1)
-        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        n_mask = n_offs < n_rows
+        if n_id >= n_rows:
+            return
+
+        x_row = x_ptr + pid_m * k_cols
+        sb_local = tl.arange(0, BLOCK_SB)
         j64 = tl.arange(0, 64)
         s_idx_in_q = j64 >> 4
-        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        x_row = x_ptr + pid_m * k_cols
+        acc = 0.0
 
-        for sb in range(0, n_sb):
-            sb_idx = n_offs * n_sb + sb
-            d_val = tl.load(d_ptr + sb_idx, mask=n_mask, other=0.0).to(tl.float32)
+        for sb0 in range(0, n_sb, BLOCK_SB):
+            sb_offs = sb0 + sb_local
+            sb_mask = sb_offs < n_sb
+            sb_idx = n_id * n_sb + sb_offs
+
+            d_val = tl.load(d_ptr + sb_idx, mask=sb_mask, other=0.0).to(tl.float32)
             sc_base = sb_idx * 16
             ql_base = sb_idx * 128
             qh_base = sb_idx * 64
-            x_sb = x_row + sb * 256
 
-            qh = tl.load(qh_ptr + qh_base[:, None] + j64[None, :], mask=n_mask[:, None], other=0)
-            ql0 = tl.load(ql_ptr + ql_base[:, None] + j64[None, :], mask=n_mask[:, None], other=0)
-            ql1 = tl.load(ql_ptr + ql_base[:, None] + 64 + j64[None, :], mask=n_mask[:, None], other=0)
+            qh = tl.load(qh_ptr + qh_base[:, None] + j64[None, :], mask=sb_mask[:, None], other=0)
+            ql0 = tl.load(ql_ptr + ql_base[:, None] + j64[None, :], mask=sb_mask[:, None], other=0)
+            ql1 = tl.load(ql_ptr + ql_base[:, None] + 64 + j64[None, :], mask=sb_mask[:, None], other=0)
 
-            x0 = tl.load(x_sb + j64).to(tl.float32)
-            x1 = tl.load(x_sb + 64 + j64).to(tl.float32)
-            x2 = tl.load(x_sb + 128 + j64).to(tl.float32)
-            x3 = tl.load(x_sb + 192 + j64).to(tl.float32)
+            x0 = tl.load(x_row + sb_offs[:, None] * 256 + j64[None, :], mask=sb_mask[:, None], other=0.0).to(tl.float32)
+            x1 = tl.load(x_row + sb_offs[:, None] * 256 + 64 + j64[None, :], mask=sb_mask[:, None], other=0.0).to(tl.float32)
+            x2 = tl.load(x_row + sb_offs[:, None] * 256 + 128 + j64[None, :], mask=sb_mask[:, None], other=0.0).to(tl.float32)
+            x3 = tl.load(x_row + sb_offs[:, None] * 256 + 192 + j64[None, :], mask=sb_mask[:, None], other=0.0).to(tl.float32)
 
-            sc0 = tl.load(scales_ptr + sc_base[:, None] + s_idx_in_q[None, :], mask=n_mask[:, None], other=0).to(tl.float32)
-            sc1 = tl.load(scales_ptr + sc_base[:, None] + 4 + s_idx_in_q[None, :], mask=n_mask[:, None], other=0).to(tl.float32)
-            sc2 = tl.load(scales_ptr + sc_base[:, None] + 8 + s_idx_in_q[None, :], mask=n_mask[:, None], other=0).to(tl.float32)
-            sc3 = tl.load(scales_ptr + sc_base[:, None] + 12 + s_idx_in_q[None, :], mask=n_mask[:, None], other=0).to(tl.float32)
+            sc0 = tl.load(scales_ptr + sc_base[:, None] + s_idx_in_q[None, :], mask=sb_mask[:, None], other=0).to(tl.float32)
+            sc1 = tl.load(scales_ptr + sc_base[:, None] + 4 + s_idx_in_q[None, :], mask=sb_mask[:, None], other=0).to(tl.float32)
+            sc2 = tl.load(scales_ptr + sc_base[:, None] + 8 + s_idx_in_q[None, :], mask=sb_mask[:, None], other=0).to(tl.float32)
+            sc3 = tl.load(scales_ptr + sc_base[:, None] + 12 + s_idx_in_q[None, :], mask=sb_mask[:, None], other=0).to(tl.float32)
 
             v0 = (((ql0 & 0x0F) | ((qh & 0x03) << 4)).to(tl.float32) - 32.0) * sc0
             v1 = (((ql1 & 0x0F) | (((qh >> 2) & 0x03) << 4)).to(tl.float32) - 32.0) * sc1
             v2 = (((ql0 >> 4) | (((qh >> 4) & 0x03) << 4)).to(tl.float32) - 32.0) * sc2
             v3 = (((ql1 >> 4) | (((qh >> 6) & 0x03) << 4)).to(tl.float32) - 32.0) * sc3
 
-            dot_sb = (
-                tl.sum(v0 * x0[None, :], axis=1)
-                + tl.sum(v1 * x1[None, :], axis=1)
-                + tl.sum(v2 * x2[None, :], axis=1)
-                + tl.sum(v3 * x3[None, :], axis=1)
-            )
-            acc += dot_sb * d_val
+            dot_sb = tl.sum(v0 * x0 + v1 * x1 + v2 * x2 + v3 * x3, axis=1)
+            acc += tl.sum(dot_sb * d_val)
 
-        tl.store(y_ptr + pid_m * n_rows + n_offs, acc.to(tl.bfloat16), mask=n_mask)
+        tl.store(y_ptr + pid_m * n_rows + n_id, acc.to(tl.bfloat16))
 
 
 # ==============================================================================
@@ -875,9 +926,9 @@ class FrozenGGUFQ4Linear(nn.Module):
         m_rows = int(x_2d.shape[0])
         dev = x_2d.device
         y = torch.empty((m_rows, self.out_features), dtype=torch.bfloat16, device=dev)
-        block_n = 16
-        grid = (triton.cdiv(self.out_features, block_n), m_rows)
         if self.ggml_type == "q4_0":
+            block_n = 16
+            grid = (triton.cdiv(self.out_features, block_n), m_rows)
             n_blocks = self.in_features // Q4_0_BLOCK_SIZE
             _triton_gemv_q4_0_kernel[grid](
                 x_2d,
@@ -892,7 +943,8 @@ class FrozenGGUFQ4Linear(nn.Module):
             )
         elif self.ggml_type == "q4_k":
             n_sb = self.in_features // GGML_QK_K
-            _triton_gemv_q4_k_kernel[grid](
+            block_sb = 8 if n_sb >= 8 else (4 if n_sb >= 4 else 2)
+            _triton_gemv_q4_k_kernel[(self.out_features, m_rows)](
                 x_2d,
                 self.d,
                 self.dmin,
@@ -902,12 +954,18 @@ class FrozenGGUFQ4Linear(nn.Module):
                 self.out_features,
                 n_sb,
                 self.in_features,
-                BLOCK_N=block_n,
+                BLOCK_SB=block_sb,
                 num_warps=4,
+                num_stages=2,
             )
         else:
             n_sb = self.in_features // GGML_QK_K
-            _triton_gemv_q6_k_kernel[grid](
+            if self.out_features >= 100000:
+                block_sb, n_warps = (2, 2)
+            else:
+                block_sb = 8 if n_sb >= 8 else (4 if n_sb >= 4 else 2)
+                n_warps = 4
+            _triton_gemv_q6_k_kernel[(self.out_features, m_rows)](
                 x_2d,
                 self.d,
                 self.scales,
@@ -917,8 +975,9 @@ class FrozenGGUFQ4Linear(nn.Module):
                 self.out_features,
                 n_sb,
                 self.in_features,
-                BLOCK_N=block_n,
-                num_warps=4,
+                BLOCK_SB=block_sb,
+                num_warps=n_warps,
+                num_stages=2,
             )
         return y
 
@@ -1606,6 +1665,598 @@ def release_phase3_indexer_caches(model: Any) -> None:
             attn.release_dynamic_cache_session()
         if hasattr(attn, "hnsar") and hasattr(attn.hnsar, "release_workspaces"):
             attn.hnsar.release_workspaces()
+
+
+# ==============================================================================
+# 7. Zero-Copy Static-KV + 52-Layer CUDAGraph End-to-End Runner (`1k -> 256k+`)
+# ==============================================================================
+
+
+class GGUFQ4StaticCUDAGraphRunner:
+    """Zero-copy pre-allocated Static-KV + single 52-layer ``torch.cuda.CUDAGraph`` runner.
+
+    Eliminates both HuggingFace ``DynamicCache`` ``torch.cat`` reallocations during long
+    prefill (`1k -> 256k`) and Python per-layer dispatch overhead during decode:
+      * 39 Local ``SWA-2048`` layers: fixed ``[1, 2048, 2, 128]`` BF16 ring buffer (`78 MiB`
+        total across all 39 layers regardless of context length!) + ``flash_attn_with_kvcache``
+        (permutation-invariant single-token decode over pre-rotated RoPE keys).
+      * 13 Global NoPE layers: pre-allocated ``[1, max_seq_len, 2, 128]`` BF16 main KV
+        (`3.25 GiB` at `256k`), executing ``flash_attn_with_kvcache`` under ``full_attention``
+        and static-shape 5-kernel ``run_triton_cudagraph_sparse_decode_v3(..., is_paged=False)``
+        (``q4_0`` 4-bit Index Cache, ``BG ON`` & ``BG OFF``) under ``nope_indexer``.
+      * All 52 decoder layers + ``embed_tokens`` + ``lm_head`` + ``argmax`` + position updates
+        captured into ONE reusable ``torch.cuda.CUDAGraph`` per mode (`0` CPU-GPU syncs).
+    """
+
+    def __init__(
+        self,
+        model: MuseGlimmerGGUFQ4CausalLM,
+        *,
+        max_seq_len: int = 262208,
+        index_cache_mode: str = "q4_0",
+    ) -> None:
+        if model.device.type != "cuda":
+            raise RuntimeError("GGUFQ4StaticCUDAGraphRunner requires a CUDA model.")
+        from flash_attn import flash_attn_func, flash_attn_with_kvcache
+        from ..serving.triton_nope_decode import (
+            get_or_create_decode_scratch,
+            run_triton_cudagraph_sparse_decode_v3,
+        )
+
+        self._flash_attn_func = flash_attn_func
+        self._flash_attn_with_kvcache = flash_attn_with_kvcache
+        self._get_or_create_decode_scratch = get_or_create_decode_scratch
+        self._run_triton_sparse_decode = run_triton_cudagraph_sparse_decode_v3
+
+        self.model = model
+        self.device = model.device
+        self.config = model.config
+        self.num_layers = int(self.config.num_hidden_layers)
+        self.num_q_heads = int(self.config.num_attention_heads)
+        self.num_kv_heads = int(self.config.num_key_value_heads)
+        self.head_dim = int(getattr(self.config, "head_dim", 128))
+        self.sliding_window = int(getattr(self.config, "sliding_window", 2048))
+        if (self.sliding_window & (self.sliding_window - 1)) != 0:
+            raise ValueError(f"sliding_window must be a power of 2, got {self.sliding_window}")
+        self.swa_mask = self.sliding_window - 1
+
+        # Align max_seq_len up to a multiple of 64 (exact alignment for P=16 and cmp64):
+        self.max_seq_len = ((int(max_seq_len) + 63) // 64) * 64
+        self.max_pages = self.max_seq_len // 16
+        self.index_cache_mode = normalize_summary_kv_mode(index_cache_mode)
+
+        self.is_global_layer: list[bool] = [
+            lt == "full_attention" for lt in self.config.layer_types
+        ]
+        self.global_layer_indices: tuple[int, ...] = tuple(
+            i for i, is_g in enumerate(self.is_global_layer) if is_g
+        )
+        self.swa_layer_indices: tuple[int, ...] = tuple(
+            i for i, is_g in enumerate(self.is_global_layer) if not is_g
+        )
+
+        # Precompute full RoPE cos/sin table ONCE for zero-sync GPU lookup (`[max_seq+64, 128]`):
+        with torch.no_grad():
+            pos_all = torch.arange(
+                self.max_seq_len + 64, device=self.device, dtype=torch.long
+            ).unsqueeze(0)
+            dummy_x = torch.empty((1, 1, self.head_dim), device=self.device, dtype=torch.bfloat16)
+            cos_full, sin_full = self.model.text_model.rotary_emb(dummy_x, pos_all)
+            self.cos_table = cos_full.squeeze(0).contiguous()  # [max_seq+64, head_dim] BF16
+            self.sin_table = sin_full.squeeze(0).contiguous()
+
+        # Pre-allocate static 39-layer SWA-2048 ring KV buffers (`78 MiB` total fixed!):
+        self.swa_k: dict[int, torch.Tensor] = {}
+        self.swa_v: dict[int, torch.Tensor] = {}
+        for l_idx in self.swa_layer_indices:
+            self.swa_k[l_idx] = torch.zeros(
+                (1, self.sliding_window, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            self.swa_v[l_idx] = torch.zeros(
+                (1, self.sliding_window, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+
+        # Pre-allocate static 13-layer Global NoPE contiguous BF16 KV buffers (`3.25 GiB` @ 256k):
+        self.glob_k: dict[int, torch.Tensor] = {}
+        self.glob_v: dict[int, torch.Tensor] = {}
+        for l_idx in self.global_layer_indices:
+            self.glob_k[l_idx] = torch.zeros(
+                (1, self.max_seq_len, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            self.glob_v[l_idx] = torch.zeros(
+                (1, self.max_seq_len, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+
+        # Static single-token GPU state tensors for CUDAGraph replay:
+        self.token_id_gpu = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+        self.pos_i32_gpu = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        self.pos_i64_gpu = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self.seq_len_gpu = torch.ones((1,), dtype=torch.int32, device=self.device)
+        self.swa_slot_gpu = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self.swa_len_gpu = torch.ones((1,), dtype=torch.int32, device=self.device)
+        self.sparse_u_buf = torch.empty(
+            (1, self.num_q_heads, self.head_dim), dtype=torch.bfloat16, device=self.device
+        )
+        self.last_logits_gpu = torch.empty(
+            (1, 1, int(self.config.vocab_size)), dtype=torch.bfloat16, device=self.device
+        )
+
+        # Mode / sparse runtime state:
+        self.sparse_mode: bool = False
+        self.budget_cap: int = 4096
+        self.enable_cmp: bool = True
+        self.installed_global: dict[int, HNSARv3GlobalAttention] = {}
+        self.kv_sessions: dict[int, HNSARv3KVSession] = {}
+        self.idx_partial_sums: dict[int, torch.Tensor] = {}
+        self.cmp_packs: dict[int, dict[str, Any] | None] = {}
+        self._decode_scratch: Any = None
+        self._graph: torch.cuda.CUDAGraph | None = None
+        self._graph_stream = torch.cuda.Stream(device=self.device)
+
+    def _release_graph_and_sessions(self) -> None:
+        self._graph = None
+        self._decode_scratch = None
+        self.kv_sessions.clear()
+        self.idx_partial_sums.clear()
+        self.cmp_packs.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def release(self) -> None:
+        """Release all static KV buffers, sparse sessions, and captured CUDAGraphs cleanly."""
+        self._release_graph_and_sessions()
+        self.swa_k.clear()
+        self.swa_v.clear()
+        self.glob_k.clear()
+        self.glob_v.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    @torch.no_grad()
+    def configure_mode(
+        self,
+        *,
+        sparse_mode: bool,
+        installed_global: Mapping[int, HNSARv3GlobalAttention] | None = None,
+        budget_cap: int = 4096,
+        enable_cmp: bool = True,
+    ) -> None:
+        """Configure dense ``full_attention`` vs ``nope_indexer`` (`4k/1k`, `BG ON/OFF`) & allocate sessions."""
+        self._release_graph_and_sessions()
+        self.sparse_mode = bool(sparse_mode)
+        self.budget_cap = int(budget_cap)
+        self.enable_cmp = bool(enable_cmp)
+        self.installed_global = dict(installed_global) if installed_global is not None else {}
+
+        if self.sparse_mode:
+            if not self.installed_global:
+                raise RuntimeError("sparse_mode=True requires installed_global NoPE-Indexer modules.")
+            set_phase3_indexer_runtime_params(
+                self.installed_global,
+                budget_cap=self.budget_cap,
+                enable_cmp=self.enable_cmp,
+                summary_kv_mode=self.index_cache_mode,
+            )
+            k_topk_max = max(1, min((self.budget_cap + 15) // 16, self.max_pages))
+            self._decode_scratch = self._get_or_create_decode_scratch(
+                self.device, 1, self.max_pages, k_topk_max, self.enable_cmp
+            )
+            for l_idx in self.global_layer_indices:
+                mod = self.installed_global[l_idx]
+                core = mod.hnsar_v3
+                self.kv_sessions[l_idx] = HNSARv3KVSession(
+                    batch_size=1,
+                    max_seq_len=self.max_seq_len,
+                    kv_mode=core.config.kv_mode,
+                    summary_kv_mode=self.index_cache_mode,
+                    enable_cmp=self.enable_cmp,
+                    store_kv=False,
+                    num_qo_heads=self.num_q_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    indexer_head_dim=core.config.indexer_head_dim,
+                    subblock_size=core.config.subblock_size,
+                    base_cmp_block_size=core.config.base_cmp_block_size,
+                    device=self.device,
+                )
+                self.idx_partial_sums[l_idx] = torch.zeros(
+                    (1, self.num_kv_heads, core.config.indexer_head_dim),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self.cmp_packs[l_idx] = core._get_cmp_pack(self.device) if self.enable_cmp else None
+
+    @staticmethod
+    def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+        half = x.shape[-1] // 2
+        return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+    @torch.no_grad()
+    def _reset_sessions(self) -> None:
+        for sess in self.kv_sessions.values():
+            sess.reset()
+        for psum in self.idx_partial_sums.values():
+            psum.zero_()
+
+    @torch.no_grad()
+    def prefill_chunks(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        chunk_size: int = 8192,
+    ) -> tuple[int, int]:
+        """Zero-copy static-KV chunked prefill up to ``max_seq_len`` returning ``(first_next_tok, seq_len)``."""
+        if input_ids.ndim == 1:
+            input_ids = input_ids.unsqueeze(0)
+        seq_len = int(input_ids.shape[1])
+        if seq_len <= 0 or seq_len >= self.max_seq_len:
+            raise ValueError(
+                f"Prompt length {seq_len} must be in [1, {self.max_seq_len - 1}]"
+            )
+        self._reset_sessions()
+
+        csize = max(1, int(chunk_size))
+        w_keep = self.sliding_window - 1
+        last_hidden: torch.Tensor | None = None
+
+        for q0 in range(0, seq_len, csize):
+            q1 = min(q0 + csize, seq_len)
+            clen = q1 - q0
+            chunk_ids = input_ids[:, q0:q1]
+            h = self.model.text_model.embed_tokens(chunk_ids)
+            cos_c = self.cos_table[q0:q1].view(1, clen, 1, self.head_dim)
+            sin_c = self.sin_table[q0:q1].view(1, clen, 1, self.head_dim)
+
+            # Precompute SWA tail/write indices once per chunk:
+            if q0 > 0:
+                keep = min(q0, w_keep)
+                tail_slots = (
+                    torch.arange(q0 - keep, q0, device=self.device, dtype=torch.long)
+                    & self.swa_mask
+                )
+            else:
+                tail_slots = None
+            write_n = min(clen, self.sliding_window)
+            write_src_start = clen - write_n
+            write_slots = (
+                torch.arange(q1 - write_n, q1, device=self.device, dtype=torch.long)
+                & self.swa_mask
+            )
+
+            for l_idx in range(self.num_layers):
+                layer = self.model.text_model.layers[l_idx]
+                residual = h
+                h_norm = layer.input_layernorm(h)
+
+                if not self.is_global_layer[l_idx]:
+                    attn = layer.self_attn
+                    q = attn.q_proj(h_norm).view(1, clen, self.num_q_heads, self.head_dim)
+                    k = attn.k_proj(h_norm).view(1, clen, self.num_kv_heads, self.head_dim)
+                    v = attn.v_proj(h_norm).view(1, clen, self.num_kv_heads, self.head_dim)
+                    q = attn.qk_norm(q) * float(attn.qk_scale_factor)
+                    k = attn.qk_norm(k)
+                    q = q * cos_c + self._rotate_half(q) * sin_c
+                    k = k * cos_c + self._rotate_half(k) * sin_c
+
+                    if tail_slots is not None:
+                        k_cat = torch.cat(
+                            [self.swa_k[l_idx].index_select(1, tail_slots), k], dim=1
+                        )
+                        v_cat = torch.cat(
+                            [self.swa_v[l_idx].index_select(1, tail_slots), v], dim=1
+                        )
+                    else:
+                        k_cat = k
+                        v_cat = v
+
+                    u = self._flash_attn_func(
+                        q,
+                        k_cat,
+                        v_cat,
+                        causal=True,
+                        window_size=(w_keep, 0),
+                        softmax_scale=float(attn.scaling),
+                    )
+                    self.swa_k[l_idx].index_copy_(1, write_slots, k[:, write_src_start:])
+                    self.swa_v[l_idx].index_copy_(1, write_slots, v[:, write_src_start:])
+
+                    u_flat = u.reshape(1, clen, -1) * torch.sigmoid(attn.gate_proj(h_norm))
+                    attn_out = attn.o_proj(u_flat)
+                else:
+                    if self.sparse_mode:
+                        mod = self.installed_global[l_idx]
+                        base_attn = mod.base_attn
+                        core = mod.hnsar_v3
+                        q = base_attn.q_proj(h_norm).view(1, clen, self.num_q_heads, self.head_dim)
+                        k = base_attn.k_proj(h_norm).view(1, clen, self.num_kv_heads, self.head_dim)
+                        v = base_attn.v_proj(h_norm).view(1, clen, self.num_kv_heads, self.head_dim)
+                        scale_f = float(
+                            getattr(base_attn, "qk_scale_factor", core.config.qk_scale_factor)
+                        )
+                        q = base_attn.qk_norm(q) * scale_f
+                        k = base_attn.qk_norm(k)
+
+                        # Direct zero-copy write into pre-allocated static Global KV buffer:
+                        self.glob_k[l_idx][:, q0:q1].copy_(k)
+                        self.glob_v[l_idx][:, q0:q1].copy_(v)
+
+                        gate_flat = torch.sigmoid(base_attn.gate_proj(h_norm))
+                        gate_bhsd = gate_flat.view(
+                            1, clen, self.num_q_heads, self.head_dim
+                        ).transpose(1, 2)
+
+                        sess = self.kv_sessions[l_idx]
+                        sess.append(
+                            h_norm,
+                            k.transpose(1, 2),
+                            v.transpose(1, 2),
+                            core,
+                        )
+                        res = core.forward_prefill(
+                            hidden_states_q=h_norm,
+                            hidden_states_k=h_norm,
+                            q_tilde_bhsd=q.transpose(1, 2),
+                            k_tilde_bhsd=self.glob_k[l_idx][:, :q1].transpose(1, 2),
+                            v_bhsd=self.glob_v[l_idx][:, :q1].transpose(1, 2),
+                            gate_bhsd=gate_bhsd,
+                            budget_cap=self.budget_cap,
+                            enable_cmp=self.enable_cmp,
+                            summary_kv_mode=self.index_cache_mode,
+                            kv_session=sess,
+                            q_offset=q0,
+                            session_already_updated=True,
+                        )
+                        u_flat = res.u_fused.transpose(1, 2).reshape(1, clen, -1).contiguous()
+                        attn_out = base_attn.o_proj(u_flat * gate_flat)
+                    else:
+                        attn = getattr(layer.self_attn, "base_attn", layer.self_attn)
+                        q = attn.q_proj(h_norm).view(1, clen, self.num_q_heads, self.head_dim)
+                        k = attn.k_proj(h_norm).view(1, clen, self.num_kv_heads, self.head_dim)
+                        v = attn.v_proj(h_norm).view(1, clen, self.num_kv_heads, self.head_dim)
+                        q = attn.qk_norm(q) * float(attn.qk_scale_factor)
+                        k = attn.qk_norm(k)
+
+                        # Direct zero-copy write into pre-allocated static Global KV buffer:
+                        self.glob_k[l_idx][:, q0:q1].copy_(k)
+                        self.glob_v[l_idx][:, q0:q1].copy_(v)
+
+                        u = self._flash_attn_func(
+                            q,
+                            self.glob_k[l_idx][:, :q1],
+                            self.glob_v[l_idx][:, :q1],
+                            causal=True,
+                            softmax_scale=float(attn.scaling),
+                        )
+                        u_flat = u.reshape(1, clen, -1) * torch.sigmoid(attn.gate_proj(h_norm))
+                        attn_out = attn.o_proj(u_flat)
+
+                h = residual + layer.post_attention_layernorm(attn_out)
+                res2 = h
+                h_mlp = layer.pre_feedforward_layernorm(h)
+                h = res2 + layer.post_feedforward_layernorm(layer.mlp(h_mlp))
+
+            if q1 == seq_len:
+                last_hidden = self.model.text_model.norm(h[:, -1:, :])
+
+        assert last_hidden is not None
+        logits = self.model.forward_logits_from_hidden(last_hidden, logits_to_keep=1)
+        first_tok = int(logits[:, -1, :].argmax(dim=-1).item())
+        return first_tok, seq_len
+
+    @torch.no_grad()
+    def _decode_one_token_static(self) -> None:
+        """Single-token 52-layer forward + lm_head + argmax + state increment (100% CUDAGraph-safe)."""
+        h = self.model.text_model.embed_tokens(self.token_id_gpu)  # [1, 1, hidden]
+        cos_t = self.cos_table.index_select(0, self.pos_i64_gpu).view(1, 1, 1, self.head_dim)
+        sin_t = self.sin_table.index_select(0, self.pos_i64_gpu).view(1, 1, 1, self.head_dim)
+
+        for l_idx in range(self.num_layers):
+            layer = self.model.text_model.layers[l_idx]
+            residual = h
+            h_norm = layer.input_layernorm(h)
+
+            if not self.is_global_layer[l_idx]:
+                attn = layer.self_attn
+                q = attn.q_proj(h_norm).view(1, 1, self.num_q_heads, self.head_dim)
+                k = attn.k_proj(h_norm).view(1, 1, self.num_kv_heads, self.head_dim)
+                v = attn.v_proj(h_norm).view(1, 1, self.num_kv_heads, self.head_dim)
+                q = attn.qk_norm(q) * float(attn.qk_scale_factor)
+                k = attn.qk_norm(k)
+                q = q * cos_t + self._rotate_half(q) * sin_t
+                k = k * cos_t + self._rotate_half(k) * sin_t
+
+                self.swa_k[l_idx].index_copy_(1, self.swa_slot_gpu, k)
+                self.swa_v[l_idx].index_copy_(1, self.swa_slot_gpu, v)
+                u = self._flash_attn_with_kvcache(
+                    q,
+                    self.swa_k[l_idx],
+                    self.swa_v[l_idx],
+                    cache_seqlens=self.swa_len_gpu,
+                    causal=False,
+                    softmax_scale=float(attn.scaling),
+                )
+                u_flat = u.reshape(1, 1, -1) * torch.sigmoid(attn.gate_proj(h_norm))
+                attn_out = attn.o_proj(u_flat)
+            else:
+                if self.sparse_mode:
+                    mod = self.installed_global[l_idx]
+                    base_attn = mod.base_attn
+                    core = mod.hnsar_v3
+                    q = base_attn.q_proj(h_norm).view(1, 1, self.num_q_heads, self.head_dim)
+                    k = base_attn.k_proj(h_norm).view(1, 1, self.num_kv_heads, self.head_dim)
+                    v = base_attn.v_proj(h_norm).view(1, 1, self.num_kv_heads, self.head_dim)
+                    scale_f = float(
+                        getattr(base_attn, "qk_scale_factor", core.config.qk_scale_factor)
+                    )
+                    q = base_attn.qk_norm(q) * scale_f
+                    k = base_attn.qk_norm(k)
+
+                    self.glob_k[l_idx].index_copy_(1, self.pos_i64_gpu, k)
+                    self.glob_v[l_idx].index_copy_(1, self.pos_i64_gpu, v)
+
+                    gate_flat = torch.sigmoid(base_attn.gate_proj(h_norm))
+                    q_idx_5d, hw_4d = core.indexer.project_queries(h_norm)
+                    q_idx_4d = q_idx_5d.squeeze(3)
+                    hw_3d = hw_4d.squeeze(3) if hw_4d is not None else None
+                    k_idx_raw = core.indexer.project_raw_keys(h_norm).squeeze(2)
+
+                    sess = self.kv_sessions[l_idx]
+                    self._run_triton_sparse_decode(
+                        query=q.squeeze(1),
+                        gate_sig=gate_flat.view(1, self.num_q_heads, self.head_dim),
+                        q_idx=q_idx_4d,
+                        k_idx_raw=k_idx_raw,
+                        head_w=hw_3d,
+                        k_pages=self.glob_k[l_idx].transpose(1, 2),
+                        v_pages=self.glob_v[l_idx].transpose(1, 2),
+                        seq_lens=self.seq_len_gpu,
+                        block_table=None,
+                        slot_mapping=None,
+                        output=self.sparse_u_buf,
+                        idx_partial_sum=self.idx_partial_sums[l_idx],
+                        idx_k_sub4=sess.idx_k_sub4_cache,
+                        k_norm_weight=core.indexer.k_norm.weight,
+                        budget_cap=self.budget_cap,
+                        budget_ratio=None,
+                        frac_min_budget=core.config.fractional_min_budget,
+                        frac_hard_cap=core.config.fractional_hard_cap,
+                        enable_cmp=self.enable_cmp,
+                        norm_eps=float(getattr(core.indexer.k_norm, "eps", 1e-5)),
+                        blk64_k_cmp=sess.k_cmp64_cache if self.enable_cmp else None,
+                        blk64_v_cmp=sess.v_cmp64_cache if self.enable_cmp else None,
+                        blk64_tag=None,
+                        cmp_pack=self.cmp_packs[l_idx],
+                        scratch=self._decode_scratch,
+                        is_paged=False,
+                        output_lse=None,
+                    )
+                    u_flat = self.sparse_u_buf.reshape(1, 1, -1) * gate_flat
+                    attn_out = base_attn.o_proj(u_flat)
+                else:
+                    attn = getattr(layer.self_attn, "base_attn", layer.self_attn)
+                    q = attn.q_proj(h_norm).view(1, 1, self.num_q_heads, self.head_dim)
+                    k = attn.k_proj(h_norm).view(1, 1, self.num_kv_heads, self.head_dim)
+                    v = attn.v_proj(h_norm).view(1, 1, self.num_kv_heads, self.head_dim)
+                    q = attn.qk_norm(q) * float(attn.qk_scale_factor)
+                    k = attn.qk_norm(k)
+
+                    u = self._flash_attn_with_kvcache(
+                        q,
+                        self.glob_k[l_idx],
+                        self.glob_v[l_idx],
+                        k=k,
+                        v=v,
+                        cache_seqlens=self.pos_i32_gpu,
+                        causal=True,
+                        softmax_scale=float(attn.scaling),
+                    )
+                    u_flat = u.reshape(1, 1, -1) * torch.sigmoid(attn.gate_proj(h_norm))
+                    attn_out = attn.o_proj(u_flat)
+
+            h = residual + layer.post_attention_layernorm(attn_out)
+            res2 = h
+            h_mlp = layer.pre_feedforward_layernorm(h)
+            h = res2 + layer.post_feedforward_layernorm(layer.mlp(h_mlp))
+
+        h_final = self.model.text_model.norm(h)
+        raw_logits = self.model.lm_head(h_final)
+        scaled = raw_logits * float(self.model.output_multiplier)
+        softcap = float(self.model.final_logit_softcapping)
+        if softcap > 0.0:
+            scaled = torch.tanh(scaled / softcap) * softcap
+        self.last_logits_gpu.copy_(scaled)
+
+        next_tok = scaled[:, -1:, :].argmax(dim=-1)
+        self.token_id_gpu.copy_(next_tok)
+        self.pos_i32_gpu.add_(1)
+        self.pos_i64_gpu.add_(1)
+        self.seq_len_gpu.add_(1)
+        self.swa_slot_gpu.copy_(self.pos_i64_gpu & self.swa_mask)
+        self.swa_len_gpu.copy_(torch.clamp_max(self.seq_len_gpu, self.sliding_window))
+
+    @torch.no_grad()
+    def _set_decode_state(self, first_token_id: int, prompt_len: int) -> None:
+        self.token_id_gpu.fill_(int(first_token_id))
+        self.pos_i32_gpu.fill_(int(prompt_len))
+        self.pos_i64_gpu.fill_(int(prompt_len))
+        self.seq_len_gpu.fill_(int(prompt_len) + 1)
+        self.swa_slot_gpu.fill_(int(prompt_len) & self.swa_mask)
+        self.swa_len_gpu.fill_(min(int(prompt_len) + 1, self.sliding_window))
+        if self.sparse_mode:
+            for l_idx in self.global_layer_indices:
+                sess = self.kv_sessions[l_idx]
+                if sess.tail_sub4_len > 0:
+                    self.idx_partial_sums[l_idx].copy_(
+                        sess.tail_idx_k_raw[:, :, : sess.tail_sub4_len, :].sum(dim=2)
+                    )
+                else:
+                    self.idx_partial_sums[l_idx].zero_()
+
+    @torch.no_grad()
+    def capture_decode_graph(self, *, warmup_pos: int = 8192) -> None:
+        """Warm up all Triton/FlashAttention kernels and capture ONE reusable 52-layer CUDAGraph."""
+        self._graph = None
+        wpos = min(max(64, int(warmup_pos)), self.max_seq_len - 16)
+        self._set_decode_state(1, wpos)
+
+        torch.cuda.synchronize(self.device)
+        with torch.cuda.stream(self._graph_stream):
+            for _ in range(3):
+                self._decode_one_token_static()
+        torch.cuda.synchronize(self.device)
+
+        self._set_decode_state(1, wpos)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=self._graph_stream):
+            self._decode_one_token_static()
+        torch.cuda.synchronize(self.device)
+        self._graph = graph
+
+    @torch.no_grad()
+    def decode_truncated(
+        self,
+        first_token_id: int,
+        prompt_len: int,
+        *,
+        warmup_tokens: int = 3,
+        timed_tokens: int = 32,
+    ) -> tuple[float, float, int]:
+        """Execute strictly truncated CUDAGraph decode (`warmup_tokens + timed_tokens`) -> `(tps, tpot_ms, last_tok)`."""
+        if self._graph is None:
+            self.capture_decode_graph()
+        assert self._graph is not None
+        if prompt_len + warmup_tokens + timed_tokens + 1 >= self.max_seq_len:
+            raise OverflowError(
+                f"Static KV capacity exceeded: {prompt_len} + {warmup_tokens + timed_tokens} >= {self.max_seq_len}"
+            )
+
+        self._set_decode_state(first_token_id, prompt_len)
+        torch.cuda.synchronize(self.device)
+        for _ in range(int(warmup_tokens)):
+            self._graph.replay()
+        torch.cuda.synchronize(self.device)
+
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
+        ev0.record()
+        for _ in range(int(timed_tokens)):
+            self._graph.replay()
+        ev1.record()
+        torch.cuda.synchronize(self.device)
+
+        elapsed_ms = float(ev0.elapsed_time(ev1))
+        tpot_ms = elapsed_ms / float(max(1, int(timed_tokens)))
+        tps = 1000.0 / max(1e-6, tpot_ms)
+        last_tok = int(self.token_id_gpu.item())
+        return tps, tpot_ms, last_tok
 
 
 # Clean public NoPE-Indexer aliases (100% backward compatible):

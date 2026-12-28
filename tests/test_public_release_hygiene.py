@@ -205,7 +205,11 @@ class TestPublicReleaseHygiene(unittest.TestCase):
         )
         self.assertEqual(
             sorted(p.name for p in (REPO_ROOT / "assets").iterdir()),
-            ["nope_indexer_architecture.png", "nope_indexer_quantized_hero.png"],
+            [
+                "nope_indexer_architecture.png",
+                "nope_indexer_e2e_speed_and_breakdown.png",
+                "nope_indexer_quantized_hero.png",
+            ],
         )
         self.assertTrue((REPO_ROOT / "archive" / "README.md").is_file())
         self.assertTrue((REPO_ROOT / "archive" / "legacy_explorations").is_dir())

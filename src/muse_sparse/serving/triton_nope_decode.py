@@ -332,18 +332,22 @@ if triton is not None:
         blk64_k_data_ptr,
         sbkd_p,
         sbkd_g,
+        sbkd_u,
         sbkd_d,
         blk64_k_scale_ptr,
         sbks_p,
         sbks_g,
+        sbks_u,
         sbks_d,
         blk64_v_data_ptr,
         sbvd_p,
         sbvd_g,
+        sbvd_u,
         sbvd_d,
         blk64_v_scale_ptr,
         sbvs_p,
         sbvs_g,
+        sbvs_u,
         sbvs_d,
         blk64_tag_ptr,
         e_intra_k_ptr,
@@ -359,6 +363,7 @@ if triton is not None:
         seq_lens_ptr,
         plan_buf_ptr,
         HAS_SLOT_MAP: tl.constexpr,
+        IS_PAGED: tl.constexpr,
         ENABLE_CMP: tl.constexpr,
         CACHE_MODE: tl.constexpr,
         K_TOPK_MAX: tl.constexpr,
@@ -381,125 +386,227 @@ if triton is not None:
         # 1. O(1) In-Place 4-Token Sub-Block Indexer Key Update (+ 1/64 cmp64)
         # ----------------------------------------------------------------------
         if HAS_SLOT_MAP:
-            slot = tl.load(slot_mapping_ptr + b).to(tl.int64)
-            if slot >= 0:
-                phys = slot // 16
-                tok_off = (slot % 16).to(tl.int32)
-                sub_i = tok_off >> 2
-                intra = tok_off & 3
+            if IS_PAGED:
+                slot = tl.load(slot_mapping_ptr + b).to(tl.int64)
+                if slot >= 0:
+                    phys = slot // 16
+                    tok_off = (slot % 16).to(tl.int32)
+                    sub_i = tok_off >> 2
+                    intra = tok_off & 3
 
-                k_raw = tl.load(
-                    k_idx_raw_ptr + b * ski_b + g * ski_g + d128 * ski_d
-                ).to(tl.float32)
-                part_ptrs = idx_partial_ptr + phys * sip_p + g * sip_g + d128 * sip_d
-                if intra == 0:
-                    new_sum = k_raw
-                else:
-                    new_sum = tl.load(part_ptrs).to(tl.float32) + k_raw
-                tl.store(part_ptrs, new_sum.to(idx_partial_ptr.dtype.element_ty))
+                    k_raw = tl.load(
+                        k_idx_raw_ptr + b * ski_b + g * ski_g + d128 * ski_d
+                    ).to(tl.float32)
+                    part_ptrs = idx_partial_ptr + phys * sip_p + g * sip_g + d128 * sip_d
+                    if intra == 0:
+                        new_sum = k_raw
+                    else:
+                        new_sum = tl.load(part_ptrs).to(tl.float32) + k_raw
+                    tl.store(part_ptrs, new_sum.to(idx_partial_ptr.dtype.element_ty))
 
-                if intra == 3:
-                    k_mean = new_sum * 0.25
-                    rms_inv = tl.rsqrt(tl.sum(k_mean * k_mean, axis=0) * (1.0 / 128.0) + NORM_EPS)
-                    kw = tl.load(k_norm_w_ptr + d128).to(tl.float32)
-                    k_bar = k_mean * rms_inv * (1.0 + kw)
-                    d_row_ptr = idx_data_ptr + phys * sid_p + g * sid_g + sub_i * sid_u
-                    s_row_ptr = idx_scale_ptr + phys * sis_p + g * sis_g + sub_i * sis_u
-                    _store_quant_vec128(k_bar, d_row_ptr, sid_d, s_row_ptr, sis_d, CACHE_MODE)
+                    if intra == 3:
+                        k_mean = new_sum * 0.25
+                        rms_inv = tl.rsqrt(tl.sum(k_mean * k_mean, axis=0) * (1.0 / 128.0) + NORM_EPS)
+                        kw = tl.load(k_norm_w_ptr + d128).to(tl.float32)
+                        k_bar = k_mean * rms_inv * (1.0 + kw)
+                        d_row_ptr = idx_data_ptr + phys * sid_p + g * sid_g + sub_i * sid_u
+                        s_row_ptr = idx_scale_ptr + phys * sis_p + g * sis_g + sub_i * sis_u
+                        _store_quant_vec128(k_bar, d_row_ptr, sid_d, s_row_ptr, sis_d, CACHE_MODE)
 
-                # Incremental O(1) 64-token `cmp` summary update on block64 boundary (1/64 steps):
-                if ENABLE_CMP:
-                    if (tok_off == 0) and (g == 0):
-                        tl.store(blk64_tag_ptr + phys * 3 + 0, -1)
-                    if (tok_off == 15) and (s_len >= 64):
-                        log_page = (s_len - 1) // 16
-                        if (log_page & 3) == 3:
-                            phys0 = tl.load(bt_ptr + b * bt_stride + log_page - 3).to(tl.int64)
-                            phys1 = tl.load(bt_ptr + b * bt_stride + log_page - 2).to(tl.int64)
-                            phys2 = tl.load(bt_ptr + b * bt_stride + log_page - 1).to(tl.int64)
-                            phys3 = phys
+                    # Incremental O(1) 64-token `cmp` summary update on block64 boundary (1/64 steps):
+                    if ENABLE_CMP:
+                        if (tok_off == 0) and (g == 0):
+                            tl.store(blk64_tag_ptr + phys * 3 + 0, -1)
+                        if (tok_off == 15) and (s_len >= 64):
+                            log_page = (s_len - 1) // 16
+                            if (log_page & 3) == 3:
+                                phys0 = tl.load(bt_ptr + b * bt_stride + log_page - 3).to(tl.int64)
+                                phys1 = tl.load(bt_ptr + b * bt_stride + log_page - 2).to(tl.int64)
+                                phys2 = tl.load(bt_ptr + b * bt_stride + log_page - 1).to(tl.int64)
+                                phys3 = phys
 
-                            p16 = tl.arange(0, 16)
-                            h32 = tl.arange(0, 32)
-                            w_base = g * 128 * 128
-                            w_dma = tl.load(w_dma_ptr + g * 128 + d128)
+                                p16 = tl.arange(0, 16)
+                                h32 = tl.arange(0, 32)
+                                w_base = g * 128 * 128
+                                w_dma = tl.load(w_dma_ptr + g * 128 + d128)
 
-                            m_dma = -1.0e38
-                            sum_dma = 0.0
-                            acc_k = tl.zeros((128,), dtype=tl.float32)
-                            acc_v = tl.zeros((128,), dtype=tl.float32)
+                                m_dma = -1.0e38
+                                sum_dma = 0.0
+                                acc_k = tl.zeros((128,), dtype=tl.float32)
+                                acc_v = tl.zeros((128,), dtype=tl.float32)
 
-                            for q_i in range(0, 4):
-                                pq = tl.where(
-                                    q_i == 0,
-                                    phys0,
-                                    tl.where(q_i == 1, phys1, tl.where(q_i == 2, phys2, phys3)),
+                                for q_i in range(0, 4):
+                                    pq = tl.where(
+                                        q_i == 0,
+                                        phys0,
+                                        tl.where(q_i == 1, phys1, tl.where(q_i == 2, phys2, phys3)),
+                                    )
+                                    k_t = tl.load(
+                                        k_pages_ptr + pq * sk_b + g * sk_g + p16[:, None] * sk_p + d128[None, :] * sk_d
+                                    ).to(tl.float32)
+                                    v_t = tl.load(
+                                        v_pages_ptr + pq * sv_b + g * sv_g + p16[:, None] * sv_p + d128[None, :] * sv_d
+                                    ).to(tl.float32)
+
+                                    dma_lg = tl.sum(v_t * w_dma[None, :], axis=1)
+                                    qp = q_i * 16 + p16
+                                    ek = tl.load(e_intra_k_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
+                                    ev = tl.load(e_intra_v_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
+
+                                    k_in = k_t + ek
+                                    kr = tl.zeros((16, 128), dtype=tl.float32)
+                                    for c_i in range(0, 4):
+                                        hc = c_i * 32 + h32
+                                        wk1_c = tl.load(wk1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
+                                        kh_c = tl.dot(k_in, wk1_c, input_precision="ieee")
+                                        kh_c = kh_c * tl.sigmoid(kh_c)
+                                        wk2_c = tl.load(wk2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
+                                        kr += tl.dot(kh_c, wk2_c, input_precision="ieee")
+
+                                    v_in = v_t + ev
+                                    vr = tl.zeros((16, 128), dtype=tl.float32)
+                                    for c_i in range(0, 4):
+                                        hc = c_i * 32 + h32
+                                        wv1_c = tl.load(wv1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
+                                        vh_c = tl.dot(v_in, wv1_c, input_precision="ieee")
+                                        vh_c = vh_c * tl.sigmoid(vh_c)
+                                        wv2_c = tl.load(wv2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
+                                        vr += tl.dot(vh_c, wv2_c, input_precision="ieee")
+
+                                    m_q = tl.max(dma_lg, axis=0)
+                                    m_new = tl.maximum(m_dma, m_q)
+                                    alpha = tl.where(m_dma > -1.0e30, tl.exp(m_dma - m_new), 0.0)
+                                    e_q = tl.exp(dma_lg - m_new)
+                                    sum_dma = sum_dma * alpha + tl.sum(e_q, axis=0)
+                                    acc_k = acc_k * alpha + tl.sum(e_q[:, None] * (k_t + kr), axis=0)
+                                    acc_v = acc_v * alpha + tl.sum(e_q[:, None] * (v_t + vr), axis=0)
+                                    m_dma = m_new
+
+                                inv_s = 1.0 / tl.maximum(sum_dma, 1.0e-12)
+                                kc64 = acc_k * inv_s
+                                vc64 = acc_v * inv_s
+
+                                _store_quant_vec128(
+                                    kc64,
+                                    blk64_k_data_ptr + phys3 * sbkd_p + g * sbkd_g,
+                                    sbkd_d,
+                                    blk64_k_scale_ptr + phys3 * sbks_p + g * sbks_g,
+                                    sbks_d,
+                                    CACHE_MODE,
                                 )
-                                k_t = tl.load(
-                                    k_pages_ptr + pq * sk_b + g * sk_g + p16[:, None] * sk_p + d128[None, :] * sk_d
-                                ).to(tl.float32)
-                                v_t = tl.load(
-                                    v_pages_ptr + pq * sv_b + g * sv_g + p16[:, None] * sv_p + d128[None, :] * sv_d
-                                ).to(tl.float32)
+                                _store_quant_vec128(
+                                    vc64,
+                                    blk64_v_data_ptr + phys3 * sbvd_p + g * sbvd_g,
+                                    sbvd_d,
+                                    blk64_v_scale_ptr + phys3 * sbvs_p + g * sbvs_g,
+                                    sbvs_d,
+                                    CACHE_MODE,
+                                )
+                                if g == 0:
+                                    tl.store(blk64_tag_ptr + phys3 * 3 + 0, phys0.to(tl.int32))
+                                    tl.store(blk64_tag_ptr + phys3 * 3 + 1, phys1.to(tl.int32))
+                                    tl.store(blk64_tag_ptr + phys3 * 3 + 2, phys2.to(tl.int32))
+            else:
+                # Contiguous static-KV O(1) sub-block4 + block64 cmp update (CUDAGraph-safe!):
+                pos = s_len - 1
+                if pos >= 0:
+                    sub_u = (pos >> 2).to(tl.int64)
+                    intra = pos & 3
+                    k_raw = tl.load(
+                        k_idx_raw_ptr + b * ski_b + g * ski_g + d128 * ski_d
+                    ).to(tl.float32)
+                    part_ptrs = idx_partial_ptr + b * sip_p + g * sip_g + d128 * sip_d
+                    if intra == 0:
+                        new_sum = k_raw
+                    else:
+                        new_sum = tl.load(part_ptrs).to(tl.float32) + k_raw
+                    tl.store(part_ptrs, new_sum.to(idx_partial_ptr.dtype.element_ty))
 
-                                dma_lg = tl.sum(v_t * w_dma[None, :], axis=1)
-                                qp = q_i * 16 + p16
-                                ek = tl.load(e_intra_k_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
-                                ev = tl.load(e_intra_v_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
+                    if intra == 3:
+                        k_mean = new_sum * 0.25
+                        rms_inv = tl.rsqrt(tl.sum(k_mean * k_mean, axis=0) * (1.0 / 128.0) + NORM_EPS)
+                        kw = tl.load(k_norm_w_ptr + d128).to(tl.float32)
+                        k_bar = k_mean * rms_inv * (1.0 + kw)
+                        d_row_ptr = idx_data_ptr + b * sid_p + g * sid_g + sub_u * sid_u
+                        s_row_ptr = idx_scale_ptr + b * sis_p + g * sis_g + sub_u * sis_u
+                        _store_quant_vec128(k_bar, d_row_ptr, sid_d, s_row_ptr, sis_d, CACHE_MODE)
 
-                                k_in = k_t + ek
-                                kr = tl.zeros((16, 128), dtype=tl.float32)
-                                for c_i in range(0, 4):
-                                    hc = c_i * 32 + h32
-                                    wk1_c = tl.load(wk1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
-                                    kh_c = tl.dot(k_in, wk1_c, input_precision="ieee")
-                                    kh_c = kh_c * tl.sigmoid(kh_c)
-                                    wk2_c = tl.load(wk2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
-                                    kr += tl.dot(kh_c, wk2_c, input_precision="ieee")
+                    if ENABLE_CMP and ((pos & 63) == 63):
+                        blk64 = (pos >> 6).to(tl.int64)
+                        t_base64 = blk64 * 64
+                        p16 = tl.arange(0, 16)
+                        h32 = tl.arange(0, 32)
+                        w_base = g * 128 * 128
+                        w_dma = tl.load(w_dma_ptr + g * 128 + d128)
 
-                                v_in = v_t + ev
-                                vr = tl.zeros((16, 128), dtype=tl.float32)
-                                for c_i in range(0, 4):
-                                    hc = c_i * 32 + h32
-                                    wv1_c = tl.load(wv1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
-                                    vh_c = tl.dot(v_in, wv1_c, input_precision="ieee")
-                                    vh_c = vh_c * tl.sigmoid(vh_c)
-                                    wv2_c = tl.load(wv2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
-                                    vr += tl.dot(vh_c, wv2_c, input_precision="ieee")
+                        m_dma = -1.0e38
+                        sum_dma = 0.0
+                        acc_k = tl.zeros((128,), dtype=tl.float32)
+                        acc_v = tl.zeros((128,), dtype=tl.float32)
 
-                                m_q = tl.max(dma_lg, axis=0)
-                                m_new = tl.maximum(m_dma, m_q)
-                                alpha = tl.where(m_dma > -1.0e30, tl.exp(m_dma - m_new), 0.0)
-                                e_q = tl.exp(dma_lg - m_new)
-                                sum_dma = sum_dma * alpha + tl.sum(e_q, axis=0)
-                                acc_k = acc_k * alpha + tl.sum(e_q[:, None] * (k_t + kr), axis=0)
-                                acc_v = acc_v * alpha + tl.sum(e_q[:, None] * (v_t + vr), axis=0)
-                                m_dma = m_new
+                        for q_i in range(0, 4):
+                            t_offs = t_base64 + q_i * 16 + p16.to(tl.int64)
+                            k_t = tl.load(
+                                k_pages_ptr + b * sk_b + g * sk_g + t_offs[:, None] * sk_p + d128[None, :] * sk_d
+                            ).to(tl.float32)
+                            v_t = tl.load(
+                                v_pages_ptr + b * sv_b + g * sv_g + t_offs[:, None] * sv_p + d128[None, :] * sv_d
+                            ).to(tl.float32)
 
-                            inv_s = 1.0 / tl.maximum(sum_dma, 1.0e-12)
-                            kc64 = acc_k * inv_s
-                            vc64 = acc_v * inv_s
+                            dma_lg = tl.sum(v_t * w_dma[None, :], axis=1)
+                            qp = q_i * 16 + p16
+                            ek = tl.load(e_intra_k_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
+                            ev = tl.load(e_intra_v_ptr + g * 64 * 128 + qp[:, None] * 128 + d128[None, :])
 
-                            _store_quant_vec128(
-                                kc64,
-                                blk64_k_data_ptr + phys3 * sbkd_p + g * sbkd_g,
-                                sbkd_d,
-                                blk64_k_scale_ptr + phys3 * sbks_p + g * sbks_g,
-                                sbks_d,
-                                CACHE_MODE,
-                            )
-                            _store_quant_vec128(
-                                vc64,
-                                blk64_v_data_ptr + phys3 * sbvd_p + g * sbvd_g,
-                                sbvd_d,
-                                blk64_v_scale_ptr + phys3 * sbvs_p + g * sbvs_g,
-                                sbvs_d,
-                                CACHE_MODE,
-                            )
-                            if g == 0:
-                                tl.store(blk64_tag_ptr + phys3 * 3 + 0, phys0.to(tl.int32))
-                                tl.store(blk64_tag_ptr + phys3 * 3 + 1, phys1.to(tl.int32))
-                                tl.store(blk64_tag_ptr + phys3 * 3 + 2, phys2.to(tl.int32))
+                            k_in = k_t + ek
+                            kr = tl.zeros((16, 128), dtype=tl.float32)
+                            for c_i in range(0, 4):
+                                hc = c_i * 32 + h32
+                                wk1_c = tl.load(wk1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
+                                kh_c = tl.dot(k_in, wk1_c, input_precision="ieee")
+                                kh_c = kh_c * tl.sigmoid(kh_c)
+                                wk2_c = tl.load(wk2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
+                                kr += tl.dot(kh_c, wk2_c, input_precision="ieee")
+
+                            v_in = v_t + ev
+                            vr = tl.zeros((16, 128), dtype=tl.float32)
+                            for c_i in range(0, 4):
+                                hc = c_i * 32 + h32
+                                wv1_c = tl.load(wv1_t_ptr + w_base + d128[:, None] * 128 + hc[None, :])
+                                vh_c = tl.dot(v_in, wv1_c, input_precision="ieee")
+                                vh_c = vh_c * tl.sigmoid(vh_c)
+                                wv2_c = tl.load(wv2_t_ptr + w_base + hc[:, None] * 128 + d128[None, :])
+                                vr += tl.dot(vh_c, wv2_c, input_precision="ieee")
+
+                            m_q = tl.max(dma_lg, axis=0)
+                            m_new = tl.maximum(m_dma, m_q)
+                            alpha = tl.where(m_dma > -1.0e30, tl.exp(m_dma - m_new), 0.0)
+                            e_q = tl.exp(dma_lg - m_new)
+                            sum_dma = sum_dma * alpha + tl.sum(e_q, axis=0)
+                            acc_k = acc_k * alpha + tl.sum(e_q[:, None] * (k_t + kr), axis=0)
+                            acc_v = acc_v * alpha + tl.sum(e_q[:, None] * (v_t + vr), axis=0)
+                            m_dma = m_new
+
+                        inv_s = 1.0 / tl.maximum(sum_dma, 1.0e-12)
+                        kc64 = acc_k * inv_s
+                        vc64 = acc_v * inv_s
+
+                        _store_quant_vec128(
+                            kc64,
+                            blk64_k_data_ptr + b * sbkd_p + g * sbkd_g + blk64 * sbkd_u,
+                            sbkd_d,
+                            blk64_k_scale_ptr + b * sbks_p + g * sbks_g + blk64 * sbks_u,
+                            sbks_d,
+                            CACHE_MODE,
+                        )
+                        _store_quant_vec128(
+                            vc64,
+                            blk64_v_data_ptr + b * sbvd_p + g * sbvd_g + blk64 * sbvd_u,
+                            sbvd_d,
+                            blk64_v_scale_ptr + b * sbvs_p + g * sbvs_g + blk64 * sbvs_u,
+                            sbvs_d,
+                            CACHE_MODE,
+                        )
 
         # ----------------------------------------------------------------------
         # 2. Exact On-GPU `NoPE-Indexer` Budget Plan (g == 0 writes plan_buf[b])
@@ -2331,13 +2438,12 @@ def run_triton_cudagraph_sparse_decode_v3(
         )
 
     has_slot_map = bool(
-        is_paged
-        and slot_mapping is not None
-        and k_idx_raw is not None
+        k_idx_raw is not None
         and idx_partial_sum is not None
         and k_norm_weight is not None
+        and ((not is_paged) or (slot_mapping is not None))
     )
-    slots_1d = slot_mapping.reshape(-1) if (has_slot_map and slot_mapping is not None) else sc.dummy_i64
+    slots_1d = slot_mapping.reshape(-1) if (is_paged and has_slot_map and slot_mapping is not None) else sc.dummy_i64
     bt_arg = block_table if (is_paged and block_table is not None) else sc.dummy_i32
     bt_stride = int(bt_arg.stride(0)) if is_paged else 0
 
@@ -2422,18 +2528,22 @@ def run_triton_cudagraph_sparse_decode_v3(
         bk_d,
         sbkd0,
         sbkd1,
+        sbkd2,
         sbkdd,
         bk_s,
         sbks0,
         sbks1,
+        sbks2,
         sbksd,
         bv_d,
         sbvd0,
         sbvd1,
+        sbvd2,
         sbvdd,
         bv_s,
         sbvs0,
         sbvs1,
+        sbvs2,
         sbvsd,
         tag_arg,
         ek_ptr,
@@ -2449,6 +2559,7 @@ def run_triton_cudagraph_sparse_decode_v3(
         seq_lens,
         sc.plan_buf,
         HAS_SLOT_MAP=has_slot_map,
+        IS_PAGED=is_paged,
         ENABLE_CMP=use_cmp,
         CACHE_MODE=cache_mode_id,
         K_TOPK_MAX=k_topk_max,

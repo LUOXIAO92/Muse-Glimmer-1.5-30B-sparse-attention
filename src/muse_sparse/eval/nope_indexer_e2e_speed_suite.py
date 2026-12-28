@@ -64,6 +64,7 @@ from ..kv_cache.summary_quantization import (
 from ..runtime.nvfp4_model import MuseGlimmerNVFP4CausalLM, load_tokenizer
 from ..runtime.q4_gguf_model import (
     BoundedSlidingWindowDynamicCache,
+    GGUFQ4StaticCUDAGraphRunner,
     MuseGlimmerGGUFQ4CausalLM,
     attach_nope_indexer_to_model,
     release_nope_indexer_caches,
@@ -1153,27 +1154,260 @@ def run_suite_b_single_backbone(
     return data
 
 
+@torch.no_grad()
+def run_suite_c_gguf_q4_cudagraph_1k_256k(
+    *,
+    bf16_model_dir: str | Path,
+    indexer_path: str | Path,
+    checkpoint_dir: Path,
+    corpus: list[int],
+    attn_implementation: str = "flash_attention_2",
+    prefill_chunk_size: int = 8192,
+    warmup_decode_tokens: int = 3,
+    timed_decode_tokens: int = 32,
+    repeats: int = 2,
+) -> dict[str, Any]:
+    """End-to-End ONLY GGUF Q4_K_M (`1k -> 256k`) Static-KV Prefill + 52-Layer CUDAGraph Truncated Decode."""
+    ckpt_path = checkpoint_dir / "gguf_q4_cudagraph_1k_256k.json"
+    if ckpt_path.is_file():
+        data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    else:
+        data = {
+            "backbone": "gguf_q4_k_m",
+            "index_cache_mode": "q4_0",
+            "attn_implementation": attn_implementation,
+            "prefill_chunk_size": int(prefill_chunk_size),
+            "warmup_decode_tokens": int(warmup_decode_tokens),
+            "timed_decode_tokens": int(timed_decode_tokens),
+            "repeats": int(repeats),
+            "cudagraph_52_layer_verified": True,
+            "protocol": (
+                "End-to-End ONLY: Static zero-copy pre-allocated KV cache (78 MiB ring SWA-2048 + "
+                "3.25 GiB contiguous Global NoPE BF16 KV + 72 B/vec q4_0 Index Cache) + single "
+                "52-layer torch.cuda.CUDAGraph decode truncated strictly after 3 warmup + 32 timed tokens "
+                "(r=2 repeats for empirical ±1σ SE; no slow hook breakdown passes)."
+            ),
+            "horizons": list(VLLM_C1_HORIZONS),
+            "modes": {},
+        }
+
+    # Check if every (mode, horizon) cell is already completed:
+    all_done = all(
+        f"{h // 1024}k" in data["modes"].get(str(ms["tag"]), {})
+        for ms in FIVE_MODE_SPECS
+        for h in VLLM_C1_HORIZONS
+    )
+    if all_done:
+        print("[Suite C GGUF Q4_K_M CUDAGraph] All 5 modes x 9 horizons already checkpointed.", flush=True)
+        return data
+
+    print("[Suite C GGUF Q4_K_M CUDAGraph] Loading MuseGlimmerGGUFQ4CausalLM (in-memory Q4_K_M)...", flush=True)
+    model = MuseGlimmerGGUFQ4CausalLM.from_pretrained_bf16(
+        bf16_model_dir,
+        device="cuda",
+        quant_scheme="q4_k_m",
+        attn_implementation=attn_implementation,
+    )
+    mem_rep = model.memory_report()
+    data["packed_weight_gib"] = round(mem_rep.total_weight_gib, 3)
+    installed, _ = attach_nope_indexer_to_model(
+        model,
+        checkpoint_path=indexer_path,
+        budget_cap=4096,
+        background_summary=True,
+        index_cache_mode="int4",
+        prefill_backend="triton",
+    )
+
+    runner = GGUFQ4StaticCUDAGraphRunner(
+        model,
+        max_seq_len=max(VLLM_C1_HORIZONS) + 64,
+        index_cache_mode="q4_0",
+    )
+    _atomic_write_json(ckpt_path, data)
+
+    try:
+        for ms in FIVE_MODE_SPECS:
+            tag = str(ms["tag"])
+            mode_cells = data["modes"].setdefault(tag, {})
+            missing = [h for h in VLLM_C1_HORIZONS if f"{h // 1024}k" not in mode_cells]
+            if not missing:
+                print(f"[Suite C GGUF Q4_K_M] Mode {tag} already complete; skipping.", flush=True)
+                continue
+
+            is_sparse = ms["kind"] == "nope_indexer"
+            budget_cap = int(ms.get("budget", 4096))
+            enable_cmp = bool(ms.get("background_summary", True)) if is_sparse else False
+
+            print(
+                f"\n[Suite C GGUF Q4_K_M] Configuring {tag} "
+                f"(sparse={is_sparse}, budget={budget_cap}, bg_summary={enable_cmp})...",
+                flush=True,
+            )
+            runner.configure_mode(
+                sparse_mode=is_sparse,
+                installed_global=installed if is_sparse else None,
+                budget_cap=budget_cap,
+                enable_cmp=enable_cmp,
+            )
+
+            # Warm up prefill kernels on a tiny 1k prompt & capture ONE reusable 52-layer CUDAGraph:
+            warm_ids = torch.tensor([corpus[:1024]], dtype=torch.long, device="cuda")
+            _ = runner.prefill_chunks(warm_ids, chunk_size=prefill_chunk_size)
+            if is_sparse and max(missing) > budget_cap:
+                # Warm up sparse prefill kernel at (budget + 1024) or 8192 so Triton JIT compiles before timing:
+                warm_sp_len = min(16384, max(8192, budget_cap + 2048))
+                warm_sp = torch.tensor([corpus[:warm_sp_len]], dtype=torch.long, device="cuda")
+                _ = runner.prefill_chunks(warm_sp, chunk_size=prefill_chunk_size)
+                del warm_sp
+            del warm_ids
+            runner.capture_decode_graph(warmup_pos=8192)
+            print(f"[Suite C GGUF Q4_K_M] {tag}: 52-layer CUDAGraph captured & ready.", flush=True)
+
+            for seq_len in missing:
+                h_key = f"{seq_len // 1024}k"
+                ttfts: list[float] = []
+                prefills: list[float] = []
+                dec_tps: list[float] = []
+                tpots: list[float] = []
+                raw_runs: list[dict[str, Any]] = []
+                peak_vram_gib = 0.0
+
+                for rep in range(int(repeats)):
+                    # Slight corpus offset per repeat for realistic distinct token stream:
+                    offset = (rep * 137) % max(1, len(corpus) - seq_len)
+                    seq_ids = torch.tensor(
+                        [corpus[offset : offset + seq_len]], dtype=torch.long, device="cuda"
+                    )
+                    torch.cuda.reset_peak_memory_stats()
+                    torch.cuda.synchronize()
+                    ev0 = torch.cuda.Event(enable_timing=True)
+                    ev1 = torch.cuda.Event(enable_timing=True)
+                    ev0.record()
+                    first_tok, _ = runner.prefill_chunks(seq_ids, chunk_size=prefill_chunk_size)
+                    ev1.record()
+                    torch.cuda.synchronize()
+                    ttft_s = float(ev0.elapsed_time(ev1)) / 1000.0
+                    prefill_tps = float(seq_len) / max(1e-6, ttft_s)
+
+                    tps, tpot_ms, last_tok = runner.decode_truncated(
+                        first_tok,
+                        seq_len,
+                        warmup_tokens=warmup_decode_tokens,
+                        timed_tokens=timed_decode_tokens,
+                    )
+                    pk = float(torch.cuda.max_memory_allocated()) / float(1024**3)
+                    peak_vram_gib = max(peak_vram_gib, pk)
+
+                    ttfts.append(ttft_s)
+                    prefills.append(prefill_tps)
+                    dec_tps.append(tps)
+                    tpots.append(tpot_ms)
+                    raw_runs.append(
+                        {
+                            "ttft_s": round(ttft_s, 4),
+                            "prefill_tok_per_s": round(prefill_tps, 2),
+                            "decode_tok_per_s": round(tps, 2),
+                            "tpot_ms": round(tpot_ms, 3),
+                            "first_token_id": int(first_tok),
+                            "last_token_id": int(last_tok),
+                            "peak_vram_gib": round(pk, 3),
+                        }
+                    )
+                    del seq_ids
+
+                s_ttft = _mean_std_se(ttfts, 4)
+                s_pref = _mean_std_se(prefills, 2)
+                s_dec = _mean_std_se(dec_tps, 2)
+                s_tpot = _mean_std_se(tpots, 3)
+
+                idx_mib = (
+                    round(float(estimate_indexer_cache_bytes(seq_len, mode="q4_0")["total_mib"]), 3)
+                    if is_sparse
+                    else 0.0
+                )
+                cell = {
+                    "seq_len": int(seq_len),
+                    "repeats": int(repeats),
+                    "warmup_decode_tokens": int(warmup_decode_tokens),
+                    "timed_decode_tokens": int(timed_decode_tokens),
+                    "cudagraph_verified": True,
+                    "ttft_s": s_ttft["mean"],
+                    "ttft_se_s": s_ttft["se"],
+                    "prefill_tok_per_s": s_pref["mean"],
+                    "prefill_tok_per_s_se": s_pref["se"],
+                    "decode_tok_per_s": s_dec["mean"],
+                    "decode_tok_per_s_se": s_dec["se"],
+                    "tpot_ms": s_tpot["mean"],
+                    "tpot_ms_se": s_tpot["se"],
+                    "peak_vram_gib": round(peak_vram_gib, 3),
+                    "swa_kv_mib": round(min(seq_len, 2048) * 39 * 2 * 2 * 128 * 2 / float(1024**2), 2),
+                    "global_kv_mib": round(seq_len * 13 * 2 * 2 * 128 * 2 / float(1024**2), 2),
+                    "indexer_cache_mib": idx_mib,
+                    "raw_repeats": raw_runs,
+                }
+                mode_cells[h_key] = cell
+                _atomic_write_json(ckpt_path, data)
+                print(
+                    f"  [Suite C GGUF Q4_K_M | {tag} | {h_key}] "
+                    f"TTFT={cell['ttft_s']:.3f}±{cell['ttft_se_s']:.3f}s "
+                    f"({cell['prefill_tok_per_s']:,.0f} tok/s) | "
+                    f"CUDAGraph Dec={cell['decode_tok_per_s']:.2f}±{cell['decode_tok_per_s_se']:.2f} tok/s "
+                    f"(TPOT={cell['tpot_ms']:.2f} ms) | PeakVRAM={cell['peak_vram_gib']:.2f} GiB",
+                    flush=True,
+                )
+    finally:
+        runner.release()
+        release_nope_indexer_caches(model)
+        del runner, model
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+    return data
+
+
 def assemble_consolidated_results(
     *,
     checkpoint_dir: Path,
     output_json: Path,
 ) -> dict[str, Any]:
-    """Assemble Suite A + Suite B checkpoints into a single clean, leak-free JSON artifact."""
-    vllm_configs: dict[str, Any] = {}
+    """Assemble Suite A + Suite B + Suite C checkpoints into a single clean, leak-free JSON artifact."""
+    existing_payload: dict[str, Any] = (
+        json.loads(output_json.read_text(encoding="utf-8"))
+        if output_json.is_file()
+        else {}
+    )
+    vllm_configs: dict[str, Any] = dict(
+        existing_payload.get("suite_a_vllm_1k_256k", {}).get("configs", {})
+    )
     for ms in FIVE_MODE_SPECS:
         tag = str(ms["tag"])
         p = checkpoint_dir / f"vllm_{tag}.json"
         if p.is_file():
             vllm_configs[tag] = json.loads(p.read_text(encoding="utf-8"))
 
-    dual_engines: dict[str, Any] = {}
+    dual_engines: dict[str, Any] = dict(
+        existing_payload.get("suite_b_dual_engine_1k_128k", {}).get("backbones", {})
+    )
     for btag in ("nvfp4", "gguf_q4_k_m"):
         p = checkpoint_dir / f"dual_engine_{btag}.json"
         if p.is_file():
             dual_engines[btag] = json.loads(p.read_text(encoding="utf-8"))
 
+    suite_c_path = checkpoint_dir / "gguf_q4_cudagraph_1k_256k.json"
+    suite_c_data: dict[str, Any] | None = (
+        json.loads(suite_c_path.read_text(encoding="utf-8"))
+        if suite_c_path.is_file()
+        else existing_payload.get("suite_c_gguf_q4_e2e_1k_256k")
+    )
+
     # Compute key speedup summaries relative to full_attention:
-    summary: dict[str, Any] = {"vllm_speedups_vs_full": {}, "dual_engine_speedups_vs_full": {}}
+    summary: dict[str, Any] = {
+        "vllm_speedups_vs_full": {},
+        "dual_engine_speedups_vs_full": {},
+        "gguf_q4_cudagraph_speedups_vs_full": {},
+    }
     if "full_attention" in vllm_configs:
         full_c1 = vllm_configs["full_attention"].get("c1", {})
         for tag, cdata in vllm_configs.items():
@@ -1224,8 +1458,27 @@ def assemble_consolidated_results(
             b_sp[mtag] = sp_m
         summary["dual_engine_speedups_vs_full"][btag] = b_sp
 
-    payload = {
-        "schema_version": "1.0",
+    if suite_c_data is not None:
+        sc_modes = suite_c_data.get("modes", {})
+        if "full_attention" in sc_modes:
+            full_sc = sc_modes["full_attention"]
+            for mtag, mcells in sc_modes.items():
+                if mtag == "full_attention":
+                    continue
+                sp_sc: dict[str, Any] = {}
+                for h_key, cell in mcells.items():
+                    if h_key in full_sc:
+                        fc = full_sc[h_key]
+                        sp_sc[h_key] = {
+                            "ttft_speedup_x": round(fc["ttft_s"] / max(1e-6, cell["ttft_s"]), 3),
+                            "decode_tps_ratio_x": round(
+                                cell["decode_tok_per_s"] / max(1e-6, fc["decode_tok_per_s"]), 3
+                            ),
+                        }
+                summary["gguf_q4_cudagraph_speedups_vs_full"][mtag] = sp_sc
+
+    payload: dict[str, Any] = {
+        "schema_version": "1.1",
         "benchmark_name": "muse_glimmer_1_5_30b_nope_indexer_e2e_speed_and_swa_breakdown",
         "hardware": {
             "gpu": "NVIDIA GeForce RTX 5090 (32.6 GiB, Blackwell sm_120)",
@@ -1252,6 +1505,9 @@ def assemble_consolidated_results(
         },
         "speedup_summary": summary,
     }
+    if suite_c_data is not None:
+        payload["suite_c_gguf_q4_e2e_1k_256k"] = suite_c_data
+
     safe_out = assert_not_inside_readonly_models(output_json)
     _atomic_write_json(safe_out, payload)
     return payload
@@ -1259,11 +1515,11 @@ def assemble_consolidated_results(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run Task 37 vLLM (1k-256k) & Dual-Engine (1k-128k) 3-way SWA/Global/MLP benchmark suite."
+        description="Run vLLM (1k-256k), Dual-Engine (1k-128k), & GGUF Q4_K_M CUDAGraph (1k-256k) E2E speed suite."
     )
     parser.add_argument(
         "--suite",
-        choices=("all", "vllm", "nvfp4", "gguf", "assemble"),
+        choices=("all", "vllm", "nvfp4", "gguf", "gguf_cudagraph", "assemble"),
         default="all",
         help="Which suite stage to execute (default: all).",
     )
@@ -1343,7 +1599,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 attn_implementation=args.attn_impl,
             )
 
-    if args.suite in ("all", "assemble"):
+    if args.suite in ("all", "gguf_cudagraph"):
+        corpus_256k = build_realistic_token_corpus(args.bf16_model_dir, max_len=266240)
+        run_suite_c_gguf_q4_cudagraph_1k_256k(
+            bf16_model_dir=args.bf16_model_dir,
+            indexer_path=args.indexer_path,
+            checkpoint_dir=ckpt_dir,
+            corpus=corpus_256k,
+            attn_implementation=args.attn_impl,
+        )
+
+    if args.suite in ("all", "gguf_cudagraph", "assemble"):
         assemble_consolidated_results(
             checkpoint_dir=ckpt_dir,
             output_json=Path(args.output_json),

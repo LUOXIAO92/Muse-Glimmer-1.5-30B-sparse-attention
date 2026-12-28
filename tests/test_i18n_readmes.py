@@ -29,6 +29,7 @@ README_SWITCHERS: dict[str, str] = {
 REQUIRED_CHARTS: tuple[str, ...] = (
     "assets/nope_indexer_architecture.png",
     "assets/nope_indexer_quantized_hero.png",
+    "assets/nope_indexer_e2e_speed_and_breakdown.png",
 )
 
 # Banned legacy & internal research shorthand that MUST NOT appear in README.md / README_zh.md / README_ja.md:
@@ -104,8 +105,10 @@ class TestMultilingualReadmes(unittest.TestCase):
         for chart_rel in REQUIRED_CHARTS:
             chart_path = REPO_ROOT / chart_rel
             self.assertTrue(chart_path.is_file(), f"Missing chart asset: {chart_rel}")
+            raw_bytes = chart_path.read_bytes()
+            self.assertGreater(len(raw_bytes), 10_000, f"Chart asset unexpectedly small: {chart_rel}")
             self.assertTrue(
-                chart_path.read_bytes().startswith(png_magic),
+                raw_bytes.startswith(png_magic),
                 f"Invalid PNG header in {chart_rel}",
             )
 
@@ -140,6 +143,7 @@ class TestMultilingualReadmes(unittest.TestCase):
             "weights/nope_indexer_manifest.json",
             "reports/nope_indexer_benchmarks_and_prefill.md",
             "reports/configuration_and_gguf_export.md",
+            "results/nope_indexer_e2e_speed_and_swa_breakdown.json",
             "results/nope_indexer_quantized_benchmarks.json",
             "archive/README.md",
             "NVFP4",
@@ -152,6 +156,13 @@ class TestMultilingualReadmes(unittest.TestCase):
             "78 MiB",
             "68.38 MiB",
             "±1σ",
+            "256k",
+            "65.9",
+            "33.8",
+            "107.2",
+            "79.5",
+            "SWA-2048",
+            "39.2%",
             "0.0556",
             "0.1724",
             "3.10×",
