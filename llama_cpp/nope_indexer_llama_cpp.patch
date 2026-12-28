@@ -1,0 +1,3335 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index f188691..1b26cd2 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -1,5 +1,7 @@
+ #include "ops.h"
+ 
++#define GGML_COMMON_DECL_CPP
++#include "ggml-common.h"
+ #include "ggml-cpu.h"
+ #include "ggml-impl.h"
+ #include "binary-ops.h"
+@@ -12487,14 +12489,460 @@ static void ggml_compute_forward_internal_saxpy(
+     }
+ }
+ 
++// CPU reference implementations for Muse-Glimmer NoPE-Indexer internal ops (exact Q4_0 + Q8_1 parity):
++static void nope_cpu_quantize_q4_0_row(const float * x, block_q4_0 * y, int64_t k) {
++    const int nb = (int) (k / QK4_0);
++    for (int i = 0; i < nb; ++i) {
++        float amax = 0.0f;
++        float maxv = 0.0f;
++        for (int j = 0; j < QK4_0; ++j) {
++            const float v  = x[i * QK4_0 + j];
++            const float av = fabsf(v);
++            if (av > amax) {
++                amax = av;
++                maxv = v;
++            }
++        }
++        const ggml_fp16_t d_f16 = GGML_CPU_FP32_TO_FP16(maxv / -8.0f);
++        const float       d_f32 = GGML_CPU_FP16_TO_FP32(d_f16);
++        const float       id    = d_f32 != 0.0f ? 1.0f / d_f32 : 0.0f;
++        y[i].d = d_f16;
++        for (int j = 0; j < QK4_0 / 2; ++j) {
++            const int x0 = std::min(15, std::max(0, (int) floorf(x[i * QK4_0 + 0          + j] * id + 8.5f)));
++            const int x1 = std::min(15, std::max(0, (int) floorf(x[i * QK4_0 + QK4_0 / 2  + j] * id + 8.5f)));
++            y[i].qs[j] = (uint8_t) (x0 | (x1 << 4));
++        }
++    }
++}
++
++static float nope_cpu_load_kv_elem(const char * row_ptr, ggml_type type, int32_t d) {
++    switch (type) {
++        case GGML_TYPE_F16:
++            return GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) row_ptr)[d]);
++        case GGML_TYPE_BF16:
++            return GGML_BF16_TO_FP32(((const ggml_bf16_t *) row_ptr)[d]);
++        case GGML_TYPE_F32:
++            return ((const float *) row_ptr)[d];
++        case GGML_TYPE_Q8_0: {
++            const block_q8_0 * bq = (const block_q8_0 *) row_ptr + (d >> 5);
++            return GGML_CPU_FP16_TO_FP32(bq->d) * float(bq->qs[d & 31]);
++        }
++        case GGML_TYPE_Q4_0: {
++            const block_q4_0 * bq = (const block_q4_0 *) row_ptr + (d >> 5);
++            const int sub = d & 31;
++            const uint8_t byte = bq->qs[sub & 15];
++            const int nib = (sub < 16) ? (byte & 0x0F) : (byte >> 4);
++            return GGML_CPU_FP16_TO_FP32(bq->d) * float(nib - 8);
++        }
++        default:
++            return 0.0f;
++    }
++}
++
++static void nope_cpu_budget_plan(int32_t seq_len, int32_t budget_cap,
++                                 bool & is_dense, int32_t & sink_p, int32_t & tail_p, int32_t & dyn_p) {
++    const int32_t b_eff = (budget_cap > 0 && budget_cap < seq_len) ? budget_cap : seq_len;
++    if (b_eff >= seq_len) {
++        is_dense = true;
++        sink_p   = 0;
++        tail_p   = 1;
++        dyn_p    = 0;
++        return;
++    }
++    int32_t sink_tok = 16, tail_tok = 48;
++    if (b_eff >= 4096)      { sink_tok = 64; tail_tok = 448; }
++    else if (b_eff >= 1024) { sink_tok = 64; tail_tok = 192; }
++    else if (b_eff >= 512)  { sink_tok = 64; tail_tok = 128; }
++    else if (b_eff >= 256)  { sink_tok = 64; tail_tok = 64;  }
++    else if (b_eff >= 128)  { sink_tok = 16; tail_tok = 48;  }
++    else {
++        const int32_t anc = std::max<int32_t>(1, (b_eff / 16) / 2);
++        const int32_t sp  = anc >= 3 ? 1 : 0;
++        const int32_t tp  = std::max<int32_t>(1, anc - sp);
++        sink_tok = sp * 16;
++        tail_tok = tp * 16;
++    }
++    is_dense = false;
++    sink_p   = sink_tok / 16;
++    tail_p   = tail_tok / 16;
++    dyn_p    = std::max<int32_t>(0, b_eff - (sink_tok + tail_tok)) / 16;
++}
++
++static void ggml_compute_forward_nope_sub4_update(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    if (params->ith != 0) {
++        return;
++    }
++    const ggml_tensor * k_raw  = dst->src[0];
++    const ggml_tensor * k_norm = dst->src[1];
++    const ggml_tensor * info   = dst->src[2];
++    ggml_tensor       * q4     = dst->src[3];
++    ggml_tensor       * part   = dst->src[4];
++    ggml_tensor       * meta   = dst->src[5];
++
++    const float   rms_eps      = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 0);
++    const int32_t norm_add_one = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
++
++    const int32_t d_idx       = (int32_t) k_raw->ne[0];
++    const int32_t h_kv        = (int32_t) k_raw->ne[1];
++    const int32_t n_tokens    = (int32_t) k_raw->ne[2];
++    const int32_t max_sub4    = (int32_t) q4->ne[1];
++    const int32_t n_seq_slots = (int32_t) q4->ne[3];
++
++    const int32_t * info_d = (const int32_t *) info->data;
++    const float   * kn_d   = (const float *) k_norm->data;
++    std::vector<float> buf(size_t(d_idx), 0.0f);
++
++    for (int32_t s = 0; s < n_seq_slots; ++s) {
++        int32_t * meta_s = (int32_t *) ((char *) meta->data + size_t(s) * meta->nb[1]);
++        for (int32_t t = 0; t < n_tokens; ++t) {
++            if (info_d[size_t(t) * 4 + 2] != s) {
++                continue;
++            }
++            const int32_t pos  = info_d[size_t(t) * 4 + 0];
++            const int32_t u    = pos >> 2;
++            const int32_t slot = pos & 3;
++            if (pos < 0 || u < 0 || u >= max_sub4) {
++                continue;
++            }
++            const int32_t new_mask = (meta_s[1] != 0 && meta_s[0] == u) ? (meta_s[1] | (1 << slot)) : (1 << slot);
++            int cnt = 0;
++            for (int b = 0; b < 4; ++b) {
++                if (new_mask & (1 << b)) {
++                    cnt++;
++                }
++            }
++            for (int32_t g = 0; g < h_kv; ++g) {
++                const float * kr = (const float *) ((const char *) k_raw->data + size_t(g) * k_raw->nb[1] + size_t(t) * k_raw->nb[2]);
++                float * pt_cur = (float *) ((char *) part->data + size_t(slot) * part->nb[1] + size_t(g) * part->nb[2] + size_t(s) * part->nb[3]);
++                memcpy(pt_cur, kr, size_t(d_idx) * sizeof(float));
++
++                float sum_sq = 0.0f;
++                for (int32_t d = 0; d < d_idx; ++d) {
++                    float acc = 0.0f;
++                    for (int b = 0; b < 4; ++b) {
++                        if (new_mask & (1 << b)) {
++                            const float * pt_b = (const float *) ((const char *) part->data + size_t(b) * part->nb[1] + size_t(g) * part->nb[2] + size_t(s) * part->nb[3]);
++                            acc += pt_b[d];
++                        }
++                    }
++                    buf[d]  = acc / float(cnt);
++                    sum_sq += buf[d] * buf[d];
++                }
++                const float rms_inv = 1.0f / sqrtf(sum_sq / float(d_idx) + rms_eps);
++                for (int32_t d = 0; d < d_idx; ++d) {
++                    buf[d] = buf[d] * rms_inv * (kn_d[d] + (norm_add_one ? 1.0f : 0.0f));
++                }
++                block_q4_0 * dst_q4 = (block_q4_0 *) ((char *) q4->data + size_t(u) * q4->nb[1] + size_t(g) * q4->nb[2] + size_t(s) * q4->nb[3]);
++                nope_cpu_quantize_q4_0_row(buf.data(), dst_q4, d_idx);
++            }
++            meta_s[0] = u;
++            meta_s[1] = new_mask;
++        }
++    }
++    ((int32_t *) dst->data)[0] = n_tokens;
++}
++
++static void ggml_compute_forward_nope_dp4a_topk(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    if (params->ith != 0) {
++        return;
++    }
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * q4   = dst->src[1];
++    const ggml_tensor * info = dst->src[2];
++    const ggml_tensor * hw   = dst->src[5];
++
++    const int32_t eff_budget  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
++    const int32_t q_tile_size = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
++    const int32_t qt_start    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
++    const int32_t has_head_w  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 3);
++    const int32_t is_decode   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 4);
++
++    const int32_t d_idx         = (int32_t) q->ne[0];
++    const int32_t h_r           = (int32_t) q->ne[1];
++    const int32_t h_kv          = (int32_t) q->ne[2];
++    const int32_t n_tokens      = (int32_t) q->ne[3];
++    const int32_t max_sub4      = (int32_t) q4->ne[1];
++    const int32_t max_pages     = (int32_t) dst->src[4]->ne[0];
++    const int32_t num_tiles     = (int32_t) dst->ne[1];
++    const int32_t n_seqs_ub     = (int32_t) dst->ne[3];
++    const int32_t max_sel_pages = (int32_t) dst->ne[0] - 1;
++    const float   sm_scale      = 1.0f / sqrtf(float(d_idx));
++    const int32_t n_blks_d      = d_idx / QK4_0;
++
++    const int32_t * info_d = (const int32_t *) info->data;
++
++    for (int32_t s_ub = 0; s_ub < n_seqs_ub; ++s_ub) {
++        for (int32_t r_tile = 0; r_tile < num_tiles; ++r_tile) {
++            std::vector<int32_t> t_idxs;
++            std::vector<int32_t> t_poss;
++            int32_t seq_slot = 0;
++            int32_t t_first = INT32_MAX, t_last = -1;
++            for (int32_t t = 0; t < n_tokens; ++t) {
++                if (info_d[size_t(t) * 4 + 1] != s_ub) {
++                    continue;
++                }
++                const int32_t gp = info_d[size_t(t) * 4 + 0];
++                if (is_decode || (gp / q_tile_size) == (qt_start + r_tile)) {
++                    t_idxs.push_back(t);
++                    t_poss.push_back(gp);
++                    seq_slot = info_d[size_t(t) * 4 + 2];
++                    t_first  = std::min(t_first, gp);
++                    t_last   = std::max(t_last, gp);
++                    if (is_decode) {
++                        break;
++                    }
++                }
++            }
++
++            for (int32_t g = 0; g < h_kv; ++g) {
++                int32_t * dst_col = (int32_t *) ((char *) dst->data + size_t(r_tile) * dst->nb[1] + size_t(g) * dst->nb[2] + size_t(s_ub) * dst->nb[3]);
++                if (t_idxs.empty() || t_last < 0) {
++                    dst_col[0] = 0;
++                    continue;
++                }
++                bool is_dense = true;
++                int32_t sink_p = 0, tail_p = 1, dyn_p = 0;
++                nope_cpu_budget_plan(t_last + 1, eff_budget, is_dense, sink_p, tail_p, dyn_p);
++                const int32_t t_first_p = t_first / 16;
++                const int32_t t_last_p  = std::min(max_pages - 1, t_last / 16);
++                if (is_dense) {
++                    const int32_t cnt = std::min(max_sel_pages, t_last_p + 1);
++                    dst_col[0] = cnt;
++                    for (int32_t p = 0; p < cnt; ++p) {
++                        dst_col[1 + p] = p;
++                    }
++                    continue;
++                }
++
++                const int32_t tail_anchor  = std::max<int32_t>(0, t_last_p + 1 - std::max<int32_t>(1, tail_p));
++                const int32_t t_tail_start = is_decode ? tail_anchor : std::min(t_first_p, tail_anchor);
++                const int32_t cand_end     = std::min(max_pages, std::min(t_tail_start, t_last / 16));
++                const int32_t avail_cand   = std::max<int32_t>(0, cand_end - sink_p);
++                const int32_t k_take       = std::min(avail_cand, dyn_p);
++
++                std::vector<std::pair<float, int32_t>> cand;
++                if (k_take > 0) {
++                    cand.reserve((size_t) avail_cand);
++                    // Quantize Q to Q8_1:
++                    const size_t q_cnt = t_idxs.size();
++                    std::vector<int8_t> q8_buf(q_cnt * size_t(h_r * d_idx), 0);
++                    std::vector<float>  qd_buf(q_cnt * size_t(h_r * n_blks_d), 0.0f);
++                    std::vector<int32_t> qs_buf(q_cnt * size_t(h_r * n_blks_d), 0);
++                    std::vector<float>  hw_buf(q_cnt * size_t(h_r), 1.0f);
++
++                    for (size_t qi = 0; qi < q_cnt; ++qi) {
++                        const int32_t tok = t_idxs[qi];
++                        for (int32_t r = 0; r < h_r; ++r) {
++                            const float * qv = (const float *) ((const char *) q->data + size_t(r) * q->nb[1] + size_t(g) * q->nb[2] + size_t(tok) * q->nb[3]);
++                            const size_t m = qi * size_t(h_r) + size_t(r);
++                            if (has_head_w && hw != nullptr) {
++                                const float * hwc = (const float *) ((const char *) hw->data + size_t(tok) * hw->nb[1]);
++                                const float x = hwc[g * h_r + r] + 0.541324854612918f;
++                                hw_buf[m] = x > 20.0f ? x : log1pf(expf(x));
++                            }
++                            for (int32_t b = 0; b < n_blks_d; ++b) {
++                                float amax = 0.0f;
++                                for (int j = 0; j < 32; ++j) {
++                                    amax = std::max(amax, fabsf(qv[b * 32 + j]));
++                                }
++                                const float d_raw = amax / 127.0f;
++                                const float d_f32 = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(d_raw));
++                                int32_t s8 = 0;
++                                for (int j = 0; j < 32; ++j) {
++                                    const int qv_i = (amax > 0.0f && d_raw > 0.0f)
++                                        ? std::max(-127, std::min(127, (int) nearbyintf(qv[b * 32 + j] / d_raw)))
++                                        : 0;
++                                    q8_buf[m * size_t(d_idx) + size_t(b * 32 + j)] = (int8_t) qv_i;
++                                    s8 += qv_i;
++                                }
++                                qd_buf[m * size_t(n_blks_d) + size_t(b)] = d_f32;
++                                qs_buf[m * size_t(n_blks_d) + size_t(b)] = s8;
++                            }
++                        }
++                    }
++
++                    for (int32_t p = sink_p; p < cand_end; ++p) {
++                        float tile_max = -INFINITY;
++                        for (size_t qi = 0; qi < q_cnt; ++qi) {
++                            if ((p + 1) * 16 > t_poss[qi]) {
++                                continue;
++                            }
++                            float p_max = -INFINITY;
++                            for (int sub = 0; sub < 4; ++sub) {
++                                const int32_t u = p * 4 + sub;
++                                if (u >= max_sub4) {
++                                    continue;
++                                }
++                                const block_q4_0 * bq4 = (const block_q4_0 *) ((const char *) q4->data + size_t(u) * q4->nb[1] + size_t(g) * q4->nb[2] + size_t(seq_slot) * q4->nb[3]);
++                                float s_sub4 = 0.0f;
++                                for (int32_t r = 0; r < h_r; ++r) {
++                                    const size_t m = qi * size_t(h_r) + size_t(r);
++                                    float dot = 0.0f;
++                                    for (int32_t b = 0; b < n_blks_d; ++b) {
++                                        const float d4 = GGML_CPU_FP16_TO_FP32(bq4[b].d);
++                                        const int8_t * q8 = &q8_buf[m * size_t(d_idx) + size_t(b * 32)];
++                                        int32_t sumi = 0;
++                                        for (int j = 0; j < 16; ++j) {
++                                            const uint8_t byte = bq4[b].qs[j];
++                                            sumi += int32_t(byte & 0x0F) * int32_t(q8[j]);
++                                            sumi += int32_t(byte >> 4)   * int32_t(q8[j + 16]);
++                                        }
++                                        dot += d4 * qd_buf[m * size_t(n_blks_d) + size_t(b)] *
++                                               float(sumi - 8 * qs_buf[m * size_t(n_blks_d) + size_t(b)]);
++                                    }
++                                    s_sub4 += std::max(0.0f, dot * sm_scale) * hw_buf[m];
++                                }
++                                p_max = std::max(p_max, s_sub4);
++                            }
++                            tile_max = std::max(tile_max, p_max);
++                        }
++                        if (tile_max > -INFINITY) {
++                            cand.emplace_back(tile_max, p);
++                        }
++                    }
++                    std::partial_sort(cand.begin(), cand.begin() + std::min<size_t>((size_t) k_take, cand.size()), cand.end(),
++                        [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
++                            if (a.first != b.first) {
++                                return a.first > b.first;
++                            }
++                            return a.second < b.second;
++                        });
++                    if ((int32_t) cand.size() > k_take) {
++                        cand.resize((size_t) k_take);
++                    }
++                }
++
++                std::vector<int32_t> sel;
++                sel.reserve((size_t) (sink_p + tail_p + k_take + 4));
++                for (int32_t p = 0; p < std::min(t_last_p + 1, sink_p); ++p) {
++                    sel.push_back(p);
++                }
++                for (const auto & pr : cand) {
++                    sel.push_back(pr.second);
++                }
++                for (int32_t p = std::max(sink_p, t_tail_start); p <= t_last_p; ++p) {
++                    sel.push_back(p);
++                }
++                std::sort(sel.begin(), sel.end());
++                sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
++                const int32_t out_cnt = std::min<int32_t>(max_sel_pages, (int32_t) sel.size());
++                dst_col[0] = out_cnt;
++                for (int32_t i = 0; i < out_cnt; ++i) {
++                    dst_col[1 + i] = sel[(size_t) i];
++                }
++            }
++        }
++    }
++}
++
++static void ggml_compute_forward_nope_p16_attn(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * k    = dst->src[1];
++    const ggml_tensor * v    = dst->src[2];
++    const ggml_tensor * sel  = dst->src[3];
++    const ggml_tensor * p2c  = dst->src[4];
++    const ggml_tensor * info = dst->src[5];
++
++    const float   kq_scale    = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 0);
++    const int32_t is_decode   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
++    const int32_t q_tile_size = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
++    const int32_t qt_start    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 3);
++
++    const int32_t head_dim  = (int32_t) q->ne[0];
++    const int32_t h_q       = (int32_t) q->ne[1];
++    const int32_t n_tokens  = (int32_t) q->ne[2];
++    const int32_t h_kv      = (int32_t) k->ne[1];
++    const int32_t gqa_ratio = h_q / h_kv;
++    const int32_t max_pos   = (int32_t) p2c->ne[0];
++    const bool    v_trans   = v->nb[1] > v->nb[2];
++
++    const int32_t * info_d = (const int32_t *) info->data;
++    const int32_t * p2c_d  = (const int32_t *) p2c->data;
++
++    const int64_t total_work = int64_t(n_tokens) * int64_t(h_q);
++    const int64_t w0 = total_work * params->ith / params->nth;
++    const int64_t w1 = total_work * (params->ith + 1) / params->nth;
++
++    std::vector<float> acc((size_t) head_dim, 0.0f);
++    for (int64_t w = w0; w < w1; ++w) {
++        const int32_t t_tok    = (int32_t) (w / h_q);
++        const int32_t hq       = (int32_t) (w % h_q);
++        const int32_t g        = hq / gqa_ratio;
++        const int32_t t_glob   = info_d[size_t(t_tok) * 4 + 0];
++        const int32_t s_ub     = info_d[size_t(t_tok) * 4 + 1];
++        const int32_t strm_rel = info_d[size_t(t_tok) * 4 + 3];
++        const int32_t r_tile   = is_decode ? 0 : ((t_glob / q_tile_size) - qt_start);
++
++        const int32_t * sel_col = (const int32_t *) ((const char *) sel->data + size_t(r_tile) * sel->nb[1] + size_t(g) * sel->nb[2] + size_t(s_ub) * sel->nb[3]);
++        const int32_t sel_cnt   = sel_col[0];
++        const float * q_row     = (const float *) ((const char *) q->data + size_t(hq) * q->nb[1] + size_t(t_tok) * q->nb[2]);
++        const int32_t * map_row = p2c_d + size_t(s_ub) * size_t(max_pos);
++
++        float m_i = -INFINITY;
++        float l_i = 0.0f;
++        std::fill(acc.begin(), acc.end(), 0.0f);
++
++        for (int32_t idx = 0; idx < sel_cnt; ++idx) {
++            const int32_t page_p = sel_col[1 + idx];
++            for (int intra = 0; intra < 16; ++intra) {
++                const int32_t kp = page_p * 16 + intra;
++                if (kp < 0 || kp > t_glob || kp >= max_pos) {
++                    continue;
++                }
++                const int32_t cell = map_row[kp];
++                if (cell < 0) {
++                    continue;
++                }
++                const char * k_row = (const char *) k->data + size_t(g) * k->nb[1] + size_t(cell) * k->nb[2] + size_t(strm_rel) * k->nb[3];
++                float dot = 0.0f;
++                for (int32_t d = 0; d < head_dim; ++d) {
++                    dot += q_row[d] * nope_cpu_load_kv_elem(k_row, k->type, d);
++                }
++                const float qk     = dot * kq_scale;
++                const float m_new  = std::max(m_i, qk);
++                const float alpha  = m_i > -1.0e30f ? expf(m_i - m_new) : 0.0f;
++                const float pe     = expf(qk - m_new);
++                l_i = l_i * alpha + pe;
++                if (!v_trans) {
++                    const char * v_row = (const char *) v->data + size_t(g) * v->nb[1] + size_t(cell) * v->nb[2] + size_t(strm_rel) * v->nb[3];
++                    for (int32_t d = 0; d < head_dim; ++d) {
++                        acc[(size_t) d] = acc[(size_t) d] * alpha + pe * nope_cpu_load_kv_elem(v_row, v->type, d);
++                    }
++                } else {
++                    for (int32_t d = 0; d < head_dim; ++d) {
++                        const char * v_el = (const char *) v->data + size_t(cell) * v->nb[0] + size_t(g) * v->nb[1] + size_t(d) * v->nb[2] + size_t(strm_rel) * v->nb[3];
++                        acc[(size_t) d] = acc[(size_t) d] * alpha + pe * nope_cpu_load_kv_elem(v_el, v->type, 0);
++                    }
++                }
++                m_i = m_new;
++            }
++        }
++
++        float * dst_tok = (float *) ((char *) dst->data + size_t(t_tok) * dst->nb[1]);
++        const float inv_l = l_i > 0.0f ? 1.0f / l_i : 0.0f;
++        for (int32_t d = 0; d < head_dim; ++d) {
++            dst_tok[hq * head_dim + d] = acc[(size_t) d] * inv_l;
++        }
++    }
++}
++
+ typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+ 
+ static const struct {
+     const char         * id;
+     ggml_internal_op_fun fun;
+ } ggml_internal_ops[] = {
+-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
+-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
++    { "ggml_internal_saxpy",            ggml_compute_forward_internal_saxpy   },
++    { "ggml_internal_top_k_rows",       ggml_compute_forward_top_k_rows       },
++    { "ggml_internal_nope_sub4_update", ggml_compute_forward_nope_sub4_update },
++    { "ggml_internal_nope_dp4a_topk",   ggml_compute_forward_nope_dp4a_topk   },
++    { "ggml_internal_nope_p16_attn",    ggml_compute_forward_nope_p16_attn    },
+ };
+ 
+ static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 71ca337..f310363 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -1,6 +1,7 @@
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+ #include "internal-ops.cuh"
++#include "nope-indexer.cuh"
+ #include "top-k-mask.cuh"
+ 
+ #include <algorithm>
+@@ -1323,8 +1324,11 @@ struct ggml_cuda_internal_op {
+ };
+ 
+ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+-    { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+-    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
++    { "ggml_internal_saxpy",            ggml_cuda_internal_saxpy_supported,            ggml_cuda_internal_saxpy        },
++    { "ggml_internal_top_k_rows",       ggml_cuda_internal_top_k_rows_supported,       ggml_cuda_op_top_k_rows         },
++    { "ggml_internal_nope_sub4_update", ggml_cuda_internal_nope_sub4_update_supported, ggml_cuda_op_nope_sub4_update   },
++    { "ggml_internal_nope_dp4a_topk",   ggml_cuda_internal_nope_dp4a_topk_supported,   ggml_cuda_op_nope_dp4a_topk     },
++    { "ggml_internal_nope_p16_attn",    ggml_cuda_internal_nope_p16_attn_supported,    ggml_cuda_op_nope_p16_attn      },
+ #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
+     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
+diff --git a/ggml/src/ggml-cuda/nope-indexer.cu b/ggml/src/ggml-cuda/nope-indexer.cu
+new file mode 100644
+index 0000000..d1c66b8
+--- /dev/null
++++ b/ggml/src/ggml-cuda/nope-indexer.cu
+@@ -0,0 +1,1714 @@
++#include "common-arch.cuh"
++#include "common-context.cuh"
++#include "common-launch.cuh"
++#include "common-reduce.cuh"
++#include "common-math.cuh"
++#include "convert.cuh"
++#include "quantize.cuh"
++#include "vecdotq.cuh"
++#include "nope-indexer.cuh"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++static constexpr float NOPE_INV_SOFTPLUS_1 = 0.541324854612918f; // ln(e - 1), so softplus(0 + ln(e-1)) == 1.0
++static constexpr int   NOPE_MAX_D_IDX      = 128;
++static constexpr int   NOPE_MAX_BLKS_D     = NOPE_MAX_D_IDX / QK4_0; // 4 for d_idx=128
++static constexpr int   NOPE_MAX_Q_TILE     = 16;
++static constexpr int   NOPE_MAX_H_R        = 8;
++static constexpr int   NOPE_MAX_M          = NOPE_MAX_Q_TILE * NOPE_MAX_H_R; // 128
++
++struct nope_budget_plan_dev {
++    int32_t effective_budget;
++    int32_t is_dense_passthrough;
++    int32_t sink_pages16;
++    int32_t tail_pages16;
++    int32_t slc_dyn_pages16;
++};
++
++static __host__ __device__ __forceinline__ nope_budget_plan_dev nope_compute_budget_plan_dev(
++        const int32_t seq_len,
++        const int32_t budget_cap) {
++    nope_budget_plan_dev plan;
++    const int32_t b_eff = (budget_cap > 0 && budget_cap < seq_len) ? budget_cap : seq_len;
++    plan.effective_budget = b_eff;
++
++    if (b_eff >= seq_len) {
++        const int32_t total_p   = (seq_len + 15) / 16;
++        const int32_t nom_sink  = seq_len < 64 ? seq_len : 64;
++        const int32_t rem_after = seq_len > nom_sink ? (seq_len - nom_sink) : 0;
++        const int32_t tail_cap  = b_eff >= 4096 ? 448 : 192;
++        const int32_t nom_tail  = rem_after < tail_cap ? rem_after : tail_cap;
++        plan.is_dense_passthrough = 1;
++        plan.sink_pages16         = total_p < ((nom_sink + 15) / 16) ? total_p : ((nom_sink + 15) / 16);
++        const int32_t rem_p       = total_p > plan.sink_pages16 ? (total_p - plan.sink_pages16) : 0;
++        plan.tail_pages16         = rem_p < ((nom_tail + 15) / 16) ? rem_p : ((nom_tail + 15) / 16);
++        plan.slc_dyn_pages16      = total_p > (plan.sink_pages16 + plan.tail_pages16)
++                                        ? (total_p - plan.sink_pages16 - plan.tail_pages16) : 0;
++        return plan;
++    }
++
++    int32_t sink_tokens = 16;
++    int32_t tail_tokens = 48;
++    if (b_eff >= 4096) {
++        sink_tokens = 64;
++        tail_tokens = 448;
++    } else if (b_eff >= 1024) {
++        sink_tokens = 64;
++        tail_tokens = 192;
++    } else if (b_eff >= 512) {
++        sink_tokens = 64;
++        tail_tokens = 128;
++    } else if (b_eff >= 256) {
++        sink_tokens = 64;
++        tail_tokens = 64;
++    } else if (b_eff >= 128) {
++        sink_tokens = 16;
++        tail_tokens = 48;
++    } else {
++        const int32_t half_p = (b_eff / 16) / 2;
++        const int32_t anc_p  = half_p > 1 ? half_p : 1;
++        const int32_t sp     = anc_p >= 3 ? 1 : 0;
++        const int32_t tp     = (anc_p - sp) > 1 ? (anc_p - sp) : 1;
++        sink_tokens = sp * 16;
++        tail_tokens = tp * 16;
++    }
++
++    const int32_t anchor_tokens = sink_tokens + tail_tokens;
++    plan.is_dense_passthrough = 0;
++    plan.sink_pages16         = sink_tokens / 16;
++    plan.tail_pages16         = tail_tokens / 16;
++    plan.slc_dyn_pages16      = b_eff > anchor_tokens ? ((b_eff - anchor_tokens) / 16) : 0;
++    return plan;
++}
++
++static __device__ __forceinline__ float nope_softplus_unit_dev(const float raw_x) {
++    const float x = raw_x + NOPE_INV_SOFTPLUS_1;
++    return x > 20.0f ? x : log1pf(expf(x));
++}
++
++static __device__ __forceinline__ uint32_t nope_float_to_sortable_u32(float f) {
++    f = (f == 0.0f) ? 0.0f : f;
++    const uint32_t u = __float_as_uint(f);
++    return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
++}
++
++// Bit-exact warp-level GGML Q4_0 quantizer (32 lanes -> 1 block_q4_0 = 18 B),
++// matching llama.cpp quantize_row_q4_0_ref & PyTorch quantize_ggml_q4_0_summary (lowest-index argmax tie-break).
++static __device__ __forceinline__ void nope_warp_quantize_q4_0_block(
++        const float val,
++        const int   lane,
++        block_q4_0 * dst_blk) {
++    float max_a = fabsf(val);
++    int   max_l = lane;
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1) {
++        const float oa = __shfl_xor_sync(0xffffffff, max_a, offset);
++        const int   ol = __shfl_xor_sync(0xffffffff, max_l, offset);
++        if (oa > max_a || (oa == max_a && ol < max_l)) {
++            max_a = oa;
++            max_l = ol;
++        }
++    }
++    const float signed_max = __shfl_sync(0xffffffff, val, max_l);
++    const half  d_f16      = __float2half(signed_max / -8.0f);
++    const float d_f32      = __half2float(d_f16);
++    const float inv_d      = (d_f32 != 0.0f) ? (1.0f / d_f32) : 0.0f;
++    const float qf         = floorf(val * inv_d + 8.5f);
++    const int   qi         = min(15, max(0, (int) qf));
++    const int   qi_hi      = __shfl_down_sync(0xffffffff, qi, 16);
++
++    if (lane < 16) {
++        dst_blk->qs[lane] = (uint8_t) (qi | (qi_hi << 4));
++    }
++    if (lane == 0) {
++        dst_blk->d = d_f16;
++    }
++}
++
++// ==============================================================================
++// Op 1: ggml_internal_nope_sub4_update
++// Fused O(1) decode & prefill 4-token linear mean + folded k_norm -> Q4_0 (72 B/vec)
++// ==============================================================================
++
++static __global__ void nope_sub4_decode_o1_kernel(
++        const char * __restrict__ k_raw_base,
++        const float * __restrict__ k_norm_w,
++        const int32_t * __restrict__ ub_seq_info,
++        char * __restrict__ q4_base,
++        char * __restrict__ part_base,
++        char * __restrict__ meta_base,
++        const int32_t d_idx,
++        const int32_t h_kv,
++        const int32_t max_sub4,
++        const size_t  nb_kr1,
++        const size_t  nb_q4_1, const size_t nb_q4_2, const size_t nb_q4_3,
++        const size_t  nb_pt_1, const size_t nb_pt_2, const size_t nb_pt_3,
++        const size_t  nb_mt_1,
++        const float   rms_eps,
++        const int32_t norm_add_one,
++        int32_t * __restrict__ dst_dep) {
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    if (tid >= d_idx) {
++        return;
++    }
++
++    const int32_t pos      = ub_seq_info[0];
++    const int32_t seq_slot = ub_seq_info[2];
++    const int32_t u        = pos >> 2;
++    const int32_t slot     = pos & 3;
++
++    if (pos < 0 || u < 0 || u >= max_sub4) {
++        if (tid == 0) {
++            dst_dep[0] = 0;
++        }
++        return;
++    }
++
++    int32_t * meta = (int32_t *) (meta_base + size_t(seq_slot) * nb_mt_1);
++    const int32_t prev_u    = meta[0];
++    const int32_t prev_mask = meta[1];
++    const int32_t new_mask  = (prev_mask != 0 && prev_u == u) ? (prev_mask | (1 << slot)) : (1 << slot);
++    const float   inv_cnt   = 1.0f / float(__popc((uint32_t) new_mask));
++    const float   w_norm    = k_norm_w[tid] + (norm_add_one ? 1.0f : 0.0f);
++
++    __shared__ float warp_sq[NOPE_MAX_BLKS_D];
++
++    for (int32_t g = 0; g < h_kv; ++g) {
++        const float * kr_row = (const float *) (k_raw_base + size_t(g) * nb_kr1);
++        const float   cur_v  = kr_row[tid];
++
++        float * pt_slot_cur = (float *) (part_base + size_t(slot) * nb_pt_1 + size_t(g) * nb_pt_2 + size_t(seq_slot) * nb_pt_3);
++        pt_slot_cur[tid] = cur_v;
++
++        float acc = 0.0f;
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            if (new_mask & (1 << s)) {
++                if (s == slot) {
++                    acc += cur_v;
++                } else {
++                    const float * pt_s = (const float *) (part_base + size_t(s) * nb_pt_1 + size_t(g) * nb_pt_2 + size_t(seq_slot) * nb_pt_3);
++                    acc += pt_s[tid];
++                }
++            }
++        }
++        const float k_mean = acc * inv_cnt;
++        float sq = warp_reduce_sum(k_mean * k_mean);
++        if (lane == 0) {
++            warp_sq[warp] = sq;
++        }
++        __syncthreads();
++
++        float total_sq = 0.0f;
++        const int n_warps = d_idx >> 5;
++        for (int w = 0; w < n_warps; ++w) {
++            total_sq += warp_sq[w];
++        }
++        const float rms_inv = rsqrtf(total_sq / float(d_idx) + rms_eps);
++        const float k_bar   = k_mean * rms_inv * w_norm;
++
++        block_q4_0 * dst_q4 = (block_q4_0 *) (q4_base + size_t(u) * nb_q4_1 + size_t(g) * nb_q4_2 + size_t(seq_slot) * nb_q4_3);
++        nope_warp_quantize_q4_0_block(k_bar, lane, dst_q4 + warp);
++        __syncthreads();
++    }
++
++    if (tid == 0) {
++        meta[0]    = u;
++        meta[1]    = new_mask;
++        dst_dep[0] = u + 1;
++    }
++}
++
++static __global__ void nope_sub4_prefill_pool_kernel(
++        const char * __restrict__ k_raw_base,
++        const float * __restrict__ k_norm_w,
++        const int32_t * __restrict__ ub_seq_info,
++        char * __restrict__ q4_base,
++        const char * __restrict__ part_base,
++        const char * __restrict__ meta_base,
++        const int32_t n_tokens,
++        const int32_t d_idx,
++        const int32_t h_kv,
++        const int32_t max_sub4,
++        const int32_t u_min_global,
++        const size_t  nb_kr1,  const size_t nb_kr2,
++        const size_t  nb_q4_1, const size_t nb_q4_2, const size_t nb_q4_3,
++        const size_t  nb_pt_1, const size_t nb_pt_2, const size_t nb_pt_3,
++        const size_t  nb_mt_1,
++        const float   rms_eps,
++        const int32_t norm_add_one) {
++    const int tid      = threadIdx.x;
++    const int warp     = tid >> 5;
++    const int lane     = tid & 31;
++    const int32_t u        = u_min_global + (int32_t) blockIdx.x;
++    const int32_t seq_slot = (int32_t) blockIdx.y;
++
++    if (tid >= d_idx || u < 0 || u >= max_sub4) {
++        return;
++    }
++
++    __shared__ int32_t slot_t_idx[4];
++    __shared__ int32_t s_cur_mask;
++    __shared__ int32_t s_prev_mask;
++    __shared__ float   warp_sq[NOPE_MAX_BLKS_D];
++
++    if (tid < 4) {
++        slot_t_idx[tid] = -1;
++    }
++    if (tid == 0) {
++        const int32_t * meta = (const int32_t *) (meta_base + size_t(seq_slot) * nb_mt_1);
++        s_prev_mask = (meta[1] != 0 && meta[0] == u) ? meta[1] : 0;
++        s_cur_mask  = 0;
++    }
++    __syncthreads();
++
++    // Fast O(1) check when ubatch is single-sequence contiguous positions; general scan fallback otherwise:
++    if (tid == 0) {
++        const int32_t p0 = ub_seq_info[0];
++        const int32_t s0 = ub_seq_info[2];
++        const int32_t pn = ub_seq_info[size_t(n_tokens - 1) * 4 + 0];
++        const int32_t sn = ub_seq_info[size_t(n_tokens - 1) * 4 + 2];
++        int32_t cmask = 0;
++        if (s0 == seq_slot && sn == seq_slot && pn - p0 == n_tokens - 1) {
++#pragma unroll
++            for (int sl = 0; sl < 4; ++sl) {
++                const int32_t target_p = u * 4 + sl;
++                const int32_t t_idx    = target_p - p0;
++                if (t_idx >= 0 && t_idx < n_tokens && ub_seq_info[size_t(t_idx) * 4 + 0] == target_p &&
++                    ub_seq_info[size_t(t_idx) * 4 + 2] == seq_slot) {
++                    slot_t_idx[sl] = t_idx;
++                    cmask |= (1 << sl);
++                }
++            }
++        } else {
++            for (int32_t t = 0; t < n_tokens; ++t) {
++                if (ub_seq_info[size_t(t) * 4 + 2] != seq_slot) {
++                    continue;
++                }
++                const int32_t p = ub_seq_info[size_t(t) * 4 + 0];
++                if ((p >> 2) == u) {
++                    const int sl = p & 3;
++                    slot_t_idx[sl] = t;
++                    cmask |= (1 << sl);
++                }
++            }
++        }
++        s_cur_mask = cmask;
++    }
++    __syncthreads();
++
++    const int32_t cmask = s_cur_mask;
++    if (cmask == 0) {
++        return;
++    }
++    const int32_t full_mask = cmask | s_prev_mask;
++    const float   inv_cnt   = 1.0f / float(__popc((uint32_t) full_mask));
++    const float   w_norm    = k_norm_w[tid] + (norm_add_one ? 1.0f : 0.0f);
++    const int     n_warps   = d_idx >> 5;
++
++    for (int32_t g = 0; g < h_kv; ++g) {
++        float acc = 0.0f;
++#pragma unroll
++        for (int sl = 0; sl < 4; ++sl) {
++            const int32_t t_idx = slot_t_idx[sl];
++            if (t_idx >= 0) {
++                const float * kr = (const float *) (k_raw_base + size_t(g) * nb_kr1 + size_t(t_idx) * nb_kr2);
++                acc += kr[tid];
++            } else if (s_prev_mask & (1 << sl)) {
++                const float * pt = (const float *) (part_base + size_t(sl) * nb_pt_1 + size_t(g) * nb_pt_2 + size_t(seq_slot) * nb_pt_3);
++                acc += pt[tid];
++            }
++        }
++        const float k_mean = acc * inv_cnt;
++        const float sq     = warp_reduce_sum(k_mean * k_mean);
++        if (lane == 0) {
++            warp_sq[warp] = sq;
++        }
++        __syncthreads();
++
++        float total_sq = 0.0f;
++        for (int w = 0; w < n_warps; ++w) {
++            total_sq += warp_sq[w];
++        }
++        const float rms_inv = rsqrtf(total_sq / float(d_idx) + rms_eps);
++        const float k_bar   = k_mean * rms_inv * w_norm;
++
++        block_q4_0 * dst_q4 = (block_q4_0 *) (q4_base + size_t(u) * nb_q4_1 + size_t(g) * nb_q4_2 + size_t(seq_slot) * nb_q4_3);
++        nope_warp_quantize_q4_0_block(k_bar, lane, dst_q4 + warp);
++        __syncthreads();
++    }
++}
++
++static __global__ void nope_sub4_prefill_commit_tail_kernel(
++        const char * __restrict__ k_raw_base,
++        const int32_t * __restrict__ ub_seq_info,
++        char * __restrict__ part_base,
++        char * __restrict__ meta_base,
++        const int32_t n_tokens,
++        const int32_t d_idx,
++        const int32_t h_kv,
++        const int32_t max_sub4,
++        const size_t  nb_kr1,  const size_t nb_kr2,
++        const size_t  nb_pt_1, const size_t nb_pt_2, const size_t nb_pt_3,
++        const size_t  nb_mt_1,
++        int32_t * __restrict__ dst_dep) {
++    const int tid          = threadIdx.x;
++    const int32_t seq_slot = (int32_t) blockIdx.x;
++    if (tid >= d_idx) {
++        return;
++    }
++
++    __shared__ int32_t s_u_max;
++    __shared__ int32_t s_slot_t[4];
++    __shared__ int32_t s_cmask;
++
++    if (tid < 4) {
++        s_slot_t[tid] = -1;
++    }
++    if (tid == 0) {
++        int32_t p_max = -1;
++        for (int32_t t = 0; t < n_tokens; ++t) {
++            if (ub_seq_info[size_t(t) * 4 + 2] == seq_slot) {
++                const int32_t p = ub_seq_info[size_t(t) * 4 + 0];
++                if (p > p_max) {
++                    p_max = p;
++                }
++            }
++        }
++        const int32_t u_max = p_max >= 0 ? (p_max >> 2) : -1;
++        s_u_max = u_max;
++        int32_t cmask = 0;
++        if (u_max >= 0 && u_max < max_sub4) {
++            for (int32_t t = 0; t < n_tokens; ++t) {
++                if (ub_seq_info[size_t(t) * 4 + 2] == seq_slot) {
++                    const int32_t p = ub_seq_info[size_t(t) * 4 + 0];
++                    if ((p >> 2) == u_max) {
++                        const int sl = p & 3;
++                        s_slot_t[sl] = t;
++                        cmask |= (1 << sl);
++                    }
++                }
++            }
++        }
++        s_cmask = cmask;
++    }
++    __syncthreads();
++
++    const int32_t u_max = s_u_max;
++    const int32_t cmask = s_cmask;
++    if (u_max < 0 || u_max >= max_sub4 || cmask == 0) {
++        if (seq_slot == 0 && tid == 0) {
++            dst_dep[0] = n_tokens;
++        }
++        return;
++    }
++
++    int32_t * meta = (int32_t *) (meta_base + size_t(seq_slot) * nb_mt_1);
++    const int32_t prev_u    = meta[0];
++    const int32_t prev_mask = meta[1];
++    const int32_t new_mask  = (prev_mask != 0 && prev_u == u_max) ? (prev_mask | cmask) : cmask;
++
++    for (int32_t g = 0; g < h_kv; ++g) {
++#pragma unroll
++        for (int sl = 0; sl < 4; ++sl) {
++            const int32_t t_idx = s_slot_t[sl];
++            if (t_idx >= 0) {
++                const float * kr = (const float *) (k_raw_base + size_t(g) * nb_kr1 + size_t(t_idx) * nb_kr2);
++                float * pt = (float *) (part_base + size_t(sl) * nb_pt_1 + size_t(g) * nb_pt_2 + size_t(seq_slot) * nb_pt_3);
++                pt[tid] = kr[tid];
++            }
++        }
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        meta[0] = u_max;
++        meta[1] = new_mask;
++        if (seq_slot == 0) {
++            dst_dep[0] = u_max + 1;
++        }
++    }
++}
++
++bool ggml_cuda_internal_nope_sub4_update_supported(const ggml_tensor * op) {
++    const ggml_tensor * k_raw  = op->src[0];
++    const ggml_tensor * k_norm = op->src[1];
++    const ggml_tensor * info   = op->src[2];
++    const ggml_tensor * q4     = op->src[3];
++    const ggml_tensor * part   = op->src[4];
++    const ggml_tensor * meta   = op->src[5];
++
++    return op->type == GGML_TYPE_I32 &&
++        k_raw != nullptr && k_norm != nullptr && info != nullptr && q4 != nullptr && part != nullptr && meta != nullptr &&
++        k_raw->type == GGML_TYPE_F32 && k_norm->type == GGML_TYPE_F32 &&
++        info->type == GGML_TYPE_I32 && q4->type == GGML_TYPE_Q4_0 &&
++        part->type == GGML_TYPE_F32 && meta->type == GGML_TYPE_I32 &&
++        k_raw->ne[0] % QK4_0 == 0 && k_raw->ne[0] <= NOPE_MAX_D_IDX &&
++        k_raw->nb[0] == sizeof(float) && k_norm->nb[0] == sizeof(float);
++}
++
++void ggml_cuda_op_nope_sub4_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * k_raw  = dst->src[0];
++    const ggml_tensor * k_norm = dst->src[1];
++    const ggml_tensor * info   = dst->src[2];
++    ggml_tensor       * q4     = dst->src[3];
++    ggml_tensor       * part   = dst->src[4];
++    ggml_tensor       * meta   = dst->src[5];
++
++    float rms_eps = 1e-5f;
++    memcpy(&rms_eps, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], sizeof(float));
++    const int32_t norm_add_one = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    const int32_t u_min_hint   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
++    const int32_t u_cnt_hint   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3];
++
++    const int32_t d_idx       = (int32_t) k_raw->ne[0];
++    const int32_t h_kv        = (int32_t) k_raw->ne[1];
++    const int32_t n_tokens    = (int32_t) k_raw->ne[2];
++    const int32_t max_sub4    = (int32_t) q4->ne[1];
++    const int32_t n_seq_slots = (int32_t) q4->ne[3];
++
++    cudaStream_t stream = ctx.stream();
++    if (n_tokens <= 0) {
++        return;
++    }
++
++    if (n_tokens == 1) {
++        nope_sub4_decode_o1_kernel<<<1, d_idx, 0, stream>>>(
++                (const char *) k_raw->data,
++                (const float *) k_norm->data,
++                (const int32_t *) info->data,
++                (char *) q4->data,
++                (char *) part->data,
++                (char *) meta->data,
++                d_idx, h_kv, max_sub4,
++                k_raw->nb[1],
++                q4->nb[1], q4->nb[2], q4->nb[3],
++                part->nb[1], part->nb[2], part->nb[3],
++                meta->nb[1],
++                rms_eps, norm_add_one,
++                (int32_t *) dst->data);
++        return;
++    }
++
++    const int32_t u_start = u_cnt_hint > 0 ? std::max<int32_t>(0, u_min_hint) : 0;
++    const int32_t u_count = u_cnt_hint > 0 ? std::min<int32_t>(u_cnt_hint, max_sub4 - u_start) : max_sub4;
++    if (u_count > 0) {
++        const dim3 grid_pool((uint32_t) u_count, (uint32_t) n_seq_slots, 1);
++        nope_sub4_prefill_pool_kernel<<<grid_pool, d_idx, 0, stream>>>(
++                (const char *) k_raw->data,
++                (const float *) k_norm->data,
++                (const int32_t *) info->data,
++                (char *) q4->data,
++                (const char *) part->data,
++                (const char *) meta->data,
++                n_tokens, d_idx, h_kv, max_sub4, u_start,
++                k_raw->nb[1], k_raw->nb[2],
++                q4->nb[1], q4->nb[2], q4->nb[3],
++                part->nb[1], part->nb[2], part->nb[3],
++                meta->nb[1],
++                rms_eps, norm_add_one);
++    }
++    nope_sub4_prefill_commit_tail_kernel<<<(uint32_t) n_seq_slots, d_idx, 0, stream>>>(
++            (const char *) k_raw->data,
++            (const int32_t *) info->data,
++            (char *) part->data,
++            (char *) meta->data,
++            n_tokens, d_idx, h_kv, max_sub4,
++            k_raw->nb[1], k_raw->nb[2],
++            part->nb[1], part->nb[2], part->nb[3],
++            meta->nb[1],
++            (int32_t *) dst->data);
++}
++
++// ==============================================================================
++// Op 2: ggml_internal_nope_dp4a_topk
++// On-the-fly Q8_1 query quantization + hardware __dp4a (Q8_1 x Q4_0) 4x4->P=16
++// page scoring + 4-pass IEEE-754 GPU Radix Top-K united with Sink+Tail anchors
++// ==============================================================================
++
++static __device__ void nope_find_tile_tokens_dev(
++        const int32_t * __restrict__ ub_seq_info,
++        const int32_t n_tokens,
++        const int32_t s_ub,
++        const int32_t r_tile,
++        const int32_t qt_start,
++        const int32_t q_tile_size,
++        const int32_t is_decode,
++        int32_t * out_t_idx,
++        int32_t * out_t_pos,
++        int32_t * out_cnt,
++        int32_t * out_seq_slot,
++        int32_t * out_t_first,
++        int32_t * out_t_last) {
++    int32_t cnt      = 0;
++    int32_t seq_slot = 0;
++    int32_t t_first  = INT32_MAX;
++    int32_t t_last   = -1;
++
++    if (is_decode) {
++        for (int32_t t = 0; t < n_tokens; ++t) {
++            if (ub_seq_info[size_t(t) * 4 + 1] == s_ub) {
++                const int32_t p = ub_seq_info[size_t(t) * 4 + 0];
++                out_t_idx[0] = t;
++                out_t_pos[0] = p;
++                cnt          = 1;
++                seq_slot     = ub_seq_info[size_t(t) * 4 + 2];
++                t_first      = p;
++                t_last       = p;
++                break;
++            }
++        }
++    } else {
++        const int32_t qt_g = qt_start + r_tile;
++        const int32_t p0   = ub_seq_info[0];
++        const int32_t su0  = ub_seq_info[1];
++        const int32_t pn   = ub_seq_info[size_t(n_tokens - 1) * 4 + 0];
++        const int32_t sun  = ub_seq_info[size_t(n_tokens - 1) * 4 + 1];
++
++        if (su0 == s_ub && sun == s_ub && pn - p0 == n_tokens - 1) {
++            seq_slot = ub_seq_info[2];
++            const int32_t g0 = max(p0, qt_g * q_tile_size);
++            const int32_t g1 = min(p0 + n_tokens, (qt_g + 1) * q_tile_size);
++            for (int32_t gp = g0; gp < g1 && cnt < NOPE_MAX_Q_TILE; ++gp) {
++                const int32_t t = gp - p0;
++                out_t_idx[cnt] = t;
++                out_t_pos[cnt] = gp;
++                cnt++;
++                t_first = min(t_first, gp);
++                t_last  = max(t_last, gp);
++            }
++        } else {
++            for (int32_t t = 0; t < n_tokens && cnt < NOPE_MAX_Q_TILE; ++t) {
++                if (ub_seq_info[size_t(t) * 4 + 1] != s_ub) {
++                    continue;
++                }
++                const int32_t gp = ub_seq_info[size_t(t) * 4 + 0];
++                if ((gp / q_tile_size) == qt_g) {
++                    out_t_idx[cnt] = t;
++                    out_t_pos[cnt] = gp;
++                    seq_slot       = ub_seq_info[size_t(t) * 4 + 2];
++                    cnt++;
++                    t_first = min(t_first, gp);
++                    t_last  = max(t_last, gp);
++                }
++            }
++        }
++    }
++
++    *out_cnt      = cnt;
++    *out_seq_slot = seq_slot;
++    *out_t_first  = cnt > 0 ? t_first : 0;
++    *out_t_last   = cnt > 0 ? t_last  : -1;
++}
++
++__launch_bounds__(128, 2)
++static __global__ void nope_dp4a_score_tiles_kernel(
++        const char * __restrict__ q_base,
++        const char * __restrict__ q4_base,
++        const int32_t * __restrict__ ub_seq_info,
++        const char * __restrict__ raw_hw_base,
++        float * __restrict__ tile_scores,
++        const int32_t d_idx,
++        const int32_t h_r,
++        const int32_t h_kv,
++        const int32_t n_tokens,
++        const int32_t max_sub4,
++        const int32_t max_pages,
++        const int32_t num_tiles,
++        const int32_t eff_budget,
++        const int32_t q_tile_size,
++        const int32_t qt_start,
++        const int32_t is_decode,
++        const int32_t has_head_w,
++        const size_t  nb_q1, const size_t nb_q2, const size_t nb_q3,
++        const size_t  nb_q4_1, const size_t nb_q4_2, const size_t nb_q4_3,
++        const size_t  nb_hw1,
++        const float   sm_scale) {
++    const int tid      = threadIdx.x; // 0..127 (32 pages x 4 sub-blocks per page)
++    const int warp     = tid >> 5;
++    const int lane     = tid & 31;
++    const int32_t p_cta_0 = (int32_t) blockIdx.x * 32;
++    const int32_t r_tile  = (int32_t) blockIdx.y;
++    const int32_t gs      = (int32_t) blockIdx.z;
++    const int32_t g       = gs % h_kv;
++    const int32_t s_ub    = gs / h_kv;
++
++    __shared__ int32_t s_t_idx[NOPE_MAX_Q_TILE];
++    __shared__ int32_t s_t_pos[NOPE_MAX_Q_TILE];
++    __shared__ int32_t s_meta[6]; // [q_cnt, seq_slot, t_first, t_last, sink_p, cand_end]
++
++    if (tid == 0) {
++        int32_t q_cnt = 0, seq_slot = 0, t_first = 0, t_last = -1;
++        nope_find_tile_tokens_dev(
++                ub_seq_info, n_tokens, s_ub, r_tile, qt_start, q_tile_size, is_decode,
++                s_t_idx, s_t_pos, &q_cnt, &seq_slot, &t_first, &t_last);
++
++        int32_t sink_p   = 0;
++        int32_t cand_end = 0;
++        if (q_cnt > 0 && t_last >= 0) {
++            const nope_budget_plan_dev plan = nope_compute_budget_plan_dev(t_last + 1, eff_budget);
++            if (!plan.is_dense_passthrough) {
++                const int32_t tail_p          = plan.tail_pages16 > 1 ? plan.tail_pages16 : 1;
++                const int32_t t_first_p       = t_first / 16;
++                const int32_t t_last_p        = t_last / 16;
++                const int32_t tail_anchor     = (t_last_p + 1 - tail_p) > 0 ? (t_last_p + 1 - tail_p) : 0;
++                const int32_t t_tail_start    = is_decode ? tail_anchor : min(t_first_p, tail_anchor);
++                const int32_t max_completed_p = t_last / 16;
++                sink_p   = plan.sink_pages16;
++                cand_end = min(max_pages, min(t_tail_start, max_completed_p));
++            }
++        }
++        s_meta[0] = q_cnt;
++        s_meta[1] = seq_slot;
++        s_meta[2] = t_first;
++        s_meta[3] = t_last;
++        s_meta[4] = sink_p;
++        s_meta[5] = cand_end;
++    }
++    __syncthreads();
++
++    const int32_t q_cnt    = s_meta[0];
++    const int32_t seq_slot = s_meta[1];
++    const int32_t sink_p   = s_meta[4];
++    const int32_t cand_end = s_meta[5];
++
++    const int32_t page_p  = p_cta_0 + (tid >> 2);
++    float * out_row       = tile_scores + (size_t(s_ub * h_kv + g) * size_t(num_tiles) + size_t(r_tile)) * size_t(max_pages);
++    const int32_t p_cta_1 = min(max_pages, p_cta_0 + 32);
++
++    // Fast CTA early-exit outside active dynamic candidate window [sink_p, cand_end):
++    if (q_cnt <= 0 || cand_end <= sink_p || p_cta_1 <= sink_p || p_cta_0 >= cand_end) {
++        if ((tid & 3) == 0 && page_p < max_pages) {
++            out_row[page_p] = -INFINITY;
++        }
++        return;
++    }
++
++    const int32_t n_blks_d = d_idx / QK4_0;
++    const int32_t total_m  = q_cnt * h_r;
++
++    // On-the-fly Q8_1 quantization of tile queries directly into broadcast shared memory:
++    __shared__ int32_t q_u_smem[NOPE_MAX_M][NOPE_MAX_BLKS_D][8];
++    __shared__ float   q_d_smem[NOPE_MAX_M][NOPE_MAX_BLKS_D];
++    __shared__ int32_t q_s_smem[NOPE_MAX_M][NOPE_MAX_BLKS_D];
++    __shared__ float   w_smem[NOPE_MAX_M];
++
++    const int32_t total_q_blks = total_m * n_blks_d;
++    for (int32_t jb = warp; jb < total_q_blks; jb += 4) {
++        const int32_t m       = jb / n_blks_d;
++        const int32_t b       = jb % n_blks_d;
++        const int32_t qi_t    = m / h_r;
++        const int32_t r_idx   = m % h_r;
++        const int32_t tok_idx = s_t_idx[qi_t];
++
++        const float * q_vec = (const float *) (q_base + size_t(r_idx) * nb_q1 + size_t(g) * nb_q2 + size_t(tok_idx) * nb_q3);
++        const float   qf    = q_vec[b * 32 + lane];
++        const float   amax  = warp_reduce_max(fabsf(qf));
++        const float   d_raw = amax / 127.0f;
++        const half    d_f16 = __float2half(d_raw);
++        const float   d_f32 = __half2float(d_f16);
++        const int     q8_i  = (amax > 0.0f && d_raw > 0.0f)
++                                  ? max(-127, min(127, __float2int_rn(qf / d_raw)))
++                                  : 0;
++        const int     s_q8  = warp_reduce_sum(q8_i);
++
++        int8_t * qs_dst = (int8_t *) &q_u_smem[m][b][0];
++        qs_dst[lane] = (int8_t) q8_i;
++        if (lane == 0) {
++            q_d_smem[m][b] = d_f32;
++            q_s_smem[m][b] = s_q8;
++        }
++    }
++
++    for (int32_t m = tid; m < total_m; m += 128) {
++        if (has_head_w && raw_hw_base != nullptr) {
++            const int32_t qi_t    = m / h_r;
++            const int32_t r_idx   = m % h_r;
++            const int32_t tok_idx = s_t_idx[qi_t];
++            const float * hw_col  = (const float *) (raw_hw_base + size_t(tok_idx) * nb_hw1);
++            w_smem[m] = nope_softplus_unit_dev(hw_col[g * h_r + r_idx]);
++        } else {
++            w_smem[m] = 1.0f;
++        }
++    }
++    __syncthreads();
++
++    // Load Q4_0 sub-block key into registers once & score against all Q8_1 tile queries via __dp4a:
++    const int32_t u       = p_cta_0 * 4 + tid;
++    const bool    u_valid = (page_p >= sink_p) && (page_p < cand_end) && (u < max_sub4);
++
++    float d4[NOPE_MAX_BLKS_D];
++    int   v_packed[NOPE_MAX_BLKS_D][4];
++    if (u_valid) {
++        const block_q4_0 * bq4 = (const block_q4_0 *) (q4_base + size_t(u) * nb_q4_1 + size_t(g) * nb_q4_2 + size_t(seq_slot) * nb_q4_3);
++        for (int b = 0; b < n_blks_d; ++b) {
++            d4[b] = __half2float(bq4[b].d);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                v_packed[b][i] = get_int_b2(bq4[b].qs, i);
++            }
++        }
++    }
++
++    float tile_max = -INFINITY;
++    for (int32_t qi_t = 0; qi_t < q_cnt; ++qi_t) {
++        float s_sub4 = 0.0f;
++        if (u_valid) {
++            for (int32_t r_idx = 0; r_idx < h_r; ++r_idx) {
++                const int32_t m = qi_t * h_r + r_idx;
++                float dot = 0.0f;
++                for (int b = 0; b < n_blks_d; ++b) {
++                    int sumi = 0;
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        const int vi0 = (v_packed[b][i] >> 0) & 0x0F0F0F0F;
++                        const int vi1 = (v_packed[b][i] >> 4) & 0x0F0F0F0F;
++                        sumi = ggml_cuda_dp4a(vi0, q_u_smem[m][b][i],     sumi);
++                        sumi = ggml_cuda_dp4a(vi1, q_u_smem[m][b][i + 4], sumi);
++                    }
++                    dot += d4[b] * q_d_smem[m][b] * float(sumi - 8 * q_s_smem[m][b]);
++                }
++                const float act = fmaxf(dot * sm_scale, 0.0f) * w_smem[m];
++                s_sub4 += act;
++            }
++        } else {
++            s_sub4 = -INFINITY;
++        }
++
++        // 4-subblock max -> physical P=16 page score:
++        float s_page = fmaxf(s_sub4, __shfl_xor_sync(0xffffffff, s_sub4, 1));
++        s_page       = fmaxf(s_page, __shfl_xor_sync(0xffffffff, s_page, 2));
++
++        // Strict per-token causal completion BEFORE tile-max coalescing:
++        const int32_t t_glob = s_t_pos[qi_t];
++        if ((page_p + 1) * 16 > t_glob) {
++            s_page = -INFINITY;
++        }
++        tile_max = fmaxf(tile_max, s_page);
++    }
++
++    if ((tid & 3) == 0 && page_p < max_pages) {
++        out_row[page_p] = (page_p >= sink_p && page_p < cand_end) ? tile_max : -INFINITY;
++    }
++}
++
++__launch_bounds__(256, 1)
++static __global__ void nope_gpu_topk_pages_kernel(
++        const float * __restrict__ tile_scores,
++        const int32_t * __restrict__ ub_seq_info,
++        int32_t * __restrict__ dst_sel,
++        const int32_t n_tokens,
++        const int32_t h_kv,
++        const int32_t max_pages,
++        const int32_t num_tiles,
++        const int32_t max_sel_pages,
++        const int32_t eff_budget,
++        const int32_t q_tile_size,
++        const int32_t qt_start,
++        const int32_t is_decode,
++        const size_t  sd1, const size_t sd2, const size_t sd3) {
++    const int tid        = threadIdx.x;
++    const int warp       = tid >> 5;
++    const int lane       = tid & 31;
++    const int32_t r_tile = (int32_t) blockIdx.x;
++    const int32_t g      = (int32_t) blockIdx.y;
++    const int32_t s_ub   = (int32_t) blockIdx.z;
++
++    int32_t * dst_col = (int32_t *) ((char *) dst_sel + size_t(r_tile) * sd1 + size_t(g) * sd2 + size_t(s_ub) * sd3);
++    const float * score_row = tile_scores + (size_t(s_ub * h_kv + g) * size_t(num_tiles) + size_t(r_tile)) * size_t(max_pages);
++
++    __shared__ int32_t  s_t_idx[NOPE_MAX_Q_TILE];
++    __shared__ int32_t  s_t_pos[NOPE_MAX_Q_TILE];
++    __shared__ int32_t  s_meta[8];
++    __shared__ int32_t  hist[256];
++    __shared__ uint32_t s_prefix;
++    __shared__ uint32_t s_mask;
++    __shared__ int32_t  s_k_rem;
++    __shared__ int32_t  s_warp_cnt[8];
++    __shared__ int32_t  s_warp_eq[8];
++    __shared__ int32_t  s_out_cursor;
++    __shared__ int32_t  s_eq_remaining;
++
++    if (tid == 0) {
++        int32_t q_cnt = 0, seq_slot = 0, t_first = 0, t_last = -1;
++        nope_find_tile_tokens_dev(
++                ub_seq_info, n_tokens, s_ub, r_tile, qt_start, q_tile_size, is_decode,
++                s_t_idx, s_t_pos, &q_cnt, &seq_slot, &t_first, &t_last);
++        s_meta[0] = q_cnt;
++        s_meta[1] = t_first;
++        s_meta[2] = t_last;
++    }
++    __syncthreads();
++
++    const int32_t q_cnt   = s_meta[0];
++    const int32_t t_first = s_meta[1];
++    const int32_t t_last  = s_meta[2];
++    if (q_cnt <= 0 || t_last < 0) {
++        if (tid == 0) {
++            dst_col[0] = 0;
++        }
++        return;
++    }
++
++    const int32_t t_first_p = t_first / 16;
++    const int32_t t_last_p  = min(max_pages - 1, t_last / 16);
++    const nope_budget_plan_dev plan = nope_compute_budget_plan_dev(t_last + 1, eff_budget);
++
++    if (plan.is_dense_passthrough) {
++        const int32_t cnt = min(max_sel_pages, t_last_p + 1);
++        if (tid == 0) {
++            dst_col[0] = cnt;
++        }
++        for (int32_t p = tid; p < cnt; p += 256) {
++            dst_col[1 + p] = p;
++        }
++        return;
++    }
++
++    const int32_t sink_p          = plan.sink_pages16;
++    const int32_t tail_p          = plan.tail_pages16 > 1 ? plan.tail_pages16 : 1;
++    const int32_t tail_anchor     = (t_last_p + 1 - tail_p) > 0 ? (t_last_p + 1 - tail_p) : 0;
++    const int32_t t_tail_start    = is_decode ? tail_anchor : min(t_first_p, tail_anchor);
++    const int32_t max_completed_p = t_last / 16;
++    const int32_t cand_end        = min(max_pages, min(t_tail_start, max_completed_p));
++    const int32_t avail_cand      = cand_end > sink_p ? (cand_end - sink_p) : 0;
++    const int32_t k_take          = min(avail_cand, plan.slc_dyn_pages16);
++
++    uint32_t thresh_key = 0;
++    int32_t  need_eq    = 0;
++
++    if (k_take > 0 && k_take < avail_cand) {
++        if (tid == 0) {
++            s_prefix = 0u;
++            s_mask   = 0u;
++            s_k_rem  = k_take;
++        }
++        __syncthreads();
++
++        // 4-pass 8-bit exact IEEE-754 Radix Select over [sink_p, cand_end):
++        for (int pass = 0; pass < 4; ++pass) {
++            const int shift = 24 - pass * 8;
++            hist[tid] = 0;
++            __syncthreads();
++
++            const uint32_t cur_prefix = s_prefix;
++            const uint32_t cur_mask   = s_mask;
++            for (int32_t p = sink_p + tid; p < cand_end; p += 256) {
++                const float sc = score_row[p];
++                if (sc > -INFINITY) {
++                    const uint32_t key = nope_float_to_sortable_u32(sc);
++                    if ((key & cur_mask) == cur_prefix) {
++                        atomicAdd(&hist[(key >> shift) & 0xFFu], 1);
++                    }
++                }
++            }
++            __syncthreads();
++
++            if (tid == 0) {
++                int32_t rem    = s_k_rem;
++                int     chosen = 0;
++                for (int b = 255; b >= 0; --b) {
++                    const int32_t c = hist[b];
++                    if (c >= rem) {
++                        chosen = b;
++                        break;
++                    }
++                    rem -= c;
++                }
++                s_prefix = cur_prefix | (uint32_t(chosen) << shift);
++                s_mask   = cur_mask   | (0xFFu << shift);
++                s_k_rem  = rem;
++            }
++            __syncthreads();
++        }
++        thresh_key = s_prefix;
++        need_eq    = s_k_rem;
++    }
++
++    if (tid == 0) {
++        s_out_cursor   = 0;
++        s_eq_remaining = (k_take >= avail_cand) ? avail_cand : need_eq;
++    }
++    __syncthreads();
++
++    // Deterministic ascending-page compaction of (Sink U Top-K U Tail) with exact lowest-p tie-breaking:
++    for (int32_t p0 = 0; p0 <= t_last_p; p0 += 256) {
++        const int32_t p       = p0 + tid;
++        const bool    in_rng  = (p <= t_last_p);
++        const bool    is_anc  = in_rng && ((p < sink_p) || (p >= t_tail_start));
++        const bool    is_cand = in_rng && (!is_anc) && (p >= sink_p) && (p < cand_end);
++
++        bool take_gt = false;
++        bool is_eq   = false;
++        if (is_cand && k_take > 0) {
++            const float sc = score_row[p];
++            if (sc > -INFINITY) {
++                if (k_take >= avail_cand) {
++                    take_gt = true;
++                } else {
++                    const uint32_t key = nope_float_to_sortable_u32(sc);
++                    take_gt = (key > thresh_key);
++                    is_eq   = (key == thresh_key);
++                }
++            }
++        }
++
++        // Prefix-count tied `is_eq` candidates in ascending `p` order across the 8 warps:
++        int eq_val = is_eq ? 1 : 0;
++        int eq_inc = eq_val;
++#pragma unroll
++        for (int offset = 1; offset < 32; offset <<= 1) {
++            const int n = __shfl_up_sync(0xffffffff, eq_inc, offset);
++            if (lane >= offset) {
++                eq_inc += n;
++            }
++        }
++        if (lane == 31) {
++            s_warp_eq[warp] = eq_inc;
++        }
++        __syncthreads();
++
++        int warp_eq_base = 0;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) {
++            if (w < warp) {
++                warp_eq_base += s_warp_eq[w];
++            }
++        }
++        const int eq_rank  = warp_eq_base + eq_inc - eq_val;
++        const int eq_avail = s_eq_remaining;
++        const bool take_eq = is_eq && (eq_rank < eq_avail);
++        const bool keep    = is_anc || take_gt || take_eq;
++
++        // Prefix-count selected pages in ascending `p` order and write directly to dst_col:
++        int kp_val = keep ? 1 : 0;
++        int kp_inc = kp_val;
++#pragma unroll
++        for (int offset = 1; offset < 32; offset <<= 1) {
++            const int n = __shfl_up_sync(0xffffffff, kp_inc, offset);
++            if (lane >= offset) {
++                kp_inc += n;
++            }
++        }
++        if (lane == 31) {
++            s_warp_cnt[warp] = kp_inc;
++        }
++        __syncthreads();
++
++        int warp_kp_base = 0;
++        int block_kp_tot = 0;
++        int block_eq_tot = 0;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) {
++            if (w < warp) {
++                warp_kp_base += s_warp_cnt[w];
++            }
++            block_kp_tot += s_warp_cnt[w];
++            block_eq_tot += s_warp_eq[w];
++        }
++
++        const int out_pos = s_out_cursor + warp_kp_base + kp_inc - kp_val;
++        if (keep && out_pos < max_sel_pages) {
++            dst_col[1 + out_pos] = p;
++        }
++        __syncthreads();
++
++        if (tid == 0) {
++            s_out_cursor   = min(max_sel_pages, s_out_cursor + block_kp_tot);
++            s_eq_remaining = max(0, eq_avail - block_eq_tot);
++        }
++        __syncthreads();
++    }
++
++    if (tid == 0) {
++        dst_col[0] = s_out_cursor;
++    }
++}
++
++bool ggml_cuda_internal_nope_dp4a_topk_supported(const ggml_tensor * op) {
++    const ggml_tensor * q       = op->src[0];
++    const ggml_tensor * q4      = op->src[1];
++    const ggml_tensor * info    = op->src[2];
++    const ggml_tensor * dep     = op->src[3];
++    const ggml_tensor * scratch = op->src[4];
++    const ggml_tensor * hw      = op->src[5];
++
++    return op->type == GGML_TYPE_I32 &&
++        q != nullptr && q4 != nullptr && info != nullptr && dep != nullptr && scratch != nullptr &&
++        q->type == GGML_TYPE_F32 && q4->type == GGML_TYPE_Q4_0 &&
++        info->type == GGML_TYPE_I32 && scratch->type == GGML_TYPE_F32 &&
++        (hw == nullptr || hw->type == GGML_TYPE_F32) &&
++        q->ne[0] == q4->ne[0] && q->ne[0] % QK4_0 == 0 && q->ne[0] <= NOPE_MAX_D_IDX &&
++        q->ne[1] <= NOPE_MAX_H_R && q->nb[0] == sizeof(float);
++}
++
++void ggml_cuda_op_nope_dp4a_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q       = dst->src[0];
++    const ggml_tensor * q4      = dst->src[1];
++    const ggml_tensor * info    = dst->src[2];
++    const ggml_tensor * scratch = dst->src[4];
++    const ggml_tensor * hw      = dst->src[5];
++
++    const int32_t eff_budget  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
++    const int32_t q_tile_size = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    const int32_t qt_start    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
++    const int32_t has_head_w  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3];
++    const int32_t is_decode   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 4];
++
++    const int32_t d_idx         = (int32_t) q->ne[0];
++    const int32_t h_r           = (int32_t) q->ne[1];
++    const int32_t h_kv          = (int32_t) q->ne[2];
++    const int32_t n_tokens      = (int32_t) q->ne[3];
++    const int32_t max_sub4      = (int32_t) q4->ne[1];
++    const int32_t max_pages     = (int32_t) scratch->ne[0];
++    const int32_t num_tiles     = (int32_t) dst->ne[1];
++    const int32_t n_seqs_ub     = (int32_t) dst->ne[3];
++    const int32_t max_sel_pages = (int32_t) dst->ne[0] - 1;
++    const float   sm_scale      = 1.0f / sqrtf(float(d_idx));
++
++    cudaStream_t stream = ctx.stream();
++    const dim3 grid_score((uint32_t) ((max_pages + 31) / 32), (uint32_t) num_tiles, (uint32_t) (h_kv * n_seqs_ub));
++    nope_dp4a_score_tiles_kernel<<<grid_score, 128, 0, stream>>>(
++            (const char *) q->data,
++            (const char *) q4->data,
++            (const int32_t *) info->data,
++            (has_head_w && hw) ? (const char *) hw->data : nullptr,
++            (float *) scratch->data,
++            d_idx, h_r, h_kv, n_tokens, max_sub4, max_pages, num_tiles,
++            eff_budget, q_tile_size, qt_start, is_decode, has_head_w,
++            q->nb[1], q->nb[2], q->nb[3],
++            q4->nb[1], q4->nb[2], q4->nb[3],
++            (has_head_w && hw) ? hw->nb[1] : 0,
++            sm_scale);
++
++    const dim3 grid_topk((uint32_t) num_tiles, (uint32_t) h_kv, (uint32_t) n_seqs_ub);
++    nope_gpu_topk_pages_kernel<<<grid_topk, 256, 0, stream>>>(
++            (const float *) scratch->data,
++            (const int32_t *) info->data,
++            (int32_t *) dst->data,
++            n_tokens, h_kv, max_pages, num_tiles, max_sel_pages,
++            eff_budget, q_tile_size, qt_start, is_decode,
++            dst->nb[1], dst->nb[2], dst->nb[3]);
++}
++
++// ==============================================================================
++// Op 3: ggml_internal_nope_p16_attn
++// Zero-host-sync CUDA P=16 GQA (32Q:2KV, d=128) Flash-Prefill & Split-K Decode
++// ==============================================================================
++
++static __device__ __forceinline__ float nope_load_kv_elem_dev(
++        const char * __restrict__ row_ptr,
++        const ggml_type type,
++        const int32_t   d) {
++    switch (type) {
++        case GGML_TYPE_F16:
++            return __half2float(((const half *) row_ptr)[d]);
++        case GGML_TYPE_BF16:
++            return __bfloat162float(((const nv_bfloat16 *) row_ptr)[d]);
++        case GGML_TYPE_F32:
++            return ((const float *) row_ptr)[d];
++        case GGML_TYPE_Q8_0: {
++            const block_q8_0 * bq = (const block_q8_0 *) row_ptr + (d >> 5);
++            return __half2float(bq->d) * float(bq->qs[d & 31]);
++        }
++        case GGML_TYPE_Q4_0: {
++            const block_q4_0 * bq = (const block_q4_0 *) row_ptr + (d >> 5);
++            const int sub = d & 31;
++            const uint8_t byte = bq->qs[sub & 15];
++            const int nib = (sub < 16) ? (byte & 0x0F) : (byte >> 4);
++            return __half2float(bq->d) * float(nib - 8);
++        }
++        default:
++            return 0.0f;
++    }
++}
++
++static constexpr int NOPE_ATTN_MAX_HEAD_DIM = 128;
++static constexpr int NOPE_ATTN_MAX_GQA      = 16;
++static constexpr int NOPE_PREFILL_TOK_STEP  = 2; // 2 tokens x 16 GQA heads = 32 query rows per CTA (<35 KiB smem)
++
++__launch_bounds__(128, 2)
++static __global__ void nope_p16_decode_splitk_stage1_kernel(
++        const char * __restrict__ q_base,
++        const char * __restrict__ k_base,
++        const char * __restrict__ v_base,
++        const char * __restrict__ sel_base,
++        const int32_t * __restrict__ pos_to_cell,
++        const int32_t * __restrict__ ub_seq_info,
++        float * __restrict__ split_scratch,
++        const int32_t   head_dim,
++        const int32_t   h_q,
++        const int32_t   h_kv,
++        const int32_t   gqa_ratio,
++        const int32_t   max_pos,
++        const int32_t   num_splits,
++        const ggml_type k_type,
++        const ggml_type v_type,
++        const int32_t   v_trans,
++        const size_t    nb_q1, const size_t nb_q2,
++        const size_t    nb_k1, const size_t nb_k2, const size_t nb_k3,
++        const size_t    nb_v0, const size_t nb_v1, const size_t nb_v2, const size_t nb_v3,
++        const size_t    nb_sel2, const size_t nb_sel3,
++        const float     kq_scale) {
++    const int tid          = threadIdx.x; // 0..127
++    const int32_t split_id = (int32_t) blockIdx.x;
++    const int32_t g        = (int32_t) blockIdx.y;
++    const int32_t t_tok    = (int32_t) blockIdx.z;
++
++    const int32_t t_glob   = ub_seq_info[size_t(t_tok) * 4 + 0];
++    const int32_t s_ub     = ub_seq_info[size_t(t_tok) * 4 + 1];
++    const int32_t strm_rel = ub_seq_info[size_t(t_tok) * 4 + 3];
++
++    const int32_t * sel_col = (const int32_t *) (sel_base + size_t(g) * nb_sel2 + size_t(s_ub) * nb_sel3);
++    const int32_t sel_cnt   = sel_col[0];
++    const int32_t idx_start = (sel_cnt * split_id) / num_splits;
++    const int32_t idx_end   = (sel_cnt * (split_id + 1)) / num_splits;
++
++    const size_t part_stride = size_t(head_dim + 2);
++    if (idx_start >= idx_end) {
++        for (int32_t hs = 0; hs < gqa_ratio; ++hs) {
++            const int32_t hq = g * gqa_ratio + hs;
++            float * dst_p = split_scratch + ((size_t(t_tok) * size_t(num_splits) + size_t(split_id)) * size_t(h_q) + size_t(hq)) * part_stride;
++            if (tid == 0) {
++                dst_p[0] = -INFINITY;
++                dst_p[1] = 0.0f;
++            }
++            for (int32_t d = tid; d < head_dim; d += 128) {
++                dst_p[2 + d] = 0.0f;
++            }
++        }
++        return;
++    }
++
++    __shared__ float   q_smem[NOPE_ATTN_MAX_GQA][NOPE_ATTN_MAX_HEAD_DIM];
++    __shared__ float   k_smem[16][NOPE_ATTN_MAX_HEAD_DIM];
++    __shared__ float   v_smem[16][NOPE_ATTN_MAX_HEAD_DIM];
++    __shared__ int32_t cell_smem[16];
++    __shared__ float   qk_smem[NOPE_ATTN_MAX_GQA][16];
++    __shared__ float   p_smem[NOPE_ATTN_MAX_GQA][16];
++    __shared__ float   m_smem[NOPE_ATTN_MAX_GQA];
++    __shared__ float   l_smem[NOPE_ATTN_MAX_GQA];
++    __shared__ float   alpha_smem[NOPE_ATTN_MAX_GQA];
++
++    for (int32_t hs = 0; hs < gqa_ratio; ++hs) {
++        const int32_t hq    = g * gqa_ratio + hs;
++        const float * q_row = (const float *) (q_base + size_t(hq) * nb_q1 + size_t(t_tok) * nb_q2);
++        for (int32_t d = tid; d < head_dim; d += 128) {
++            q_smem[hs][d] = q_row[d];
++        }
++    }
++    if (tid < gqa_ratio) {
++        m_smem[tid] = -INFINITY;
++        l_smem[tid] = 0.0f;
++    }
++
++    float acc_0[NOPE_ATTN_MAX_GQA];
++    float acc_1[NOPE_ATTN_MAX_GQA];
++#pragma unroll
++    for (int hs = 0; hs < NOPE_ATTN_MAX_GQA; ++hs) {
++        acc_0[hs] = 0.0f;
++        acc_1[hs] = 0.0f;
++    }
++    __syncthreads();
++
++    const int32_t * map_row = pos_to_cell + size_t(s_ub) * size_t(max_pos);
++
++    for (int32_t idx = idx_start; idx < idx_end; ++idx) {
++        const int32_t page_p = sel_col[1 + idx];
++        if (tid < 16) {
++            const int32_t k_pos = page_p * 16 + tid;
++            cell_smem[tid] = (k_pos >= 0 && k_pos <= t_glob && k_pos < max_pos) ? map_row[k_pos] : -1;
++        }
++        __syncthreads();
++
++        // Cooperative load of 16 K & V rows into shared memory:
++        const int32_t total_elems = 16 * head_dim;
++        for (int32_t e = tid; e < total_elems; e += 128) {
++            const int32_t intra = e / head_dim;
++            const int32_t d     = e % head_dim;
++            const int32_t cell  = cell_smem[intra];
++            if (cell >= 0) {
++                const char * k_row = k_base + size_t(g) * nb_k1 + size_t(cell) * nb_k2 + size_t(strm_rel) * nb_k3;
++                k_smem[intra][d] = nope_load_kv_elem_dev(k_row, k_type, d);
++                if (!v_trans) {
++                    const char * v_row = v_base + size_t(g) * nb_v1 + size_t(cell) * nb_v2 + size_t(strm_rel) * nb_v3;
++                    v_smem[intra][d] = nope_load_kv_elem_dev(v_row, v_type, d);
++                } else {
++                    const char * v_el = v_base + size_t(cell) * nb_v0 + size_t(g) * nb_v1 + size_t(d) * nb_v2 + size_t(strm_rel) * nb_v3;
++                    v_smem[intra][d] = nope_load_kv_elem_dev(v_el, v_type, 0);
++                }
++            } else {
++                k_smem[intra][d] = 0.0f;
++                v_smem[intra][d] = 0.0f;
++            }
++        }
++        __syncthreads();
++
++        // Compute gqa_ratio x 16 QK dot products across the 128 threads:
++        const int32_t n_pairs = gqa_ratio * 16;
++        for (int32_t pair = tid; pair < n_pairs; pair += 128) {
++            const int32_t hs    = pair >> 4;
++            const int32_t intra = pair & 15;
++            if (cell_smem[intra] < 0) {
++                qk_smem[hs][intra] = -INFINITY;
++            } else {
++                float dot = 0.0f;
++                for (int32_t d = 0; d < head_dim; ++d) {
++                    dot = fmaf(q_smem[hs][d], k_smem[intra][d], dot);
++                }
++                qk_smem[hs][intra] = dot * kq_scale;
++            }
++        }
++        __syncthreads();
++
++        // Online softmax rescale per query head hs in [0, gqa_ratio):
++        if (tid < gqa_ratio) {
++            const int32_t hs = tid;
++            float m_ij = -INFINITY;
++#pragma unroll
++            for (int intra = 0; intra < 16; ++intra) {
++                m_ij = fmaxf(m_ij, qk_smem[hs][intra]);
++            }
++            const float m_old  = m_smem[hs];
++            const float m_new  = fmaxf(m_old, m_ij);
++            const float m_safe = m_new > -1.0e30f ? m_new : 0.0f;
++            const float alpha  = m_old > -1.0e30f ? expf(m_old - m_safe) : 0.0f;
++            float l_add = 0.0f;
++#pragma unroll
++            for (int intra = 0; intra < 16; ++intra) {
++                const float qk = qk_smem[hs][intra];
++                const float pe = qk > -1.0e30f ? expf(qk - m_safe) : 0.0f;
++                p_smem[hs][intra] = pe;
++                l_add += pe;
++            }
++            m_smem[hs]     = m_new;
++            l_smem[hs]     = l_smem[hs] * alpha + l_add;
++            alpha_smem[hs] = alpha;
++        }
++        __syncthreads();
++
++        // Accumulate PV across head_dim (d = tid and tid + 128 if head_dim == 256):
++        if (tid < head_dim) {
++            for (int32_t hs = 0; hs < gqa_ratio; ++hs) {
++                float pv = 0.0f;
++#pragma unroll
++                for (int intra = 0; intra < 16; ++intra) {
++                    pv = fmaf(p_smem[hs][intra], v_smem[intra][tid], pv);
++                }
++                acc_0[hs] = fmaf(acc_0[hs], alpha_smem[hs], pv);
++            }
++        }
++        if (tid + 128 < head_dim) {
++            const int d1 = tid + 128;
++            for (int32_t hs = 0; hs < gqa_ratio; ++hs) {
++                float pv = 0.0f;
++#pragma unroll
++                for (int intra = 0; intra < 16; ++intra) {
++                    pv = fmaf(p_smem[hs][intra], v_smem[intra][d1], pv);
++                }
++                acc_1[hs] = fmaf(acc_1[hs], alpha_smem[hs], pv);
++            }
++        }
++        __syncthreads();
++    }
++
++    for (int32_t hs = 0; hs < gqa_ratio; ++hs) {
++        const int32_t hq = g * gqa_ratio + hs;
++        float * dst_p = split_scratch + ((size_t(t_tok) * size_t(num_splits) + size_t(split_id)) * size_t(h_q) + size_t(hq)) * part_stride;
++        if (tid == 0) {
++            dst_p[0] = m_smem[hs];
++            dst_p[1] = l_smem[hs];
++        }
++        if (tid < head_dim) {
++            dst_p[2 + tid] = acc_0[hs];
++        }
++        if (tid + 128 < head_dim) {
++            dst_p[2 + tid + 128] = acc_1[hs];
++        }
++    }
++}
++
++static __global__ void nope_p16_decode_splitk_reduce_kernel(
++        const float * __restrict__ split_scratch,
++        char * __restrict__ dst_base,
++        const int32_t head_dim,
++        const int32_t h_q,
++        const int32_t num_splits,
++        const size_t  nb_dst1) {
++    const int tid       = threadIdx.x;
++    const int32_t hq    = (int32_t) blockIdx.x;
++    const int32_t t_tok = (int32_t) blockIdx.y;
++    if (tid >= head_dim) {
++        return;
++    }
++
++    const size_t part_stride = size_t(head_dim + 2);
++    float m_max = -INFINITY;
++    for (int32_t sp = 0; sp < num_splits; ++sp) {
++        const float * p = split_scratch + ((size_t(t_tok) * size_t(num_splits) + size_t(sp)) * size_t(h_q) + size_t(hq)) * part_stride;
++        if (p[1] > 0.0f) {
++            m_max = fmaxf(m_max, p[0]);
++        }
++    }
++
++    const float m_safe = m_max > -1.0e30f ? m_max : 0.0f;
++    float l_tot = 0.0f;
++    float o_acc = 0.0f;
++    for (int32_t sp = 0; sp < num_splits; ++sp) {
++        const float * p = split_scratch + ((size_t(t_tok) * size_t(num_splits) + size_t(sp)) * size_t(h_q) + size_t(hq)) * part_stride;
++        const float l_sp = p[1];
++        if (l_sp > 0.0f) {
++            const float w = expf(p[0] - m_safe);
++            l_tot += l_sp * w;
++            o_acc += p[2 + tid] * w;
++        }
++    }
++
++    float * dst_tok = (float *) (dst_base + size_t(t_tok) * nb_dst1);
++    dst_tok[hq * head_dim + tid] = (l_tot > 0.0f) ? (o_acc / l_tot) : 0.0f;
++}
++
++__launch_bounds__(128, 2)
++static __global__ void nope_p16_flash_prefill_kernel(
++        const char * __restrict__ q_base,
++        const char * __restrict__ k_base,
++        const char * __restrict__ v_base,
++        const char * __restrict__ sel_base,
++        const int32_t * __restrict__ pos_to_cell,
++        const int32_t * __restrict__ ub_seq_info,
++        char * __restrict__ dst_base,
++        const int32_t   head_dim,
++        const int32_t   h_kv,
++        const int32_t   gqa_ratio,
++        const int32_t   n_tokens,
++        const int32_t   max_pos,
++        const int32_t   q_tile_size,
++        const int32_t   qt_start,
++        const int32_t   sub_per_tile,
++        const ggml_type k_type,
++        const ggml_type v_type,
++        const int32_t   v_trans,
++        const size_t    nb_q1, const size_t nb_q2,
++        const size_t    nb_k1, const size_t nb_k2, const size_t nb_k3,
++        const size_t    nb_v0, const size_t nb_v1, const size_t nb_v2, const size_t nb_v3,
++        const size_t    nb_sel1, const size_t nb_sel2, const size_t nb_sel3,
++        const size_t    nb_dst1,
++        const float     kq_scale) {
++    const int tid        = threadIdx.x; // 0..127
++    const int32_t r_sub  = (int32_t) blockIdx.x;
++    const int32_t r_tile = r_sub / sub_per_tile;
++    const int32_t sub_id = r_sub % sub_per_tile;
++    const int32_t g      = (int32_t) blockIdx.y;
++    const int32_t s_ub   = (int32_t) blockIdx.z;
++
++    static constexpr int MAX_ROWS = NOPE_PREFILL_TOK_STEP * NOPE_ATTN_MAX_GQA; // 32 rows
++
++    __shared__ int32_t s_tile_t_idx[NOPE_MAX_Q_TILE];
++    __shared__ int32_t s_tile_t_pos[NOPE_MAX_Q_TILE];
++    __shared__ int32_t s_tok_idx[NOPE_PREFILL_TOK_STEP];
++    __shared__ int32_t s_tok_pos[NOPE_PREFILL_TOK_STEP];
++    __shared__ int32_t s_strm_rel;
++    __shared__ int32_t s_n_tok_sub;
++
++    if (tid == 0) {
++        int32_t q_cnt = 0, seq_slot = 0, t_first = 0, t_last = -1;
++        nope_find_tile_tokens_dev(
++                ub_seq_info, n_tokens, s_ub, r_tile, qt_start, q_tile_size, /*is_decode=*/0,
++                s_tile_t_idx, s_tile_t_pos, &q_cnt, &seq_slot, &t_first, &t_last);
++
++        const int32_t k0 = sub_id * NOPE_PREFILL_TOK_STEP;
++        int32_t n_sub = 0;
++        int32_t srel  = 0;
++        for (int i = 0; i < NOPE_PREFILL_TOK_STEP; ++i) {
++            if (k0 + i < q_cnt) {
++                const int32_t ti = s_tile_t_idx[k0 + i];
++                s_tok_idx[n_sub] = ti;
++                s_tok_pos[n_sub] = s_tile_t_pos[k0 + i];
++                srel             = ub_seq_info[size_t(ti) * 4 + 3];
++                n_sub++;
++            }
++        }
++        s_n_tok_sub = n_sub;
++        s_strm_rel  = srel;
++    }
++    __syncthreads();
++
++    const int32_t n_tok_sub = s_n_tok_sub;
++    if (n_tok_sub <= 0) {
++        return;
++    }
++
++    const int32_t strm_rel  = s_strm_rel;
++    const int32_t n_rows    = n_tok_sub * gqa_ratio;
++    const int32_t * sel_col = (const int32_t *) (sel_base + size_t(r_tile) * nb_sel1 + size_t(g) * nb_sel2 + size_t(s_ub) * nb_sel3);
++    const int32_t sel_cnt   = sel_col[0];
++
++    __shared__ float   q_smem[MAX_ROWS][NOPE_ATTN_MAX_HEAD_DIM];
++    __shared__ float   k_smem[16][NOPE_ATTN_MAX_HEAD_DIM];
++    __shared__ float   v_smem[16][NOPE_ATTN_MAX_HEAD_DIM];
++    __shared__ int32_t cell_smem[16];
++    __shared__ int32_t kpos_smem[16];
++    __shared__ float   qk_smem[MAX_ROWS][16];
++    __shared__ float   p_smem[MAX_ROWS][16];
++    __shared__ float   m_smem[MAX_ROWS];
++    __shared__ float   l_smem[MAX_ROWS];
++    __shared__ float   alpha_smem[MAX_ROWS];
++
++    for (int32_t row = 0; row < n_rows; ++row) {
++        const int32_t ti    = s_tok_idx[row / gqa_ratio];
++        const int32_t hq    = g * gqa_ratio + (row % gqa_ratio);
++        const float * q_row = (const float *) (q_base + size_t(hq) * nb_q1 + size_t(ti) * nb_q2);
++        for (int32_t d = tid; d < head_dim; d += 128) {
++            q_smem[row][d] = q_row[d];
++        }
++    }
++    if (tid < n_rows) {
++        m_smem[tid] = -INFINITY;
++        l_smem[tid] = 0.0f;
++    }
++
++    float acc_0[MAX_ROWS];
++    float acc_1[MAX_ROWS];
++#pragma unroll
++    for (int r = 0; r < MAX_ROWS; ++r) {
++        acc_0[r] = 0.0f;
++        acc_1[r] = 0.0f;
++    }
++    __syncthreads();
++
++    const int32_t * map_row = pos_to_cell + size_t(s_ub) * size_t(max_pos);
++    int32_t max_t_pos = s_tok_pos[0];
++    for (int i = 1; i < n_tok_sub; ++i) {
++        max_t_pos = max(max_t_pos, s_tok_pos[i]);
++    }
++
++    for (int32_t idx = 0; idx < sel_cnt; ++idx) {
++        const int32_t page_p = sel_col[1 + idx];
++        if (page_p * 16 > max_t_pos) {
++            continue;
++        }
++        if (tid < 16) {
++            const int32_t kp = page_p * 16 + tid;
++            kpos_smem[tid] = kp;
++            cell_smem[tid] = (kp >= 0 && kp <= max_t_pos && kp < max_pos) ? map_row[kp] : -1;
++        }
++        __syncthreads();
++
++        const int32_t total_elems = 16 * head_dim;
++        for (int32_t e = tid; e < total_elems; e += 128) {
++            const int32_t intra = e / head_dim;
++            const int32_t d     = e % head_dim;
++            const int32_t cell  = cell_smem[intra];
++            if (cell >= 0) {
++                const char * k_row = k_base + size_t(g) * nb_k1 + size_t(cell) * nb_k2 + size_t(strm_rel) * nb_k3;
++                k_smem[intra][d] = nope_load_kv_elem_dev(k_row, k_type, d);
++                if (!v_trans) {
++                    const char * v_row = v_base + size_t(g) * nb_v1 + size_t(cell) * nb_v2 + size_t(strm_rel) * nb_v3;
++                    v_smem[intra][d] = nope_load_kv_elem_dev(v_row, v_type, d);
++                } else {
++                    const char * v_el = v_base + size_t(cell) * nb_v0 + size_t(g) * nb_v1 + size_t(d) * nb_v2 + size_t(strm_rel) * nb_v3;
++                    v_smem[intra][d] = nope_load_kv_elem_dev(v_el, v_type, 0);
++                }
++            } else {
++                k_smem[intra][d] = 0.0f;
++                v_smem[intra][d] = 0.0f;
++            }
++        }
++        __syncthreads();
++
++        const int32_t n_pairs = n_rows * 16;
++        for (int32_t pair = tid; pair < n_pairs; pair += 128) {
++            const int32_t row   = pair >> 4;
++            const int32_t intra = pair & 15;
++            const int32_t q_pos = s_tok_pos[row / gqa_ratio];
++            if (cell_smem[intra] < 0 || kpos_smem[intra] > q_pos) {
++                qk_smem[row][intra] = -INFINITY;
++            } else {
++                float dot = 0.0f;
++                for (int32_t d = 0; d < head_dim; ++d) {
++                    dot = fmaf(q_smem[row][d], k_smem[intra][d], dot);
++                }
++                qk_smem[row][intra] = dot * kq_scale;
++            }
++        }
++        __syncthreads();
++
++        if (tid < n_rows) {
++            const int32_t row = tid;
++            float m_ij = -INFINITY;
++#pragma unroll
++            for (int intra = 0; intra < 16; ++intra) {
++                m_ij = fmaxf(m_ij, qk_smem[row][intra]);
++            }
++            const float m_old  = m_smem[row];
++            const float m_new  = fmaxf(m_old, m_ij);
++            const float m_safe = m_new > -1.0e30f ? m_new : 0.0f;
++            const float alpha  = m_old > -1.0e30f ? expf(m_old - m_safe) : 0.0f;
++            float l_add = 0.0f;
++#pragma unroll
++            for (int intra = 0; intra < 16; ++intra) {
++                const float qk = qk_smem[row][intra];
++                const float pe = qk > -1.0e30f ? expf(qk - m_safe) : 0.0f;
++                p_smem[row][intra] = pe;
++                l_add += pe;
++            }
++            m_smem[row]     = m_new;
++            l_smem[row]     = l_smem[row] * alpha + l_add;
++            alpha_smem[row] = alpha;
++        }
++        __syncthreads();
++
++        if (tid < head_dim) {
++            for (int32_t row = 0; row < n_rows; ++row) {
++                float pv = 0.0f;
++#pragma unroll
++                for (int intra = 0; intra < 16; ++intra) {
++                    pv = fmaf(p_smem[row][intra], v_smem[intra][tid], pv);
++                }
++                acc_0[row] = fmaf(acc_0[row], alpha_smem[row], pv);
++            }
++        }
++        if (tid + 128 < head_dim) {
++            const int d1 = tid + 128;
++            for (int32_t row = 0; row < n_rows; ++row) {
++                float pv = 0.0f;
++#pragma unroll
++                for (int intra = 0; intra < 16; ++intra) {
++                    pv = fmaf(p_smem[row][intra], v_smem[intra][d1], pv);
++                }
++                acc_1[row] = fmaf(acc_1[row], alpha_smem[row], pv);
++            }
++        }
++        __syncthreads();
++    }
++
++    for (int32_t row = 0; row < n_rows; ++row) {
++        const int32_t ti      = s_tok_idx[row / gqa_ratio];
++        const int32_t hq      = g * gqa_ratio + (row % gqa_ratio);
++        const float   l_val   = l_smem[row];
++        const float   inv_l   = l_val > 0.0f ? (1.0f / l_val) : 0.0f;
++        float *       dst_tok = (float *) (dst_base + size_t(ti) * nb_dst1);
++        if (tid < head_dim) {
++            dst_tok[hq * head_dim + tid] = acc_0[row] * inv_l;
++        }
++        if (tid + 128 < head_dim) {
++            dst_tok[hq * head_dim + tid + 128] = acc_1[row] * inv_l;
++        }
++    }
++}
++
++static bool nope_kv_type_supported(const ggml_type t) {
++    return t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_F32 ||
++           t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0;
++}
++
++bool ggml_cuda_internal_nope_p16_attn_supported(const ggml_tensor * op) {
++    const ggml_tensor * q       = op->src[0];
++    const ggml_tensor * k       = op->src[1];
++    const ggml_tensor * v       = op->src[2];
++    const ggml_tensor * sel     = op->src[3];
++    const ggml_tensor * p2c     = op->src[4];
++    const ggml_tensor * info    = op->src[5];
++    const ggml_tensor * scratch = op->src[6];
++
++    if (op->type != GGML_TYPE_F32 ||
++        q == nullptr || k == nullptr || v == nullptr || sel == nullptr ||
++        p2c == nullptr || info == nullptr || scratch == nullptr) {
++        return false;
++    }
++    const int64_t head_dim = q->ne[0];
++    const int64_t h_q      = q->ne[1];
++    const int64_t h_kv     = k->ne[1];
++    if (head_dim <= 0 || head_dim > NOPE_ATTN_MAX_HEAD_DIM || h_kv <= 0 || h_q % h_kv != 0) {
++        return false;
++    }
++    const int64_t gqa_ratio = h_q / h_kv;
++    return gqa_ratio <= NOPE_ATTN_MAX_GQA &&
++        q->type == GGML_TYPE_F32 && q->nb[0] == sizeof(float) &&
++        nope_kv_type_supported(k->type) && nope_kv_type_supported(v->type) &&
++        sel->type == GGML_TYPE_I32 && p2c->type == GGML_TYPE_I32 &&
++        info->type == GGML_TYPE_I32 && scratch->type == GGML_TYPE_F32;
++}
++
++void ggml_cuda_op_nope_p16_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q       = dst->src[0];
++    const ggml_tensor * k       = dst->src[1];
++    const ggml_tensor * v       = dst->src[2];
++    const ggml_tensor * sel     = dst->src[3];
++    const ggml_tensor * p2c     = dst->src[4];
++    const ggml_tensor * info    = dst->src[5];
++    const ggml_tensor * scratch = dst->src[6];
++
++    float kq_scale = 1.0f / sqrtf(float(q->ne[0]));
++    memcpy(&kq_scale, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], sizeof(float));
++    const int32_t is_decode   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    const int32_t q_tile_size = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
++    const int32_t qt_start    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3];
++    const int32_t num_splits  = std::max<int32_t>(1, dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
++
++    const int32_t head_dim  = (int32_t) q->ne[0];
++    const int32_t h_q       = (int32_t) q->ne[1];
++    const int32_t n_tokens  = (int32_t) q->ne[2];
++    const int32_t h_kv      = (int32_t) k->ne[1];
++    const int32_t gqa_ratio = h_q / h_kv;
++    const int32_t max_pos   = (int32_t) p2c->ne[0];
++    const int32_t num_tiles = (int32_t) sel->ne[1];
++    const int32_t n_seqs_ub = (int32_t) sel->ne[3];
++    const int32_t v_trans   = (v->nb[1] > v->nb[2]) ? 1 : 0;
++
++    cudaStream_t stream = ctx.stream();
++    if (n_tokens <= 0) {
++        return;
++    }
++
++    if (is_decode) {
++        const dim3 grid_s1((uint32_t) num_splits, (uint32_t) h_kv, (uint32_t) n_tokens);
++        nope_p16_decode_splitk_stage1_kernel<<<grid_s1, 128, 0, stream>>>(
++                (const char *) q->data,
++                (const char *) k->data,
++                (const char *) v->data,
++                (const char *) sel->data,
++                (const int32_t *) p2c->data,
++                (const int32_t *) info->data,
++                (float *) scratch->data,
++                head_dim, h_q, h_kv, gqa_ratio, max_pos, num_splits,
++                k->type, v->type, v_trans,
++                q->nb[1], q->nb[2],
++                k->nb[1], k->nb[2], k->nb[3],
++                v->nb[0], v->nb[1], v->nb[2], v->nb[3],
++                sel->nb[2], sel->nb[3],
++                kq_scale);
++
++        const dim3 grid_s2((uint32_t) h_q, (uint32_t) n_tokens, 1);
++        nope_p16_decode_splitk_reduce_kernel<<<grid_s2, (uint32_t) head_dim, 0, stream>>>(
++                (const float *) scratch->data,
++                (char *) dst->data,
++                head_dim, h_q, num_splits,
++                dst->nb[1]);
++        return;
++    }
++
++    const int32_t sub_per_tile = (q_tile_size + NOPE_PREFILL_TOK_STEP - 1) / NOPE_PREFILL_TOK_STEP;
++    const dim3 grid_pf((uint32_t) (num_tiles * sub_per_tile), (uint32_t) h_kv, (uint32_t) n_seqs_ub);
++    nope_p16_flash_prefill_kernel<<<grid_pf, 128, 0, stream>>>(
++            (const char *) q->data,
++            (const char *) k->data,
++            (const char *) v->data,
++            (const char *) sel->data,
++            (const int32_t *) p2c->data,
++            (const int32_t *) info->data,
++            (char *) dst->data,
++            head_dim, h_kv, gqa_ratio, n_tokens, max_pos,
++            q_tile_size, qt_start, sub_per_tile,
++            k->type, v->type, v_trans,
++            q->nb[1], q->nb[2],
++            k->nb[1], k->nb[2], k->nb[3],
++            v->nb[0], v->nb[1], v->nb[2], v->nb[3],
++            sel->nb[1], sel->nb[2], sel->nb[3],
++            dst->nb[1],
++            kq_scale);
++}
+diff --git a/ggml/src/ggml-cuda/nope-indexer.cuh b/ggml/src/ggml-cuda/nope-indexer.cuh
+new file mode 100644
+index 0000000..3fc44f1
+--- /dev/null
++++ b/ggml/src/ggml-cuda/nope-indexer.cuh
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include "common-context.cuh"
++
++// Muse-Glimmer Native C++/CUDA NoPE-Indexer (INT4 Q4_0 + __dp4a) internal operators:
++//   1. ggml_internal_nope_sub4_update : Fused 4-token linear mean + folded k_norm -> Q4_0 (72 B/vec) cache update
++//   2. ggml_internal_nope_dp4a_topk   : On-the-fly Q8_1 query quant + __dp4a (Q8_1 x Q4_0) 4x4->P=16 scorer + GPU Radix Top-K
++//   3. ggml_internal_nope_p16_attn    : Zero-host-sync P=16 GQA Flash-Prefill & Split-K Decode sparse attention
++
++bool ggml_cuda_internal_nope_sub4_update_supported(const ggml_tensor * op);
++void ggml_cuda_op_nope_sub4_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++bool ggml_cuda_internal_nope_dp4a_topk_supported(const ggml_tensor * op);
++void ggml_cuda_op_nope_dp4a_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++bool ggml_cuda_internal_nope_p16_attn_supported(const ggml_tensor * op);
++void ggml_cuda_op_nope_p16_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index bfd0b65..0a0447a 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -354,10 +354,15 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_ATTENTION_KEY_LENGTH_MLA_SWA,           "%s.attention.key_length_mla_swa"           },
+     { LLM_KV_ATTENTION_VALUE_LENGTH_MLA_SWA,         "%s.attention.value_length_mla_swa"         },
+     { LLM_KV_ATTENTION_KV_LORA_RANK_SWA,             "%s.attention.kv_lora_rank_swa"             },
+-    { LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,           "%s.attention.indexer.head_count"           },
+-    { LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,           "%s.attention.indexer.key_length"           },
+-    { LLM_KV_ATTENTION_INDEXER_TOP_K,                "%s.attention.indexer.top_k"                },
+-    { LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,           "%s.attention.indexer.block_size"           },
++    { LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,             "%s.attention.indexer.head_count"             },
++    { LLM_KV_ATTENTION_INDEXER_HEAD_COUNT_KV,          "%s.attention.indexer.head_count_kv"          },
++    { LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,             "%s.attention.indexer.key_length"             },
++    { LLM_KV_ATTENTION_INDEXER_TOP_K,                  "%s.attention.indexer.top_k"                  },
++    { LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,             "%s.attention.indexer.block_size"             },
++    { LLM_KV_ATTENTION_INDEXER_PAGE_SIZE,              "%s.attention.indexer.page_size"              },
++    { LLM_KV_ATTENTION_INDEXER_SUBBLOCK_SIZE,          "%s.attention.indexer.subblock_size"          },
++    { LLM_KV_ATTENTION_INDEXER_Q_TILE_SIZE,            "%s.attention.indexer.q_tile_size"            },
++    { LLM_KV_ATTENTION_INDEXER_NORM_UNIT_OFFSET,       "%s.attention.indexer.norm_unit_offset"       },
+     { LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,         "%s.attention.indexer.local_blocks"         },
+     { LLM_KV_ATTENTION_INDEXER_TYPES,                "%s.attention.indexer.types"                },
+     { LLM_KV_ATTENTION_INDEXER_KPOOL,                "%s.attention.indexer.kpool"                },
+@@ -920,6 +925,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_VISEXP_FFN_UP,                          "blk.%d.vis_up" },
+     { LLM_TENSOR_INDEXER_K_NORM,                         "blk.%d.indexer.k_norm" },
+     { LLM_TENSOR_INDEXER_PROJ,                           "blk.%d.indexer.proj" },
++    { LLM_TENSOR_INDEXER_HEAD_PROJ,                      "blk.%d.indexer.head_proj" },
+     { LLM_TENSOR_INDEXER_ATTN_K,                         "blk.%d.indexer.attn_k" },
+     { LLM_TENSOR_INDEXER_ATTN_Q_B,                       "blk.%d.indexer.attn_q_b" },
+     { LLM_TENSOR_INDEXER_Q_PROJ,                         "blk.%d.indexer.q_proj" },
+@@ -1298,6 +1304,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_VISEXP_FFN_UP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_INDEXER_K_NORM,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_INDEXER_PROJ,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_INDEXER_HEAD_PROJ,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_INDEXER_ATTN_K,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_INDEXER_ATTN_Q_B,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_INDEXER_Q_PROJ,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+@@ -1494,6 +1501,9 @@ const char * llm_arch_name(llm_arch arch) {
+ }
+ 
+ llm_arch llm_arch_from_string(const std::string & name) {
++    if (name == "muse_glimmer") {
++        return LLM_ARCH_MUSE_GLIMMER;
++    }
+     for (const auto & kv : LLM_ARCH_NAMES) { // NOLINT
+         if (kv.second == name) {
+             return kv.first;
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 4c55e72..d00f766 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -359,9 +359,14 @@ enum llm_kv {
+     LLM_KV_ATTENTION_VALUE_LENGTH_MLA_SWA,
+     LLM_KV_ATTENTION_KV_LORA_RANK_SWA,
+     LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,
++    LLM_KV_ATTENTION_INDEXER_HEAD_COUNT_KV,
+     LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
+     LLM_KV_ATTENTION_INDEXER_TOP_K,
+     LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,
++    LLM_KV_ATTENTION_INDEXER_PAGE_SIZE,
++    LLM_KV_ATTENTION_INDEXER_SUBBLOCK_SIZE,
++    LLM_KV_ATTENTION_INDEXER_Q_TILE_SIZE,
++    LLM_KV_ATTENTION_INDEXER_NORM_UNIT_OFFSET,
+     LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,
+     LLM_KV_ATTENTION_INDEXER_TYPES,
+     LLM_KV_ATTENTION_INDEXER_KPOOL,
+@@ -911,6 +916,7 @@ enum llm_tensor {
+     LLM_TENSOR_VISEXP_FFN_UP,
+     LLM_TENSOR_INDEXER_K_NORM,
+     LLM_TENSOR_INDEXER_PROJ,
++    LLM_TENSOR_INDEXER_HEAD_PROJ,
+     LLM_TENSOR_INDEXER_ATTN_K,
+     LLM_TENSOR_INDEXER_ATTN_Q_B,
+     LLM_TENSOR_INDEXER_Q_PROJ,
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index fcaef3f..446eea1 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -6,6 +6,7 @@
+ #include <bitset>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ 
+ // bump if necessary
+ #define LLAMA_MAX_LAYERS  512
+@@ -372,6 +373,25 @@ struct llama_hparams {
+     uint32_t indexer_block_size  = 0;
+     uint32_t indexer_local_blocks = 0;
+ 
++    // Muse-Glimmer NoPE-Indexer (Decoupled 4x4 -> P=16 Page Indexer)
++    uint32_t indexer_n_head_kv        = 0;
++    uint32_t indexer_page_size        = 16;
++    uint32_t indexer_subblock_size    = 4;
++    uint32_t indexer_q_tile_size      = 16;
++    bool     indexer_norm_unit_offset = false;
++
++    int32_t resolve_nope_indexer_top_k() const {
++        if (indexer_n_head == 0 || indexer_head_size == 0) {
++            return 0;
++        }
++        const char * env_topk = std::getenv("LLAMA_NOPE_INDEXER_TOPK");
++        if (env_topk != nullptr && env_topk[0] != '\0') {
++            const int val = std::atoi(env_topk);
++            return val <= 0 ? 0 : val;
++        }
++        return indexer_top_k > 0 ? (int32_t) indexer_top_k : 4096;
++    }
++
+     // Indexer is "full" (1) or "shared" (0)
+     // Shared indexers reuse top-k from previous full layer
+     std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e01..a1d8703 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -47,7 +47,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) : unified(unified) {
++    const  layer_share_cb & share) : unified(unified), nope_idx_bufs(no_alloc) {
+ 
+     // chain filters
+     const layer_filter_cb filter_base = [&](int32_t il) {
+@@ -103,11 +103,112 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+             model, no_alloc, hparams, type_k, type_v,
+             v_trans, offload, unified, size_swa, n_seq_max,
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
++
++    // Allocate compact GPU-resident INT4 (Q4_0, 72 B/vec) 4-token sub-block index cache for Muse-Glimmer Global NoPE layers
++    if (model.arch == LLM_ARCH_MUSE_GLIMMER &&
++        hparams.indexer_n_head > 0 &&
++        hparams.indexer_head_size > 0 &&
++        (hparams.indexer_head_size % 32 == 0)) {
++
++        std::vector<int32_t> active_global_layers;
++        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++            if (!filter_base((int32_t) il)) {
++                continue;
++            }
++            if (il < model.layers.size() &&
++                model.layers[il].indexer_attn_k != nullptr &&
++                model.layers[il].indexer_attn_q_b != nullptr &&
++                model.layers[il].indexer_q_norm != nullptr &&
++                model.layers[il].indexer_k_norm != nullptr) {
++                active_global_layers.push_back((int32_t) il);
++            }
++        }
++
++        if (!active_global_layers.empty()) {
++            nope_d_idx       = hparams.indexer_head_size;
++            nope_h_kv        = hparams.indexer_n_head_kv > 0 ? hparams.indexer_n_head_kv : hparams.n_head_kv(active_global_layers[0]);
++            const uint32_t max_pages = (size_base + 15) / 16;
++            nope_max_sub4    = max_pages * 4;
++            nope_n_seq_slots = std::max<uint32_t>(1, n_seq_max);
++
++            std::map<ggml_backend_buffer_type_t, ggml_context_ptr> idx_ctx_map;
++            auto get_idx_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
++                auto it = idx_ctx_map.find(buft);
++                if (it != idx_ctx_map.end()) {
++                    return it->second.get();
++                }
++                ggml_init_params p = {
++                    /*.mem_size   =*/ size_t(4u * active_global_layers.size() * ggml_tensor_overhead()),
++                    /*.mem_buffer =*/ nullptr,
++                    /*.no_alloc   =*/ true,
++                };
++                ggml_context * ctx = ggml_init(p);
++                GGML_ASSERT(ctx != nullptr);
++                idx_ctx_map.emplace(buft, ctx);
++                return ctx;
++            };
++
++            for (int32_t il : active_global_layers) {
++                ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
++                if (offload) {
++                    auto * dev = model.dev_layer(il);
++                    buft = ggml_backend_dev_buffer_type(dev);
++                }
++                ggml_context * ctx = get_idx_ctx(buft);
++
++                nope_indexer_layer_cache lc;
++                lc.k_sub4_q4 = ggml_new_tensor_4d(
++                        ctx, GGML_TYPE_Q4_0,
++                        nope_d_idx, nope_max_sub4, nope_h_kv, nope_n_seq_slots);
++                ggml_format_name(lc.k_sub4_q4, "nope_idx_k_sub4_q4_%d", il);
++
++                lc.k_sub4_partial = ggml_new_tensor_4d(
++                        ctx, GGML_TYPE_F32,
++                        nope_d_idx, 4, nope_h_kv, nope_n_seq_slots);
++                ggml_format_name(lc.k_sub4_partial, "nope_idx_k_sub4_part_%d", il);
++
++                lc.k_sub4_meta = ggml_new_tensor_2d(
++                        ctx, GGML_TYPE_I32,
++                        4, nope_n_seq_slots);
++                ggml_format_name(lc.k_sub4_meta, "nope_idx_k_sub4_meta_%d", il);
++
++                nope_idx_layers.emplace(il, lc);
++            }
++
++            for (auto & [buft, ctx] : idx_ctx_map) {
++                ggml_backend_buffer_t buf = nope_idx_bufs.emplace(std::move(ctx), buft, "nope indexer q4_0 cache");
++                LLAMA_LOG_INFO("%s: %10s NoPE-Indexer Q4_0 sub4 cache size = %8.2f MiB (%zu Global layers, %u sub4 slots, 72 B/vec)\n",
++                        __func__, ggml_backend_buffer_name(buf),
++                        ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0,
++                        active_global_layers.size(), nope_max_sub4);
++            }
++
++            if (!no_alloc) {
++                for (auto & [il, lc] : nope_idx_layers) {
++                    GGML_UNUSED(il);
++                    ggml_backend_tensor_memset(lc.k_sub4_q4,      0, 0, ggml_nbytes(lc.k_sub4_q4));
++                    ggml_backend_tensor_memset(lc.k_sub4_partial, 0, 0, ggml_nbytes(lc.k_sub4_partial));
++                    ggml_backend_tensor_memset(lc.k_sub4_meta,    0, 0, ggml_nbytes(lc.k_sub4_meta));
++                }
++            }
++        }
++    }
+ }
+ 
+ void llama_kv_cache_iswa::clear(bool data) {
+     kv_base->clear(data);
+     kv_swa ->clear(data);
++
++    if (!nope_idx_bufs.no_alloc) {
++        for (auto & [il, lc] : nope_idx_layers) {
++            GGML_UNUSED(il);
++            ggml_backend_tensor_memset(lc.k_sub4_meta, 0, 0, ggml_nbytes(lc.k_sub4_meta));
++            if (data) {
++                ggml_backend_tensor_memset(lc.k_sub4_q4,      0, 0, ggml_nbytes(lc.k_sub4_q4));
++                ggml_backend_tensor_memset(lc.k_sub4_partial, 0, 0, ggml_nbytes(lc.k_sub4_partial));
++            }
++        }
++    }
+ }
+ 
+ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -116,17 +217,86 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
+     res = res & kv_base->seq_rm(seq_id, p0, p1);
+     res = res & kv_swa ->seq_rm(seq_id, p0, p1);
+ 
++    if (!nope_idx_bufs.no_alloc && !nope_idx_layers.empty()) {
++        auto fix_slot = [&](uint32_t s) {
++            for (auto & [il, lc] : nope_idx_layers) {
++                GGML_UNUSED(il);
++                int32_t meta[4] = {0, 0, 0, 0};
++                const size_t offs = size_t(s) * 4 * sizeof(int32_t);
++                if (p0 <= 0 && p1 < 0) {
++                    ggml_backend_tensor_set(lc.k_sub4_meta, meta, offs, sizeof(meta));
++                } else if (p0 > 0 && p1 < 0) {
++                    ggml_backend_tensor_get(lc.k_sub4_meta, meta, offs, sizeof(meta));
++                    const int32_t u_keep = (int32_t) (p0 / 4);
++                    const int32_t rem    = (int32_t) (p0 % 4);
++                    if (rem == 0 || meta[0] > u_keep) {
++                        meta[0] = u_keep;
++                        meta[1] = 0;
++                    } else if (meta[0] == u_keep) {
++                        meta[1] &= ((1 << rem) - 1);
++                    }
++                    ggml_backend_tensor_set(lc.k_sub4_meta, meta, offs, sizeof(meta));
++                }
++            }
++        };
++        if (seq_id < 0) {
++            for (uint32_t s = 0; s < nope_n_seq_slots; ++s) {
++                fix_slot(s);
++            }
++        } else if ((uint32_t) seq_id < nope_n_seq_slots) {
++            fix_slot((uint32_t) seq_id);
++        }
++    }
++
+     return res;
+ }
+ 
+ void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
++
++    if (!nope_idx_bufs.no_alloc && !nope_idx_layers.empty() &&
++        seq_id_src >= 0 && seq_id_dst >= 0 && seq_id_src != seq_id_dst &&
++        (uint32_t) seq_id_src < nope_n_seq_slots && (uint32_t) seq_id_dst < nope_n_seq_slots) {
++        const size_t s_src = (size_t) seq_id_src;
++        const size_t s_dst = (size_t) seq_id_dst;
++        std::vector<uint8_t> tmp;
++        for (auto & [il, lc] : nope_idx_layers) {
++            GGML_UNUSED(il);
++            const size_t q4_slice = lc.k_sub4_q4->nb[3];
++            tmp.resize(q4_slice);
++            ggml_backend_tensor_get(lc.k_sub4_q4, tmp.data(), s_src * q4_slice, q4_slice);
++            ggml_backend_tensor_set(lc.k_sub4_q4, tmp.data(), s_dst * q4_slice, q4_slice);
++
++            const size_t pt_slice = lc.k_sub4_partial->nb[3];
++            tmp.resize(pt_slice);
++            ggml_backend_tensor_get(lc.k_sub4_partial, tmp.data(), s_src * pt_slice, pt_slice);
++            ggml_backend_tensor_set(lc.k_sub4_partial, tmp.data(), s_dst * pt_slice, pt_slice);
++
++            const size_t mt_slice = lc.k_sub4_meta->nb[1];
++            tmp.resize(mt_slice);
++            ggml_backend_tensor_get(lc.k_sub4_meta, tmp.data(), s_src * mt_slice, mt_slice);
++            ggml_backend_tensor_set(lc.k_sub4_meta, tmp.data(), s_dst * mt_slice, mt_slice);
++        }
++    }
+ }
+ 
+ void llama_kv_cache_iswa::seq_keep(llama_seq_id seq_id) {
+     kv_base->seq_keep(seq_id);
+     kv_swa ->seq_keep(seq_id);
++
++    if (!nope_idx_bufs.no_alloc && !nope_idx_layers.empty()) {
++        int32_t zero_meta[4] = {0, 0, 0, 0};
++        for (uint32_t s = 0; s < nope_n_seq_slots; ++s) {
++            if ((llama_seq_id) s == seq_id) {
++                continue;
++            }
++            for (auto & [il, lc] : nope_idx_layers) {
++                GGML_UNUSED(il);
++                ggml_backend_tensor_set(lc.k_sub4_meta, zero_meta, size_t(s) * sizeof(zero_meta), sizeof(zero_meta));
++            }
++        }
++    }
+ }
+ 
+ void llama_kv_cache_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+@@ -153,6 +323,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
+     for (const auto & buft_size : kv_swa->memory_breakdown()) {
+         mb[buft_size.first] += buft_size.second;
+     }
++    for (const auto & buft_size : nope_idx_bufs.memory_breakdown()) {
++        mb[buft_size.first] += buft_size.second;
++    }
+     return mb;
+ }
+ 
+@@ -272,14 +445,20 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
+     return kv_swa.get();
+ }
+ 
++const llama_kv_cache_iswa::nope_indexer_layer_cache * llama_kv_cache_iswa::get_nope_indexer_cache(int32_t il) const {
++    auto it = nope_idx_layers.find(il);
++    return it != nope_idx_layers.end() ? &it->second : nullptr;
++}
++
+ //
+ // llama_kv_cache_iswa_context
+ //
+ 
+-llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(llama_memory_status status) : status(status) {}
++llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(llama_memory_status status) : kv(nullptr), status(status) {}
+ 
+ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
+         llama_kv_cache_iswa * kv) :
++    kv(kv),
+     ctx_base(kv->get_base()->init_full()),
+     ctx_swa (kv->get_swa ()->init_full()),
+     status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
+@@ -289,6 +468,7 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
+         llama_kv_cache_iswa * kv,
+         llama_context * lctx,
+         bool optimize) :
++    kv(kv),
+     ctx_base(kv->get_base()->init_update(lctx, optimize)),
+     ctx_swa (kv->get_swa ()->init_update(lctx, optimize)),
+     status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
+@@ -299,6 +479,7 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
+         slot_info_vec_t sinfos_base,
+         slot_info_vec_t sinfos_swa,
+         std::vector<llama_ubatch> ubatches) :
++    kv(kv),
+     ubatches(std::move(ubatches)),
+     // note: here we copy the ubatches. not sure if this is ideal
+     ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),
+@@ -353,3 +534,128 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
+ 
+     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
+ }
++
++const llama_kv_cache_iswa::nope_indexer_layer_cache * llama_kv_cache_iswa_context::get_nope_indexer_cache(int32_t il) const {
++    return kv ? kv->get_nope_indexer_cache(il) : nullptr;
++}
++
++uint32_t llama_kv_cache_iswa_context::get_nope_max_pos_padded() const {
++    const uint32_t n_pad = 256;
++    if (!kv) {
++        return n_pad;
++    }
++    const uint32_t max_cap = kv->get_nope_max_sub4() * 4;
++    llama_pos pos_max = -1;
++    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) kv->get_base()->get_n_seq_max(); ++seq_id) {
++        pos_max = std::max(pos_max, kv->get_base()->seq_pos_max(seq_id));
++    }
++    const uint32_t padded = std::max(n_pad, (uint32_t) GGML_PAD((uint32_t) (pos_max + 1), n_pad));
++    return max_cap > 0 ? std::min(padded, max_cap) : padded;
++}
++
++uint32_t llama_kv_cache_iswa_context::get_nope_max_seq_len_ubatch(const llama_ubatch & ubatch) const {
++    if (!kv) {
++        return ubatch.n_tokens;
++    }
++    llama_pos pos_max = -1;
++    if (ubatch.pos) {
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            pos_max = std::max(pos_max, ubatch.pos[i]);
++        }
++    }
++    if (ubatch.seq_id) {
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            const llama_seq_id sid = ubatch.seq_id[i][0];
++            pos_max = std::max(pos_max, kv->get_base()->seq_pos_max(sid));
++        }
++    }
++    return pos_max >= 0 ? (uint32_t) (pos_max + 1) : ubatch.n_tokens;
++}
++
++uint32_t llama_kv_cache_iswa_context::get_nope_n_seqs_ubatch(const llama_ubatch & ubatch) const {
++    if (!ubatch.seq_id || ubatch.n_tokens == 0) {
++        return 1;
++    }
++    std::vector<llama_seq_id> uniq;
++    uniq.reserve(4);
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        const llama_seq_id sid = ubatch.seq_id[i][0];
++        if (std::find(uniq.begin(), uniq.end(), sid) == uniq.end()) {
++            uniq.push_back(sid);
++        }
++    }
++    return std::max<uint32_t>(1, (uint32_t) uniq.size());
++}
++
++void llama_kv_cache_iswa_context::set_input_nope_indexer(
++        ggml_tensor * pos_to_cell,
++        ggml_tensor * ub_seq_info,
++        const llama_ubatch * ubatch) const {
++    GGML_ASSERT(kv != nullptr);
++    GGML_ASSERT(ub_seq_info != nullptr && ub_seq_info->type == GGML_TYPE_I32);
++    GGML_ASSERT(ggml_backend_buffer_is_host(ub_seq_info->buffer));
++
++    const uint32_t n_tokens    = ubatch->n_tokens;
++    const uint32_t n_seq_slots = std::max<uint32_t>(1, kv->get_nope_n_seq_slots());
++    const uint32_t s0          = get_base()->get_s0();
++
++    std::vector<llama_seq_id> uniq_seqs;
++    uniq_seqs.reserve(4);
++    for (uint32_t i = 0; i < n_tokens; ++i) {
++        const llama_seq_id sid = ubatch->seq_id ? ubatch->seq_id[i][0] : 0;
++        if (std::find(uniq_seqs.begin(), uniq_seqs.end(), sid) == uniq_seqs.end()) {
++            uniq_seqs.push_back(sid);
++        }
++    }
++    if (uniq_seqs.empty()) {
++        uniq_seqs.push_back(0);
++    }
++
++    int32_t * info_data = (int32_t *) ub_seq_info->data;
++    for (uint32_t i = 0; i < n_tokens; ++i) {
++        const llama_seq_id sid = ubatch->seq_id ? ubatch->seq_id[i][0] : 0;
++        const int32_t pos      = ubatch->pos ? (int32_t) ubatch->pos[i] : (int32_t) i;
++        int32_t s_ub = 0;
++        for (size_t k = 0; k < uniq_seqs.size(); ++k) {
++            if (uniq_seqs[k] == sid) {
++                s_ub = (int32_t) k;
++                break;
++            }
++        }
++        const int32_t seq_slot = (sid >= 0 && (uint32_t) sid < n_seq_slots) ? (int32_t) sid : 0;
++        const uint32_t strm_kv = kv->get_base()->get_stream(sid);
++        const int32_t strm_rel = strm_kv >= s0 ? (int32_t) (strm_kv - s0) : 0;
++
++        info_data[size_t(i) * 4 + 0] = pos;
++        info_data[size_t(i) * 4 + 1] = s_ub;
++        info_data[size_t(i) * 4 + 2] = seq_slot;
++        info_data[size_t(i) * 4 + 3] = strm_rel;
++    }
++
++    if (pos_to_cell != nullptr) {
++        GGML_ASSERT(pos_to_cell->type == GGML_TYPE_I32);
++        GGML_ASSERT(ggml_backend_buffer_is_host(pos_to_cell->buffer));
++
++        const int64_t max_pos   = pos_to_cell->ne[0];
++        const int64_t n_seqs_ub = pos_to_cell->ne[1];
++        int32_t * map_data = (int32_t *) pos_to_cell->data;
++        std::fill(map_data, map_data + max_pos * n_seqs_ub, -1);
++
++        const int64_t n_kv_lim = (int64_t) get_base()->get_n_kv();
++        for (int64_t s_ub = 0; s_ub < n_seqs_ub && (size_t) s_ub < uniq_seqs.size(); ++s_ub) {
++            const llama_seq_id sid = uniq_seqs[s_ub];
++            const auto & cells = kv->get_base()->get_cells(sid);
++            const uint32_t lim = std::min<uint32_t>(cells.size(), (uint32_t) n_kv_lim);
++            int32_t * row = map_data + s_ub * max_pos;
++            for (uint32_t j = 0; j < lim; ++j) {
++                if (cells.is_empty(j) || !cells.seq_has(j, sid)) {
++                    continue;
++                }
++                const llama_pos p0 = cells.pos_get(j);
++                if (p0 >= 0 && p0 < max_pos) {
++                    row[p0] = (int32_t) j;
++                }
++            }
++        }
++    }
++}
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 65aba2a..40e8cd0 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -87,14 +87,32 @@ public:
+     // llama_kv_cache_iswa specific API
+     //
+ 
++    struct nope_indexer_layer_cache {
++        ggml_tensor * k_sub4_q4      = nullptr; // Q4_0 [d_idx, max_sub4, H_kv, n_seq_slots] (72 B/vec for d_idx=128)
++        ggml_tensor * k_sub4_partial = nullptr; // F32  [d_idx, 4,        H_kv, n_seq_slots] (4-token running buffer)
++        ggml_tensor * k_sub4_meta    = nullptr; // I32  [4, n_seq_slots] ([active_u, slot_mask, 0, 0])
++    };
++
+     llama_kv_cache * get_base() const;
+     llama_kv_cache * get_swa () const;
+ 
++    const nope_indexer_layer_cache * get_nope_indexer_cache(int32_t il) const;
++    uint32_t get_nope_max_sub4()    const { return nope_max_sub4; }
++    uint32_t get_nope_n_seq_slots() const { return nope_n_seq_slots; }
++
+ private:
+     const bool unified;
+ 
+     std::unique_ptr<llama_kv_cache> kv_base;
+     std::unique_ptr<llama_kv_cache> kv_swa;
++
++    // Optional GPU-resident INT4 (Q4_0, 72 B/vec) 4-token sub-block index cache for Muse-Glimmer Global NoPE layers
++    llama_memory_bufs nope_idx_bufs;
++    std::unordered_map<int32_t, nope_indexer_layer_cache> nope_idx_layers;
++    uint32_t nope_max_sub4    = 0;
++    uint32_t nope_n_seq_slots = 0;
++    uint32_t nope_d_idx       = 0;
++    uint32_t nope_h_kv        = 0;
+ };
+ 
+ class llama_kv_cache_iswa_context : public llama_memory_context_i {
+@@ -140,8 +158,14 @@ public:
+     const llama_kv_cache_context * get_base() const;
+     const llama_kv_cache_context * get_swa()  const;
+ 
++    const llama_kv_cache_iswa::nope_indexer_layer_cache * get_nope_indexer_cache(int32_t il) const;
++    uint32_t get_nope_max_pos_padded() const;
++    uint32_t get_nope_max_seq_len_ubatch(const llama_ubatch & ubatch) const;
++    uint32_t get_nope_n_seqs_ubatch(const llama_ubatch & ubatch) const;
++    void set_input_nope_indexer(ggml_tensor * pos_to_cell, ggml_tensor * ub_seq_info, const llama_ubatch * ubatch) const;
++
+ private:
+-    //llama_kv_cache_iswa * kv;
++    llama_kv_cache_iswa * kv = nullptr;
+ 
+     // the index of the next ubatch to process
+     size_t i_next = 0;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 07cd83e..9db8581 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -454,6 +454,7 @@ public:
+ 
+     uint32_t get_n_kv() const;
+     uint32_t get_n_kv_rows() const;
++    uint32_t get_s0() const { return sinfos[i_cur].s0; }
+ 
+     ggml_type type_k() const;
+     ggml_type type_v() const;
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index 88311ad..064c0d1 100644
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -1,10 +1,137 @@
+ #include "models.h"
++#include "llama-impl.h"
++#include "llama-kv-cache-iswa.h"
++
++#include <algorithm>
++#include <cstring>
++
++namespace {
++
++class llm_graph_input_nope_indexer : public llm_graph_input_i {
++public:
++    llm_graph_input_nope_indexer(
++            const llama_kv_cache_iswa_context * mctx,
++            int32_t eff_top_k,
++            bool    is_sparse,
++            bool    is_decode,
++            int32_t qt_start,
++            int32_t num_tiles,
++            int32_t u_min_hint,
++            int32_t u_cnt_hint) :
++        mctx(mctx),
++        eff_top_k(eff_top_k),
++        is_sparse(is_sparse),
++        is_decode(is_decode),
++        qt_start(qt_start),
++        num_tiles(num_tiles),
++        u_min_hint(u_min_hint),
++        u_cnt_hint(u_cnt_hint) {}
++
++    void set_input(const llama_ubatch * ubatch) override {
++        if (ub_seq_info != nullptr && mctx != nullptr) {
++            mctx->set_input_nope_indexer(pos_to_cell, ub_seq_info, ubatch);
++        }
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        const auto * mctx_new = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
++        if (mctx_new == nullptr || params.model == nullptr) {
++            return false;
++        }
++        const int32_t new_top_k = params.model->hparams.resolve_nope_indexer_top_k();
++        if (new_top_k != eff_top_k) {
++            return false;
++        }
++        if (new_top_k <= 0) {
++            this->mctx = mctx_new;
++            return true;
++        }
++        if (ub_seq_info == nullptr || ub_seq_info->ne[1] != (int64_t) params.ubatch.n_tokens) {
++            return false;
++        }
++
++        const uint32_t new_max_seq   = mctx_new->get_nope_max_seq_len_ubatch(params.ubatch);
++        const bool     new_is_sparse = ((int32_t) new_max_seq > new_top_k);
++        if (new_is_sparse != is_sparse) {
++            return false;
++        }
++
++        if (params.ubatch.n_tokens > 1) {
++            int32_t p_min = INT32_MAX;
++            int32_t p_max = -1;
++            for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
++                const int32_t p = params.ubatch.pos ? (int32_t) params.ubatch.pos[i] : (int32_t) i;
++                p_min = std::min(p_min, p);
++                p_max = std::max(p_max, p);
++            }
++            const int32_t new_u_min = p_min >= 0 ? (p_min / 4) : 0;
++            const int32_t new_u_cnt = p_max >= p_min ? ((p_max / 4) - new_u_min + 1) : 1;
++            if (new_u_min != u_min_hint || new_u_cnt != u_cnt_hint) {
++                return false;
++            }
++        }
++
++        if (!new_is_sparse) {
++            this->mctx = mctx_new;
++            return true;
++        }
++
++        const uint32_t new_n_seqs  = mctx_new->get_nope_n_seqs_ubatch(params.ubatch);
++        const uint32_t new_max_pos = mctx_new->get_nope_max_pos_padded();
++        const bool     new_decode  = (params.ubatch.n_tokens == new_n_seqs);
++        if (pos_to_cell == nullptr ||
++            pos_to_cell->ne[0] != (int64_t) new_max_pos ||
++            pos_to_cell->ne[1] != (int64_t) new_n_seqs ||
++            new_decode != is_decode) {
++            return false;
++        }
++
++        if (!new_decode) {
++            const int32_t q_tile = std::max<int32_t>(1, (int32_t) params.model->hparams.indexer_q_tile_size);
++            int32_t p_min = INT32_MAX;
++            int32_t p_max = -1;
++            for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
++                const int32_t p = params.ubatch.pos ? (int32_t) params.ubatch.pos[i] : (int32_t) i;
++                p_min = std::min(p_min, p);
++                p_max = std::max(p_max, p);
++            }
++            const int32_t new_qt_start  = std::max<int32_t>(0, p_min) / q_tile;
++            const int32_t new_qt_end    = (std::max<int32_t>(0, p_max) + 1 + q_tile - 1) / q_tile;
++            const int32_t new_num_tiles = std::max<int32_t>(1, new_qt_end - new_qt_start);
++            if (new_qt_start != qt_start || new_num_tiles != num_tiles) {
++                return false;
++            }
++        }
++
++        this->mctx = mctx_new;
++        return true;
++    }
++
++    ggml_tensor * ub_seq_info = nullptr; // I32 [4, n_tokens]
++    ggml_tensor * pos_to_cell = nullptr; // I32 [max_pos_padded, n_seqs_ub]
++
++    const llama_kv_cache_iswa_context * mctx = nullptr;
++
++    int32_t eff_top_k  = 0;
++    bool    is_sparse  = false;
++    bool    is_decode  = false;
++    int32_t qt_start   = 0;
++    int32_t num_tiles  = 1;
++    int32_t u_min_hint = 0;
++    int32_t u_cnt_hint = 0;
++};
++
++} // namespace
+ 
+ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     hparams.f_final_logit_softcapping, false);
+-    ml.get_key(LLM_KV_LOGIT_SCALE,                 hparams.f_logit_scale);
++    if (!ml.get_key(LLM_KV_LOGIT_SCALE,            hparams.f_logit_scale, false)) {
++        hparams.f_logit_scale = 1.0f;
++        ml.get_key("muse-glimmer.output_multiplier", hparams.f_logit_scale, false);
++        ml.get_key("muse_glimmer.output_multiplier", hparams.f_logit_scale, false);
++    }
+ 
+     hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+     ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+@@ -13,6 +140,82 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
+     load_swa_pattern(ml, 4);
+     hparams.rope_pattern = hparams.is_swa_impl;
+ 
++    // Optional Decoupled Pure-NoPE 4x4 -> P=16 Page Indexer metadata (`muse-glimmer.attention.indexer.*`):
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,       hparams.indexer_n_head,           false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT_KV,    hparams.indexer_n_head_kv,        false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,       hparams.indexer_head_size,        false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,            hparams.indexer_top_k,            false);
++    if (!ml.get_key(LLM_KV_ATTENTION_INDEXER_PAGE_SIZE,   hparams.indexer_page_size,        false)) {
++        if (ml.get_key(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE, hparams.indexer_block_size, false) &&
++            hparams.indexer_block_size > 0) {
++            hparams.indexer_page_size = hparams.indexer_block_size;
++        }
++    }
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_SUBBLOCK_SIZE,    hparams.indexer_subblock_size,    false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_Q_TILE_SIZE,      hparams.indexer_q_tile_size,      false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_NORM_UNIT_OFFSET, hparams.indexer_norm_unit_offset, false);
++
++    // Fallback shape inference when GGUF contains `blk.%d.indexer.*` tensors without full indexer metadata:
++    if (ml.metadata != nullptr && (hparams.indexer_n_head == 0 || hparams.indexer_head_size == 0)) {
++        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++            if (hparams.is_swa(il)) {
++                continue;
++            }
++            const std::string qn_name = LLM_TN(arch)(LLM_TENSOR_INDEXER_Q_NORM, "weight", (int) il).str();
++            const int64_t qn_tid = gguf_find_tensor(ml.metadata, qn_name.c_str());
++            if (qn_tid < 0) {
++                continue;
++            }
++            const ggml_tensor * t_qn = ml.get_tensor_meta(qn_name.c_str());
++            if (t_qn != nullptr && hparams.indexer_head_size == 0) {
++                hparams.indexer_head_size = (uint32_t) t_qn->ne[0];
++            }
++            if (hparams.indexer_head_size > 0) {
++                const std::string qb_name = LLM_TN(arch)(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", (int) il).str();
++                const std::string qp_name = LLM_TN(arch)(LLM_TENSOR_INDEXER_Q_PROJ,   "weight", (int) il).str();
++                const ggml_tensor * t_q = ml.get_tensor_meta(qb_name.c_str());
++                if (t_q == nullptr) {
++                    t_q = ml.get_tensor_meta(qp_name.c_str());
++                }
++                if (t_q != nullptr && hparams.indexer_n_head == 0) {
++                    hparams.indexer_n_head = (uint32_t) (t_q->ne[1] / hparams.indexer_head_size);
++                }
++
++                const std::string kb_name = LLM_TN(arch)(LLM_TENSOR_INDEXER_ATTN_K, "weight", (int) il).str();
++                const std::string kp_name = LLM_TN(arch)(LLM_TENSOR_INDEXER_K_PROJ, "weight", (int) il).str();
++                const ggml_tensor * t_k = ml.get_tensor_meta(kb_name.c_str());
++                if (t_k == nullptr) {
++                    t_k = ml.get_tensor_meta(kp_name.c_str());
++                }
++                if (t_k != nullptr && hparams.indexer_n_head_kv == 0) {
++                    hparams.indexer_n_head_kv = (uint32_t) (t_k->ne[1] / hparams.indexer_head_size);
++                }
++            }
++            break;
++        }
++    }
++
++    if (hparams.indexer_n_head > 0) {
++        if (hparams.indexer_n_head_kv == 0) {
++            hparams.indexer_n_head_kv = hparams.n_head_kv();
++        }
++        if (hparams.indexer_head_size == 0) {
++            hparams.indexer_head_size = 128;
++        }
++        if (hparams.indexer_top_k == 0) {
++            hparams.indexer_top_k = 4096;
++        }
++        if (hparams.indexer_page_size == 0) {
++            hparams.indexer_page_size = 16;
++        }
++        if (hparams.indexer_subblock_size == 0) {
++            hparams.indexer_subblock_size = 4;
++        }
++        if (hparams.indexer_q_tile_size == 0) {
++            hparams.indexer_q_tile_size = 16;
++        }
++    }
++
+     switch (hparams.n_layer()) {
+         case 52: type = LLM_TYPE_30B; break;
+         default: type = LLM_TYPE_UNKNOWN;
+@@ -26,6 +229,11 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
+     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+ 
++    const bool may_have_indexer = (hparams.indexer_n_head > 0 && hparams.indexer_head_size > 0);
++    const int64_t idx_dim       = hparams.indexer_head_size;
++    const int64_t idx_hq        = hparams.indexer_n_head;
++    const int64_t idx_hkv       = hparams.indexer_n_head_kv > 0 ? hparams.indexer_n_head_kv : n_head_kv;
++
+     for (int i = 0; i < n_layer; ++i) {
+         auto & layer = layers[i];
+ 
+@@ -52,6 +260,30 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
+         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
++
++        // Optional NoPE-Indexer tensors on Global NoPE layers (`!hparams.is_swa(i)`).
++        // Supports both `inject-gguf` DSA slot names (`attn_q_b`, `attn_k`, `proj`) and
++        // explicit alias names (`q_proj`, `k_proj`, `head_proj`), while leaving standard
++        // un-injected dense `muse-glimmer` GGUFs 100% unchanged (`TENSOR_NOT_REQUIRED`).
++        if (may_have_indexer && !hparams.is_swa(i)) {
++            layer.indexer_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", i), {idx_dim}, TENSOR_NOT_REQUIRED);
++            layer.indexer_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {idx_dim}, TENSOR_NOT_REQUIRED);
++
++            layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {n_embd, idx_hq * idx_dim}, TENSOR_NOT_REQUIRED);
++            if (!layer.indexer_attn_q_b) {
++                layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", i), {n_embd, idx_hq * idx_dim}, TENSOR_NOT_REQUIRED);
++            }
++
++            layer.indexer_attn_k = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K, "weight", i), {n_embd, idx_hkv * idx_dim}, TENSOR_NOT_REQUIRED);
++            if (!layer.indexer_attn_k) {
++                layer.indexer_attn_k = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", i), {n_embd, idx_hkv * idx_dim}, TENSOR_NOT_REQUIRED);
++            }
++
++            layer.indexer_proj = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ, "weight", i), {n_embd, idx_hq}, TENSOR_NOT_REQUIRED);
++            if (!layer.indexer_proj) {
++                layer.indexer_proj = create_tensor(tn(LLM_TENSOR_INDEXER_HEAD_PROJ, "weight", i), {n_embd, idx_hq}, TENSOR_NOT_REQUIRED);
++            }
++        }
+     }
+ }
+ 
+@@ -76,6 +308,92 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+ 
+     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
+ 
++    // Setup per-graph NoPE-Indexer state if the loaded GGUF carries NoPE-Indexer weights:
++    const auto * mctx_iswa = static_cast<const llama_kv_cache_iswa_context *>(mctx);
++    bool model_has_nope_indexer = false;
++    for (int il = 0; il < n_layer; ++il) {
++        if (!hparams.is_swa(il) && mctx_iswa != nullptr && mctx_iswa->get_nope_indexer_cache(il) != nullptr) {
++            model_has_nope_indexer = true;
++            break;
++        }
++    }
++
++    llm_graph_input_nope_indexer * inp_nope = nullptr;
++    const int32_t eff_top_k   = model_has_nope_indexer ? hparams.resolve_nope_indexer_top_k() : 0;
++    const int32_t q_tile_size = std::max<int32_t>(1, (int32_t) hparams.indexer_q_tile_size);
++    bool    nope_is_sparse    = false;
++    bool    nope_is_decode    = false;
++    int32_t nope_qt_start     = 0;
++    int32_t nope_num_tiles    = 1;
++    int32_t nope_u_min_hint   = 0;
++    int32_t nope_u_cnt_hint   = 0;
++    int64_t nope_max_pages    = 1;
++    int64_t nope_n_seqs_ub    = 1;
++    int64_t nope_max_sel_p    = 1;
++
++    if (model_has_nope_indexer && !cparams.training) {
++        if (eff_top_k > 0) {
++            const uint32_t max_seq_ub = mctx_iswa->get_nope_max_seq_len_ubatch(ubatch);
++            nope_is_sparse            = ((int32_t) max_seq_ub > eff_top_k);
++
++            if (n_tokens > 1) {
++                int32_t p_min = INT32_MAX;
++                int32_t p_max = -1;
++                for (int64_t i = 0; i < n_tokens; ++i) {
++                    const int32_t p = ubatch.pos ? (int32_t) ubatch.pos[i] : (int32_t) i;
++                    p_min = std::min(p_min, p);
++                    p_max = std::max(p_max, p);
++                }
++                nope_u_min_hint = p_min >= 0 ? (p_min / 4) : 0;
++                nope_u_cnt_hint = p_max >= p_min ? ((p_max / 4) - nope_u_min_hint + 1) : 1;
++            }
++
++            if (nope_is_sparse) {
++                const uint32_t max_pos_padded = mctx_iswa->get_nope_max_pos_padded();
++                nope_n_seqs_ub = (int64_t) mctx_iswa->get_nope_n_seqs_ubatch(ubatch);
++                nope_is_decode = (n_tokens == nope_n_seqs_ub);
++                nope_max_pages = std::max<int64_t>(1, ((int64_t) max_pos_padded + 15) / 16);
++
++                if (!nope_is_decode) {
++                    int32_t p_min = INT32_MAX;
++                    int32_t p_max = -1;
++                    for (int64_t i = 0; i < n_tokens; ++i) {
++                        const int32_t p = ubatch.pos ? (int32_t) ubatch.pos[i] : (int32_t) i;
++                        p_min = std::min(p_min, p);
++                        p_max = std::max(p_max, p);
++                    }
++                    nope_qt_start  = std::max<int32_t>(0, p_min) / q_tile_size;
++                    const int32_t qt_end = (std::max<int32_t>(0, p_max) + 1 + q_tile_size - 1) / q_tile_size;
++                    nope_num_tiles = std::max<int32_t>(1, qt_end - nope_qt_start);
++                }
++
++                const int64_t budget_pages = (eff_top_k + 15) / 16;
++                const int64_t tile_pages   = (q_tile_size + 15) / 16;
++                nope_max_sel_p = std::min<int64_t>(nope_max_pages, budget_pages + tile_pages + 4);
++
++                auto inp_ptr = std::make_unique<llm_graph_input_nope_indexer>(
++                        mctx_iswa, eff_top_k, true, nope_is_decode,
++                        nope_qt_start, nope_num_tiles, nope_u_min_hint, nope_u_cnt_hint);
++                inp_ptr->ub_seq_info = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, n_tokens);
++                ggml_set_input(inp_ptr->ub_seq_info);
++                inp_ptr->pos_to_cell = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, max_pos_padded, nope_n_seqs_ub);
++                ggml_set_input(inp_ptr->pos_to_cell);
++                inp_nope = (llm_graph_input_nope_indexer *) res->add_input(std::move(inp_ptr));
++            } else {
++                auto inp_ptr = std::make_unique<llm_graph_input_nope_indexer>(
++                        mctx_iswa, eff_top_k, false, false, 0, 1, nope_u_min_hint, nope_u_cnt_hint);
++                inp_ptr->ub_seq_info = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, n_tokens);
++                ggml_set_input(inp_ptr->ub_seq_info);
++                inp_nope = (llm_graph_input_nope_indexer *) res->add_input(std::move(inp_ptr));
++            }
++        } else {
++            // LLAMA_NOPE_INDEXER_TOPK=0 explicit dense passthrough (still tracks env var in can_reuse):
++            auto inp_ptr = std::make_unique<llm_graph_input_nope_indexer>(
++                    mctx_iswa, 0, false, false, 0, 1, 0, 0);
++            inp_nope = (llm_graph_input_nope_indexer *) res->add_input(std::move(inp_ptr));
++        }
++    }
++
+     for (int il = 0; il < n_layer; ++il) {
+         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
+         res->t_layer_inp[il] = inpL;
+@@ -88,7 +406,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+ 
+         // self-attention: attention output gate around SDPA (afmoe.cpp:147-191)
+         {
+-            ggml_tensor * attn_inp = cur;  // save input for gate computation
++            ggml_tensor * attn_inp = cur;  // save post-input_layernorm hidden_states for gate & NoPE-Indexer
+ 
+             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+                     n_embd_head, n_head, n_head_kv, il);
+@@ -106,10 +424,145 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+             Kcur = build_rope(Kcur, inp_pos, il);
+             cb(Kcur, "Kcur_rope", il);
+ 
+-            // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
+-            cur = build_attn(inp_attn,
+-                    NULL, NULL,
+-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++            const auto * nope_lc = (!hparams.is_swa(il) && eff_top_k > 0 && inp_nope != nullptr && mctx_iswa != nullptr)
++                ? mctx_iswa->get_nope_indexer_cache(il)
++                : nullptr;
++
++            if (nope_lc != nullptr) {
++                const int64_t idx_dim = hparams.indexer_head_size;
++                const int64_t idx_hq  = hparams.indexer_n_head;
++                const int64_t idx_hkv = hparams.indexer_n_head_kv > 0 ? hparams.indexer_n_head_kv : n_head_kv;
++                const int64_t idx_hr  = idx_hq / idx_hkv;
++
++                // Always keep the per-Global-layer INT4 Q4_0 4-token sub-block key cache updated:
++                ggml_tensor * k_idx_raw = build_lora_mm(model.layers[il].indexer_attn_k, attn_inp);
++                k_idx_raw = ggml_reshape_3d(ctx0, k_idx_raw, idx_dim, idx_hkv, n_tokens);
++                cb(k_idx_raw, "nope_k_idx_raw", il);
++
++                ggml_tensor * upd_args[] = {
++                    k_idx_raw,
++                    model.layers[il].indexer_k_norm,
++                    inp_nope->ub_seq_info,
++                    nope_lc->k_sub4_q4,
++                    nope_lc->k_sub4_partial,
++                    nope_lc->k_sub4_meta,
++                };
++                ggml_tensor * sub4_dep = ggml_custom_4d(
++                        ctx0, GGML_TYPE_I32, 1, 1, 1, 1,
++                        upd_args, 6, nullptr, 1,
++                        const_cast<char *>("ggml_internal_nope_sub4_update"));
++                memcpy(&sub4_dep->op_params[GGML_INTERNAL_OP_PARAMS + 0], &hparams.f_norm_rms_eps, sizeof(float));
++                sub4_dep->op_params[GGML_INTERNAL_OP_PARAMS + 1] = hparams.indexer_norm_unit_offset ? 1 : 0;
++                sub4_dep->op_params[GGML_INTERNAL_OP_PARAMS + 2] = nope_u_min_hint;
++                sub4_dep->op_params[GGML_INTERNAL_OP_PARAMS + 3] = nope_u_cnt_hint;
++                ggml_build_forward_expand(gf, sub4_dep);
++
++                if (!nope_is_sparse) {
++                    // Zero-overhead dense FlashAttention passthrough whenever max_seq_len <= eff_budget:
++                    cur = build_attn(inp_attn,
++                            NULL, NULL,
++                            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++                } else {
++                    // Sparse regime (max_seq_len > eff_budget):
++                    // 1. Store K/V into base Global KV cache:
++                    auto * k_rot = inp_attn->self_k_rot[il];
++                    auto * v_rot = inp_attn->self_v_rot[il];
++                    if (k_rot) {
++                        Qcur = llama_mul_mat_hadamard(ctx0, Qcur, k_rot);
++                        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, k_rot);
++                    }
++                    if (v_rot) {
++                        Vcur = llama_mul_mat_hadamard(ctx0, Vcur, v_rot);
++                    }
++
++                    const auto * mctx_base = mctx_iswa->get_base();
++                    ggml_build_forward_expand(gf, Qcur);
++                    ggml_build_forward_expand(gf, Kcur);
++                    ggml_build_forward_expand(gf, Vcur);
++                    ggml_build_forward_expand(gf, mctx_base->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
++                    ggml_build_forward_expand(gf, mctx_base->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
++                    ggml_tensor * k_cache = mctx_base->get_k(ctx0, il);
++                    ggml_tensor * v_cache = mctx_base->get_v(ctx0, il);
++
++                    // 2. Project exact single-token indexer queries + folded q_norm + optional head_proj:
++                    ggml_tensor * q_idx = build_lora_mm(model.layers[il].indexer_attn_q_b, attn_inp);
++                    q_idx = ggml_reshape_4d(ctx0, q_idx, idx_dim, idx_hr, idx_hkv, n_tokens);
++                    ggml_tensor * q_rms = ggml_rms_norm(ctx0, q_idx, hparams.f_norm_rms_eps);
++                    q_idx = ggml_mul(ctx0, q_rms, model.layers[il].indexer_q_norm);
++                    if (hparams.indexer_norm_unit_offset) {
++                        q_idx = ggml_add(ctx0, q_idx, q_rms);
++                    }
++                    cb(q_idx, "nope_q_idx", il);
++
++                    ggml_tensor * raw_hw = nullptr;
++                    if (model.layers[il].indexer_proj != nullptr) {
++                        raw_hw = build_lora_mm(model.layers[il].indexer_proj, attn_inp);
++                        cb(raw_hw, "nope_head_w_raw", il);
++                    }
++
++                    // 3. Hardware __dp4a (Q8_1 x Q4_0) 4x4->P=16 scorer + GPU Radix Top-K:
++                    ggml_tensor * score_scratch = ggml_new_tensor_4d(
++                            ctx0, GGML_TYPE_F32, nope_max_pages, nope_num_tiles, idx_hkv, nope_n_seqs_ub);
++
++                    ggml_tensor * topk_args[6] = {
++                        q_idx,
++                        nope_lc->k_sub4_q4,
++                        inp_nope->ub_seq_info,
++                        sub4_dep,
++                        score_scratch,
++                        raw_hw,
++                    };
++                    const int n_topk_args = raw_hw != nullptr ? 6 : 5;
++                    ggml_tensor * sel_pages = ggml_custom_4d(
++                            ctx0, GGML_TYPE_I32, nope_max_sel_p + 1, nope_num_tiles, idx_hkv, nope_n_seqs_ub,
++                            topk_args, n_topk_args, nullptr, 1,
++                            const_cast<char *>("ggml_internal_nope_dp4a_topk"));
++                    sel_pages->op_params[GGML_INTERNAL_OP_PARAMS + 0] = eff_top_k;
++                    sel_pages->op_params[GGML_INTERNAL_OP_PARAMS + 1] = q_tile_size;
++                    sel_pages->op_params[GGML_INTERNAL_OP_PARAMS + 2] = nope_qt_start;
++                    sel_pages->op_params[GGML_INTERNAL_OP_PARAMS + 3] = raw_hw != nullptr ? 1 : 0;
++                    sel_pages->op_params[GGML_INTERNAL_OP_PARAMS + 4] = nope_is_decode ? 1 : 0;
++                    cb(sel_pages, "nope_sel_pages", il);
++
++                    // 4. Zero-host-sync CUDA P=16 GQA Flash-Prefill / Split-K Decode sparse attention:
++                    const int32_t num_splits = nope_is_decode
++                        ? (nope_max_sel_p >= 128 ? 32 : (nope_max_sel_p >= 32 ? 16 : 8))
++                        : 1;
++                    ggml_tensor * split_scratch = nope_is_decode
++                        ? ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_embd_head + 2, n_head, num_splits, n_tokens)
++                        : ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
++
++                    ggml_tensor * attn_args[7] = {
++                        Qcur,
++                        k_cache,
++                        v_cache,
++                        sel_pages,
++                        inp_nope->pos_to_cell,
++                        inp_nope->ub_seq_info,
++                        split_scratch,
++                    };
++                    cur = ggml_custom_4d(
++                            ctx0, GGML_TYPE_F32, n_embd_head * n_head, n_tokens, 1, 1,
++                            attn_args, 7, nullptr, GGML_N_TASKS_MAX,
++                            const_cast<char *>("ggml_internal_nope_p16_attn"));
++                    memcpy(&cur->op_params[GGML_INTERNAL_OP_PARAMS + 0], &kq_scale, sizeof(float));
++                    cur->op_params[GGML_INTERNAL_OP_PARAMS + 1] = nope_is_decode ? 1 : 0;
++                    cur->op_params[GGML_INTERNAL_OP_PARAMS + 2] = q_tile_size;
++                    cur->op_params[GGML_INTERNAL_OP_PARAMS + 3] = nope_qt_start;
++                    cur->op_params[GGML_INTERNAL_OP_PARAMS + 4] = num_splits;
++
++                    if (v_rot) {
++                        cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
++                        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
++                        cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
++                    }
++                }
++            } else {
++                // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
++                cur = build_attn(inp_attn,
++                        NULL, NULL,
++                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++            }
+             cb(cur, "attn_out", il);
+ 
+             if (il == n_layer - 1 && inp_out_ids) {
