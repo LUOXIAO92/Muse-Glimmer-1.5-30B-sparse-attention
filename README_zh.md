@@ -38,6 +38,8 @@
 
 ![全线性 1k-256k 端到端速度与 39-SWA 层拆解图（含 ±1σ 误差棒）](assets/nope_indexer_e2e_speed_and_breakdown.png)
 
+> **等比例线性横轴视觉对比图**（`0→256k` / `0→128k`）：[`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](assets/nope_indexer_e2e_speed_linear_x_comparison.png) —— 按真实 Token 线性比例绘制全线性 X & Y 速度与层拆解曲线（直观呈现 `≥64k` 占据完整窗口 `75%` 跨度及 `O(N)` 射线对比 `O(N²)` 抛物线）。
+
 ![NoPE-Indexer 4-Bit 量化核心基准图（含 ±1σ 误差棒）](assets/nope_indexer_quantized_hero.png)
 
 **公平对比与缓存条件披露**：`NVFP4` 与 `GGUF Q4_K_M` 两套引擎均加载**完全相同的 `68.38 MiB` `FP8` `NoPE-Indexer` 权重**（`0` 步再训练、一致的 `FP32` 运行时计算）、**完全相同的未压缩 `BF16` 主注意力 KV Cache**（`128k` 下 `1,664 MiB`、`256k` 下 `3,328 MiB`，外加 `78 MiB` 有界 `SWA-2048`）以及**完全相同的 `72 B/vec`（`128k` 下 `58.5 MiB`）`4-Bit Index Cache`**（`FP4` 对比 `INT4`）。上图中所有速度、吞吐、解码 TPS 与层拆解面板全部采用**严格线性 Y 轴**（拒绝 `log10` 视觉压缩），并标注 **`±1σ` 标准误（SE）误差棒**与真实样本量（`n=...`）。

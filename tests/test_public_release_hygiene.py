@@ -208,6 +208,7 @@ class TestPublicReleaseHygiene(unittest.TestCase):
             [
                 "nope_indexer_architecture.png",
                 "nope_indexer_e2e_speed_and_breakdown.png",
+                "nope_indexer_e2e_speed_linear_x_comparison.png",
                 "nope_indexer_quantized_hero.png",
             ],
         )

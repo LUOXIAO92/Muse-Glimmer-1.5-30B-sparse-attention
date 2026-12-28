@@ -32,6 +32,7 @@ REQUIRED_CHARTS: tuple[str, ...] = (
     "assets/nope_indexer_quantized_hero.png",
     "assets/nope_indexer_e2e_speed_and_breakdown.png",
 )
+COMPANION_LINEAR_X_CHART = "assets/nope_indexer_e2e_speed_linear_x_comparison.png"
 
 # Banned legacy & internal research shorthand that MUST NOT appear in README.md / README_zh.md / README_ja.md:
 FORBIDDEN_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -252,7 +253,7 @@ class TestMultilingualReadmes(unittest.TestCase):
 
     def test_03_shared_english_charts_and_local_links_resolve(self) -> None:
         png_magic = b"\x89PNG\r\n\x1a\n"
-        for chart_rel in REQUIRED_CHARTS:
+        for chart_rel in (*REQUIRED_CHARTS, COMPANION_LINEAR_X_CHART):
             chart_path = REPO_ROOT / chart_rel
             self.assertTrue(chart_path.is_file(), f"Missing chart asset: {chart_rel}")
             raw_bytes = chart_path.read_bytes()
@@ -270,6 +271,16 @@ class TestMultilingualReadmes(unittest.TestCase):
                     re.compile(r"!\[[^\]]+\]\(" + re.escape(chart_rel) + r"\)"),
                     f"{filename} does not embed chart {chart_rel}",
                 )
+            self.assertRegex(
+                txt,
+                re.compile(r"(?<!!)\[[^\]]+\]\(" + re.escape(COMPANION_LINEAR_X_CHART) + r"\)"),
+                f"{filename} does not reference companion chart {COMPANION_LINEAR_X_CHART} as a text link",
+            )
+            self.assertNotRegex(
+                txt,
+                re.compile(r"!\[[^\]]*\]\(" + re.escape(COMPANION_LINEAR_X_CHART) + r"\)"),
+                f"{filename} should link (not inline-embed) companion chart {COMPANION_LINEAR_X_CHART}",
+            )
             for raw_target in MARKDOWN_LINK_RX.findall(txt):
                 target = raw_target.strip()
                 if target.startswith(("http://", "https://", "mailto:", "#")):
@@ -281,6 +292,21 @@ class TestMultilingualReadmes(unittest.TestCase):
                     (REPO_ROOT / rel_file).exists(),
                     f"Broken relative link in {filename}: {target}",
                 )
+
+        bench_report = (REPO_ROOT / "reports" / "nope_indexer_benchmarks_and_prefill.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertRegex(
+            bench_report,
+            re.compile(
+                r"(?<!!)\[[^\]]*"
+                + re.escape(COMPANION_LINEAR_X_CHART)
+                + r"[^\]]*\]\(\.\./"
+                + re.escape(COMPANION_LINEAR_X_CHART)
+                + r"\)"
+            ),
+            f"reports/nope_indexer_benchmarks_and_prefill.md missing companion link to {COMPANION_LINEAR_X_CHART}",
+        )
 
     def test_04_required_nope_indexer_fairness_serving_export_and_license_tokens(self) -> None:
         required_tokens = (

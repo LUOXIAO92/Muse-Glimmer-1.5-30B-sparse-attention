@@ -8,6 +8,7 @@
 
 **Figures**:
 - [`assets/nope_indexer_e2e_speed_and_breakdown.png`](../assets/nope_indexer_e2e_speed_and_breakdown.png) (4-panel all-linear-Y End-to-End `1k–256k` `TTFT`, `Prefilling tok/s`, `CUDAGraph Decode TPS` across `NVFP4` & `GGUF Q4_K_M`, and `39-SWA / 13-Global / 52-MLP` breakdown with `±1σ` SE error bars)
+- [`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](../assets/nope_indexer_e2e_speed_linear_x_comparison.png) (Companion all-linear X & Y `0→256k` / `0→128k` proportional token-axis view showing `≥64k` spans `75%` of the context window and `O(N)` rays vs `O(N²)` parabolas)
 - [`assets/nope_indexer_quantized_hero.png`](../assets/nope_indexer_quantized_hero.png) (All-linear Panel A `1k–256k` `NVFP4 vLLM` & `GGUF Q4_K_M CUDAGraph` speed + horizontal accuracy parity, `RULER`, `32k` KL, and `1k` `Background Summary ON/OFF`)
 
 ---

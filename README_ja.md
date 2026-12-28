@@ -38,6 +38,8 @@
 
 ![全線形 1k-256k エンドツーエンド速度と 39-SWA 層内訳チャート（±1σ 誤差棒付き）](assets/nope_indexer_e2e_speed_and_breakdown.png)
 
+> **等比例線形 X 軸の視覚比較チャート**（`0→256k` / `0→128k`）：[`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](assets/nope_indexer_e2e_speed_linear_x_comparison.png) —— 真のトークン比例 X 軸＆線形 Y 軸（`≥64k` が `0–256k` 全体の `75%` を占め、`O(N)` 直線と `O(N²)` 放物線の乖離を直感的に可視化）による比較図。
+
 ![NoPE-Indexer 4-Bit 量子化ヒーローベンチマーク（±1σ 誤差棒付き）](assets/nope_indexer_quantized_hero.png)
 
 **公平な比較条件とキャッシュ構成の開示**：`NVFP4` と `GGUF Q4_K_M` の両エンジンは、**完全に同一の `68.38 MiB` `FP8` `NoPE-Indexer` 重み**（再学習 `0` ステップ・同一 `FP32` 展開計算）、**完全に同一の非圧縮 `BF16` メイン KV キャッシュ**（`128k` で `1,664 MiB`、`256k` で `3,328 MiB`＋有界 `SWA-2048` 固定 `78 MiB`）、および **完全に同一の `72 B/vec`（`128k` で `58.5 MiB`）`4-Bit Index Cache`**（`FP4` 対 `INT4`）を使用しています。速度・スループット・デコード TPS・層内訳のすべてのパネルで**厳密な線形 Y 軸**（`log10` 圧縮なし）を採用し、**`±1σ` 標準誤差（SE）バー**と正確なサンプル数（`n=...`）を明記しています。

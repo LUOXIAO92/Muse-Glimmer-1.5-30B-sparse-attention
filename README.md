@@ -38,6 +38,8 @@
 
 ![All-Linear 1k-256k End-to-End Speed and 39-SWA Breakdown with ±1σ Error Bars](assets/nope_indexer_e2e_speed_and_breakdown.png)
 
+> **Proportional Linear-X (`0→256k` / `0→128k`) Visual Comparison**: [`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](assets/nope_indexer_e2e_speed_linear_x_comparison.png) — companion all-linear X & Y view showing `≥64k` spans `75%` of the `0–256k` token axis (`O(N)` rays vs. `O(N²)` parabolas).
+
 ![NoPE-Indexer Quantized Hero Benchmarks with ±1σ Error Bars](assets/nope_indexer_quantized_hero.png)
 
 **Controlled Comparison & Fairness**: Both 4-bit engines loaded the **identical `68.38 MiB` `FP8` `NoPE-Indexer` checkpoint** (`0` retraining steps, identical unpacked `FP32` compute), **identical uncompressed `BF16` Main Attention KV Caches** (`1,664 MiB @ 128k`, `3,328 MiB @ 256k`, plus `78 MiB` bounded `SWA-2048`), and **identical `72 B/vec` (`58.5 MiB @ 128k`) `4-Bit Index Caches`** (`FP4` on `NVFP4` vs. `INT4` on `GGUF Q4_K_M`). Every speed, throughput, TPS, and layer-breakdown panel uses a **strictly linear Y-axis** (zero `log10` distortion) with **`±1σ` standard error (SE)** bars and exact sample sizes (`n=...`).
