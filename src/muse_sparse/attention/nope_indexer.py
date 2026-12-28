@@ -93,6 +93,303 @@ _LN2: float = math.log(2.0)
 if triton is not None:
 
     @triton.jit
+    def _triton_fused_qnorm_softplus_kernel(
+        qkh_ptr,
+        s_row,
+        q_norm_w_ptr,
+        q_out_ptr,
+        sb_q,
+        sh_q,
+        st_q,
+        hw_out_ptr,
+        sb_w,
+        sh_w,
+        st_w,
+        n_total,
+        t_len,
+        H_Q: tl.constexpr,
+        H_Q_PAD: tl.constexpr,
+        HAS_HEAD_PROJ: tl.constexpr,
+        NORM_EPS: tl.constexpr,
+        INV_SOFTPLUS_1: tl.constexpr,
+    ):
+        """Fused `(1 + w)` `q_norm` + `softplus(x + ln(e-1))` epilogue after single `[W_q; W_head; W_k]` GEMM."""
+        n = tl.program_id(0)
+        if n >= n_total:
+            return
+        zero64 = tl.zeros((), dtype=tl.int64)
+        n64 = n + zero64
+        b64 = (n // t_len) + zero64
+        t64 = (n % t_len) + zero64
+        row_ptr = qkh_ptr + n64 * s_row
+
+        d128 = tl.arange(0, 128)
+        qw = 1.0 + tl.load(q_norm_w_ptr + d128).to(tl.float32)
+
+        for h in tl.static_range(0, H_Q):
+            q_vec = tl.load(row_ptr + h * 128 + d128).to(tl.float32)
+            rms_inv = tl.rsqrt(tl.sum(q_vec * q_vec, axis=0) * (1.0 / 128.0) + NORM_EPS)
+            q_normed = q_vec * rms_inv * qw
+            tl.store(
+                q_out_ptr + b64 * sb_q + h * sh_q + t64 * st_q + d128,
+                q_normed.to(q_out_ptr.dtype.element_ty),
+            )
+
+        if HAS_HEAD_PROJ:
+            h_offs = tl.arange(0, H_Q_PAD)
+            h_mask = h_offs < H_Q
+            raw_w = tl.load(row_ptr + H_Q * 128 + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+            z = raw_w + INV_SOFTPLUS_1
+            sp = tl.where(z > 20.0, z, tl.log(1.0 + tl.exp(z)))
+            tl.store(
+                hw_out_ptr + b64 * sb_w + h_offs * sh_w + t64 * st_w,
+                sp,
+                mask=h_mask,
+            )
+
+    @triton.jit
+    def _triton_build_prefill_sorted_sel_pages_kernel(
+        scores_ptr,
+        ss_bg,
+        ss_r,
+        ss_p,
+        sel_p_ptr,
+        sel_cnt_ptr,
+        n_rem_ptr,
+        seq_len,
+        q_offset,
+        q_len,
+        q_tile_size,
+        qt_start,
+        num_tiles,
+        num_pages,
+        max_sel_p,
+        seq_sink_p,
+        seq_tail_p,
+        seq_dyadic_m,
+        n_cmp,
+        BUDGET_CAP: tl.constexpr,
+        USE_RATIO: tl.constexpr,
+        BUDGET_RATIO: tl.constexpr,
+        FRAC_MIN_BUDGET: tl.constexpr,
+        FRAC_HARD_CAP: tl.constexpr,
+        ENABLE_CMP: tl.constexpr,
+        BASE_CMP_BLK: tl.constexpr,
+        WRITE_N_REM: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+    ):
+        """Mask-free GPU Top-K + Anchor page index builder emitting strictly sorted `sel_p` & `sel_cnt`."""
+        bg = tl.program_id(0)
+        r = tl.program_id(1)
+
+        qt_g = qt_start + r
+        t_first = tl.maximum(q_offset, qt_g * q_tile_size)
+        q_end_tok = q_offset + q_len - 1
+        t_last = tl.minimum(seq_len - 1, tl.minimum(q_end_tok, (qt_g + 1) * q_tile_size - 1))
+
+        offs = tl.arange(0, BLOCK_R)
+        out_base = (bg * num_tiles + r) * max_sel_p
+        cnt_idx = bg * num_tiles + r
+
+        if (t_last < 0) or (t_first > q_end_tok):
+            tl.store(sel_cnt_ptr + cnt_idx, 0)
+            if WRITE_N_REM:
+                nrem_base = (bg * num_tiles + r) * n_cmp
+                for c0 in range(0, n_cmp, BLOCK_R):
+                    c = c0 + offs
+                    tl.store(n_rem_ptr + nrem_base + c, 0, mask=c < n_cmp)
+            return
+
+        prefix_len = t_last + 1
+        if USE_RATIO:
+            scaled_16 = 16 * tl.floor((BUDGET_RATIO * prefix_len.to(tl.float32)) / 16.0).to(tl.int32)
+            b_eff = tl.maximum(16, scaled_16)
+            b_eff = tl.maximum(FRAC_MIN_BUDGET, b_eff)
+            b_eff = tl.minimum(FRAC_HARD_CAP, b_eff)
+            b_eff = tl.minimum(prefix_len, b_eff)
+            if BUDGET_CAP > 0:
+                b_eff = tl.minimum(b_eff, BUDGET_CAP)
+        elif BUDGET_CAP > 0:
+            b_eff = tl.minimum(prefix_len, BUDGET_CAP)
+        else:
+            b_eff = prefix_len
+
+        t_first_p = t_first // 16
+        t_last_p = tl.minimum(num_pages - 1, t_last // 16)
+        total_causal_p = t_last_p + 1
+        is_row_dense = 1 if (b_eff >= prefix_len) else 0
+
+        row_slc_dyn_p = total_causal_p
+        if is_row_dense == 0:
+            if b_eff >= 4096:
+                anc_tok = 512
+            elif b_eff >= 1024:
+                anc_tok = 256
+            elif b_eff >= 512:
+                anc_tok = 192
+            elif b_eff >= 256:
+                anc_tok = 128
+            elif b_eff >= 128:
+                anc_tok = 64
+            else:
+                anc_ps = tl.maximum(1, (b_eff // 16) // 2)
+                sp_s = 1 if (anc_ps >= 3) else 0
+                tp_s = tl.maximum(1, anc_ps - sp_s)
+                anc_tok = (sp_s + tp_s) * 16
+
+            if ENABLE_CMP:
+                avail = tl.maximum(0, b_eff - anc_tok)
+                if avail <= 0:
+                    cmp_cap = 0
+                elif b_eff <= 1024:
+                    raw_c = tl.minimum(64, tl.maximum(16, avail // 4)) if (avail >= 16) else avail
+                    cmp_cap = tl.minimum(raw_c, avail)
+                elif b_eff <= 2048:
+                    cmp_cap = tl.minimum(128, avail)
+                elif b_eff <= 4096:
+                    cmp_cap = tl.minimum(512, avail)
+                else:
+                    cmp_cap = tl.minimum(1024, avail)
+
+                base_blk64 = (prefix_len + BASE_CMP_BLK - 1) // BASE_CMP_BLK
+                cmp_max = tl.minimum(base_blk64, cmp_cap)
+                if cmp_max <= 0:
+                    cmp_total_blocks = 0
+                else:
+                    dm = 0
+                    for _ in tl.static_range(12):
+                        if ((BASE_CMP_BLK << dm) * cmp_max) < prefix_len:
+                            dm += 1
+                    row_cmp_blk = BASE_CMP_BLK << dm
+                    cmp_total_blocks = (prefix_len + row_cmp_blk - 1) // row_cmp_blk
+                row_slc_dyn_p = tl.maximum(0, b_eff - anc_tok - cmp_total_blocks) // 16
+            else:
+                row_slc_dyn_p = tl.maximum(0, b_eff - anc_tok) // 16
+
+        t_tail_start = tl.minimum(t_first_p, tl.maximum(0, t_last_p + 1 - seq_tail_p))
+        avail_cand = tl.maximum(0, t_tail_start - seq_sink_p)
+        k_take = tl.minimum(avail_cand, row_slc_dyn_p)
+
+        if (is_row_dense == 1) or (k_take >= avail_cand):
+            total_cnt = tl.minimum(total_causal_p, max_sel_p)
+            for p0 in range(0, total_cnt, BLOCK_R):
+                p = p0 + offs
+                tl.store(sel_p_ptr + out_base + p, p, mask=p < total_cnt)
+            tl.store(sel_cnt_ptr + cnt_idx, total_cnt)
+        else:
+            # 1. Sink anchors [0 .. seq_sink_p):
+            for s0 in range(0, seq_sink_p, BLOCK_R):
+                p = s0 + offs
+                tl.store(sel_p_ptr + out_base + p, p, mask=(p < seq_sink_p) & (p < max_sel_p))
+
+            # 2. Exact 4-pass 32-bit IEEE-754 Radix Top-K over [seq_sink_p .. t_tail_start), emitted sorted!
+            if k_take > 0:
+                cand_start = seq_sink_p
+                cand_end = t_tail_start
+                sc_base = bg * ss_bg + r * ss_r
+                bins = tl.arange(0, 256)
+                rem_k = k_take
+                prefix = tl.zeros((), dtype=tl.uint32)
+
+                for pass_i in tl.static_range(0, 4):
+                    shift = 24 - pass_i * 8
+                    hist = tl.zeros((256,), dtype=tl.int32)
+                    for start in range(cand_start, cand_end, BLOCK_R):
+                        p = start + offs
+                        m = p < cand_end
+                        val = tl.load(scores_ptr + sc_base + p * ss_p, mask=m, other=float("-inf"))
+                        bits = val.to(tl.uint32, bitcast=True)
+                        ord_u = bits ^ tl.where(
+                            (bits & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000
+                        )
+                        if pass_i == 0:
+                            match = m
+                        elif pass_i == 1:
+                            match = m & ((ord_u & 0xFF000000) == prefix)
+                        elif pass_i == 2:
+                            match = m & ((ord_u & 0xFFFF0000) == prefix)
+                        else:
+                            match = m & ((ord_u & 0xFFFFFF00) == prefix)
+                        b_idx = tl.where(match, ((ord_u >> shift) & 0xFF).to(tl.int32), 0)
+                        h_blk = tl.histogram(b_idx, 256)
+                        n_excl = BLOCK_R - tl.sum(match.to(tl.int32), axis=0)
+                        hist += tl.where(bins == 0, h_blk - n_excl, h_blk)
+
+                    tot_h = tl.sum(hist, axis=0)
+                    ps_h = tl.cumsum(hist, axis=0)
+                    ge_h = (tot_h - ps_h) + hist
+                    cbin = tl.max(tl.where(ge_h >= rem_k, bins, 0), axis=0)
+                    above_h = tl.sum(tl.where(bins > cbin, hist, 0), axis=0)
+                    rem_k = rem_k - above_h
+                    prefix = prefix | (cbin.to(tl.uint32) << shift)
+
+                thresh32 = prefix
+                eq_rem = rem_k
+                emitted = 0
+                for start in range(cand_start, cand_end, BLOCK_R):
+                    p = start + offs
+                    m = p < cand_end
+                    val = tl.load(scores_ptr + sc_base + p * ss_p, mask=m, other=float("-inf"))
+                    bits = val.to(tl.uint32, bitcast=True)
+                    ord_u = bits ^ tl.where(
+                        (bits & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000
+                    )
+                    is_gt = m & (ord_u > thresh32)
+                    is_eq = m & (ord_u == thresh32)
+                    eq_cs = tl.cumsum(is_eq.to(tl.int32), axis=0)
+                    take_eq = is_eq & (eq_cs <= eq_rem)
+                    take = is_gt | take_eq
+                    t_i = take.to(tl.int32)
+                    t_cs = tl.cumsum(t_i, axis=0)
+                    pos = seq_sink_p + emitted + t_cs - 1
+                    valid_w = take & ((emitted + t_cs) <= k_take) & (pos < max_sel_p)
+                    tl.store(sel_p_ptr + out_base + pos, p, mask=valid_w)
+                    emitted += tl.sum(t_i, axis=0)
+                    eq_rem = tl.maximum(0, eq_rem - tl.sum(take_eq.to(tl.int32), axis=0))
+
+            # 3. Tail anchors [t_tail_start .. t_last_p]:
+            tail_cnt = t_last_p - t_tail_start + 1
+            tail_out_start = seq_sink_p + k_take
+            for t0 in range(0, tail_cnt, BLOCK_R):
+                idx = t0 + offs
+                out_pos = tail_out_start + idx
+                tl.store(
+                    sel_p_ptr + out_base + out_pos,
+                    t_tail_start + idx,
+                    mask=(idx < tail_cnt) & (out_pos < max_sel_p),
+                )
+            total_cnt = tl.minimum(tail_out_start + tail_cnt, max_sel_p)
+            tl.store(sel_cnt_ptr + cnt_idx, total_cnt)
+
+        # Optional direct `n_rem_tile` builder for `[Experimental]` BG ON (zero dense mask needed!):
+        if WRITE_N_REM:
+            cmp_blk = BASE_CMP_BLK << seq_dyadic_m
+            pages_per_cmp = cmp_blk >> 4
+            nrem_base = (bg * num_tiles + r) * n_cmp
+            for c0 in range(0, n_cmp, BLOCK_R):
+                c = c0 + offs
+                in_c = c < n_cmp
+                completed = ((c + 1) * cmp_blk) <= t_first
+                valid_c_tok = tl.minimum(cmp_blk, tl.maximum(0, seq_len - c * cmp_blk))
+                tl.store(
+                    n_rem_ptr + nrem_base + c,
+                    tl.where(in_c & completed, valid_c_tok, 0),
+                    mask=in_c,
+                )
+            tl.debug_barrier()
+
+            cur_cnt = tl.load(sel_cnt_ptr + cnt_idx).to(tl.int32)
+            for i0 in range(0, cur_cnt, BLOCK_R):
+                idx = i0 + offs
+                in_i = idx < cur_cnt
+                p_sel = tl.load(sel_p_ptr + out_base + idx, mask=in_i, other=0).to(tl.int32)
+                c_sel = p_sel // pages_per_cmp
+                m_sub = in_i & (c_sel < n_cmp) & (((c_sel + 1) * cmp_blk) <= t_first)
+                p_tok = tl.minimum(16, tl.maximum(0, seq_len - p_sel * 16))
+                safe_c = tl.where(m_sub, c_sel, 0)
+                tl.atomic_add(n_rem_ptr + nrem_base + safe_c, -p_tok, mask=m_sub)
+
+    @triton.jit
     def _triton_compact_p16_mask_kernel(
         mask_ptr,
         sm_g,
@@ -791,6 +1088,213 @@ def _run_triton_score_prefill_tiles_p16(
     )
 
 
+@torch.no_grad()
+def run_triton_build_prefill_sorted_sel_pages(
+    tile_page_scores: torch.Tensor,
+    *,
+    seq_len: int,
+    q_offset: int,
+    q_len: int,
+    q_tile_size: int,
+    qt_start: int,
+    config: "HNSARv3Config",
+    budget_cap: int | None = None,
+    budget_ratio: float | None = None,
+    enable_cmp: bool | None = None,
+    compute_n_rem: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Direct mask-free GPU Top-K + Anchor builder returning `(sel_p, sel_cnt, n_rem_tile | None)`."""
+    assert triton is not None and tile_page_scores.is_cuda
+    bsz, h_kv, num_tiles, num_pages = tile_page_scores.shape
+    device = tile_page_scores.device
+    b_cap = config.budget_cap if (budget_cap is None and budget_ratio is None) else budget_cap
+    b_rat = config.budget_ratio if budget_ratio is None else budget_ratio
+    cmp_on = config.enable_cmp if enable_cmp is None else bool(enable_cmp)
+
+    seq_plan = compute_hnsar_v3_budget_plan(
+        seq_len=seq_len,
+        budget_cap=b_cap,
+        budget_ratio=b_rat,
+        enable_cmp=cmp_on,
+        fractional_min_budget=config.fractional_min_budget,
+        fractional_hard_cap=config.fractional_hard_cap,
+    )
+    if seq_plan.is_dense_passthrough:
+        max_sel_p = max(1, num_pages)
+    else:
+        max_sel_p = max(
+            1,
+            min(
+                num_pages,
+                max(seq_plan.total_slc_pages16, (seq_plan.effective_budget + 15) // 16)
+                + ((int(q_tile_size) + 15) // 16)
+                + 2,
+            ),
+        )
+
+    sel_p = torch.empty((bsz, h_kv, num_tiles, max_sel_p), dtype=torch.int32, device=device)
+    sel_cnt = torch.empty((bsz, h_kv, num_tiles), dtype=torch.int32, device=device)
+
+    write_n_rem = bool(compute_n_rem and cmp_on and (not seq_plan.is_dense_passthrough) and seq_plan.cmp_total_blocks > 0)
+    if write_n_rem:
+        cmp_blk = int(config.base_cmp_block_size) * (1 << int(seq_plan.dyadic_level_m))
+        n_cmp = (int(seq_len) + cmp_blk - 1) // cmp_blk
+        n_rem_out = torch.empty((bsz, h_kv, num_tiles, n_cmp), dtype=torch.int32, device=device)
+    else:
+        n_cmp = 0
+        n_rem_out = None
+    n_rem_arg = n_rem_out if n_rem_out is not None else sel_cnt
+
+    sc_3d = tile_page_scores.view(bsz * h_kv, num_tiles, num_pages)
+    block_r = 1024 if num_pages <= 4096 else 2048
+
+    _triton_build_prefill_sorted_sel_pages_kernel[(bsz * h_kv, num_tiles)](
+        sc_3d,
+        sc_3d.stride(0),
+        sc_3d.stride(1),
+        sc_3d.stride(2),
+        sel_p,
+        sel_cnt,
+        n_rem_arg,
+        int(seq_len),
+        int(q_offset),
+        int(q_len),
+        int(q_tile_size),
+        int(qt_start),
+        num_tiles,
+        num_pages,
+        max_sel_p,
+        int(seq_plan.sink_pages16),
+        max(1, int(seq_plan.tail_pages16)),
+        int(seq_plan.dyadic_level_m),
+        n_cmp,
+        BUDGET_CAP=int(b_cap) if b_cap is not None else 0,
+        USE_RATIO=(b_rat is not None),
+        BUDGET_RATIO=float(b_rat) if b_rat is not None else 0.0,
+        FRAC_MIN_BUDGET=int(config.fractional_min_budget),
+        FRAC_HARD_CAP=int(config.fractional_hard_cap),
+        ENABLE_CMP=bool(cmp_on),
+        BASE_CMP_BLK=int(config.base_cmp_block_size),
+        WRITE_N_REM=write_n_rem,
+        BLOCK_R=block_r,
+        num_warps=8 if block_r >= 2048 else 4,
+    )
+    return sel_p, sel_cnt, n_rem_out
+
+
+def _run_triton_p16_block_sparse_prefill_from_sel_pages(
+    q_tilde_bhsd: torch.Tensor,
+    k_tilde_bhsd: torch.Tensor,
+    v_bhsd: torch.Tensor,
+    sel_p_bgrm: torch.Tensor,
+    sel_cnt_bgr: torch.Tensor,
+    *,
+    q_tile_size: int,
+    qt_start: int,
+    q_offset: int,
+    sm_scale: float,
+    req_blocks: torch.Tensor | None = None,
+    seq_len: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch exact BF16 TensorCore Triton `P=16` block-sparse Flash-Prefill directly from `(sel_p, sel_cnt)`."""
+    assert triton is not None
+    bsz, h_q, q_len, dim = q_tilde_bhsd.shape
+    is_paged = req_blocks is not None
+    h_kv = int(k_tilde_bhsd.shape[1])
+    k_len = (
+        int(seq_len)
+        if (is_paged and seq_len is not None)
+        else int(k_tilde_bhsd.shape[2])
+    )
+    num_tiles = int(sel_p_bgrm.shape[2])
+    max_sel_p = int(sel_p_bgrm.shape[3])
+    device = q_tilde_bhsd.device
+
+    q_bf16 = (
+        q_tilde_bhsd
+        if (q_tilde_bhsd.dtype == torch.bfloat16 and q_tilde_bhsd.stride(-1) == 1)
+        else q_tilde_bhsd.to(torch.bfloat16).contiguous()
+    )
+    k_bf16 = (
+        k_tilde_bhsd
+        if (k_tilde_bhsd.dtype == torch.bfloat16 and k_tilde_bhsd.stride(-1) == 1)
+        else k_tilde_bhsd.to(torch.bfloat16).contiguous()
+    )
+    v_bf16 = (
+        v_bhsd
+        if (v_bhsd.dtype == torch.bfloat16 and v_bhsd.stride(-1) == 1)
+        else v_bhsd.to(torch.bfloat16).contiguous()
+    )
+    u_out = torch.empty((bsz, h_q, q_len, dim), dtype=torch.bfloat16, device=device)
+    lse_out = torch.empty((bsz, h_q, q_len), dtype=torch.float32, device=device)
+
+    tokens_per_cta = 8 if int(q_tile_size) >= 8 else 4
+    n_sub = max(1, (int(q_tile_size) + tokens_per_cta - 1) // tokens_per_cta)
+    sm_scale_log2 = float(sm_scale) * _LOG2E
+    bt_arg = (
+        req_blocks.contiguous()
+        if req_blocks is not None
+        else torch.empty((1,), dtype=torch.int32, device=device)
+    )
+
+    for b in range(bsz):
+        qb = q_bf16[b]
+        ub = u_out[b]
+        lb = lse_out[b]
+        if is_paged:
+            kb = k_bf16
+            vb = v_bf16
+            sk_b, sk_g, sk_t, sk_d = kb.stride(0), kb.stride(1), kb.stride(2), kb.stride(3)
+            sv_b, sv_g, sv_t, sv_d = vb.stride(0), vb.stride(1), vb.stride(2), vb.stride(3)
+        else:
+            kb = k_bf16[b]
+            vb = v_bf16[b]
+            sk_b, sk_g, sk_t, sk_d = 0, kb.stride(0), kb.stride(1), kb.stride(2)
+            sv_b, sv_g, sv_t, sv_d = 0, vb.stride(0), vb.stride(1), vb.stride(2)
+
+        _triton_p16_block_sparse_prefill_kernel[(h_kv, num_tiles, n_sub)](
+            qb,
+            qb.stride(0),
+            qb.stride(1),
+            qb.stride(2),
+            kb,
+            sk_b,
+            sk_g,
+            sk_t,
+            sk_d,
+            vb,
+            sv_b,
+            sv_g,
+            sv_t,
+            sv_d,
+            bt_arg,
+            sel_p_bgrm[b],
+            sel_cnt_bgr[b],
+            ub,
+            ub.stride(0),
+            ub.stride(1),
+            ub.stride(2),
+            lb,
+            lb.stride(0),
+            lb.stride(1),
+            q_len,
+            k_len,
+            int(q_offset),
+            int(qt_start),
+            int(q_tile_size),
+            num_tiles,
+            max_sel_p,
+            TOKENS_PER_CTA=tokens_per_cta,
+            SM_SCALE_LOG2=sm_scale_log2,
+            LN2=_LN2,
+            IS_PAGED=is_paged,
+            num_warps=8 if tokens_per_cta == 8 else 4,
+            num_stages=2,
+        )
+
+    return u_out.to(q_tilde_bhsd.dtype), lse_out
+
+
 def _run_triton_p16_block_sparse_prefill(
     q_tilde_bhsd: torch.Tensor,
     k_tilde_bhsd: torch.Tensor,
@@ -855,7 +1359,7 @@ def _run_triton_p16_block_sparse_prefill(
         if max_sel_pages is not None and int(max_sel_pages) > 0:
             max_sel_p = max(1, min(num_pages, int(max_sel_pages)))
         else:
-            max_sel_p = max(1, int(mask_b.sum(dim=-1).max().item()))
+            max_sel_p = max(1, num_pages)
         sel_p = torch.empty((h_kv, num_tiles, max_sel_p), dtype=torch.int32, device=device)
         sel_cnt = torch.empty((h_kv, num_tiles), dtype=torch.int32, device=device)
         _triton_compact_p16_mask_kernel[(h_kv, num_tiles)](
@@ -1141,8 +1645,8 @@ class HNSARv3Config:
     use_head_proj: bool = True  # optional GGUF `blk.{bid}.indexer.proj` per-head scalar weight
     indexer_q_token_chunk: int = 512  # streaming chunk for exact single-token scoring
 
-    # Adaptive low-budget `cmp` branch & first-class ablation toggle:
-    enable_cmp: bool = True
+    # [Experimental] Adaptive low-budget Background Summary (`cmp`) branch (default OFF):
+    enable_cmp: bool = False
     include_cmp_modules: bool = True  # keep cmp modules instantiated for same-ckpt on/off ablation
     base_cmp_block_size: int = 64
     fusion_mode: FusionMode = "online_lse"
@@ -1154,9 +1658,9 @@ class HNSARv3Config:
     fractional_min_budget: int = 2048
     fractional_hard_cap: int = 16384
 
-    # KV & summary/indexer cache precision:
+    # KV & summary/indexer cache precision (default INT4 GGML Q4_0, 72 B/vec):
     kv_mode: KVCacheMode = "bfloat16"
-    summary_kv_mode: SummaryKVMode = "bfloat16"
+    summary_kv_mode: SummaryKVMode = "q4_0"
     default_max_seq_len: int = 163840
 
     # Execution & training dtype:
@@ -1301,7 +1805,7 @@ def compute_hnsar_v3_budget_plan(
     budget_cap: int | None = 8192,
     budget_ratio: float | None = None,
     *,
-    enable_cmp: bool = True,
+    enable_cmp: bool = False,
     fractional_min_budget: int = 2048,
     fractional_hard_cap: int = 16384,
 ) -> HNSARv3BudgetPlan:
@@ -1510,9 +2014,56 @@ class DecoupledNoPEPageIndexer(nn.Module):
             )
         else:
             self.head_proj = None
+        self._fused_qhk_weight_bf16: torch.Tensor | None = None
+        self._fused_qhk_sig: tuple[Any, ...] | None = None
+        self.register_load_state_dict_post_hook(
+            lambda module, _inc: module.invalidate_fused_weights()
+        )
         self.reset_parameters()
 
+    def invalidate_fused_weights(self) -> None:
+        """Invalidate lazy concatenated `[W_q; W_head; W_k]` BF16 weight cache."""
+        self._fused_qhk_weight_bf16 = None
+        self._fused_qhk_sig = None
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        self.invalidate_fused_weights()
+        return super()._apply(fn, recurse=recurse)
+
+    def _get_fused_qhk_weight_bf16(self) -> torch.Tensor:
+        """Return cached contiguous `[W_q; W_head; W_k]` weight (`[772, 6656]` BF16 on serving models)."""
+        wq = self.attn_q_proj.weight
+        wk = self.attn_k_proj.weight
+        wh = self.head_proj.weight if self.head_proj is not None else None
+        target_dtype = (
+            wq.dtype
+            if wq.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            else torch.bfloat16
+        )
+        sig = (
+            wq.device,
+            target_dtype,
+            wq.data_ptr(),
+            wq._version,
+            wk.data_ptr(),
+            wk._version,
+            wh.data_ptr() if wh is not None else 0,
+            wh._version if wh is not None else 0,
+        )
+        cached = self._fused_qhk_weight_bf16
+        if cached is not None and self._fused_qhk_sig == sig and cached.device == wq.device:
+            return cached
+        parts = [wq.detach().to(target_dtype)]
+        if wh is not None:
+            parts.append(wh.detach().to(target_dtype))
+        parts.append(wk.detach().to(target_dtype))
+        fused = torch.cat(parts, dim=0).contiguous()
+        self._fused_qhk_weight_bf16 = fused
+        self._fused_qhk_sig = sig
+        return fused
+
     def reset_parameters(self) -> None:
+        self.invalidate_fused_weights()
         std = self.hidden_size**-0.5
         nn.init.normal_(self.attn_q_proj.weight, mean=0.0, std=std)
         nn.init.normal_(self.attn_k_proj.weight, mean=0.0, std=std)
@@ -1521,6 +2072,125 @@ class DecoupledNoPEPageIndexer(nn.Module):
         if self.head_proj is not None:
             # Zero-init so w_{t,r}^{(g)} = softplus(0 + inv_softplus(1)) == 1.0 identically at init!
             nn.init.zeros_(self.head_proj.weight)
+
+    @torch.no_grad()
+    def project_qkh_fused_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        q_out_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Single-GEMM `[W_q; W_head; W_k]` + fused Triton `q_norm + softplus` in token-major layout.
+
+        Returns:
+            ``(q_idx_tok [N, H_k, H_r, d_idx], k_raw_tok [N, H_k, d_idx], hw_tok [N, H_k, H_r] | None)``
+            with zero `.permute().contiguous()` copies!
+        """
+        h_2d = hidden_states.reshape(-1, self.hidden_size)
+        n_tok = int(h_2d.shape[0])
+        q_dim = self.num_q_heads * self.head_dim
+        h_dim = self.num_q_heads if self.head_proj is not None else 0
+        k_dim = self.num_kv_heads * self.head_dim
+        device = h_2d.device
+
+        if n_tok == 0:
+            q_empty = torch.empty(
+                (0, self.num_kv_heads, self.num_q_heads_per_kv, self.head_dim),
+                dtype=q_out_dtype,
+                device=device,
+            )
+            k_empty = torch.empty(
+                (0, self.num_kv_heads, self.head_dim), dtype=torch.bfloat16, device=device
+            )
+            hw_empty = (
+                torch.empty(
+                    (0, self.num_kv_heads, self.num_q_heads_per_kv),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                if self.head_proj is not None
+                else None
+            )
+            return q_empty, k_empty, hw_empty
+
+        w_qhk = self._get_fused_qhk_weight_bf16()
+        h_in = h_2d if h_2d.dtype == w_qhk.dtype else h_2d.to(w_qhk.dtype)
+        qhk = F.linear(h_in, w_qhk)  # [N, q_dim + h_dim + k_dim] (1 single GEMM/GEMV!)
+        k_raw_tok = qhk[:, q_dim + h_dim : q_dim + h_dim + k_dim].view(
+            n_tok, self.num_kv_heads, self.head_dim
+        )
+
+        if triton is not None and device.type == "cuda" and self.head_dim == 128:
+            q_out = torch.empty(
+                (n_tok, self.num_kv_heads, self.num_q_heads_per_kv, 128),
+                dtype=q_out_dtype,
+                device=device,
+            )
+            has_hp = self.head_proj is not None
+            hw_out = (
+                torch.empty(
+                    (n_tok, self.num_kv_heads, self.num_q_heads_per_kv),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                if has_hp
+                else None
+            )
+            hw_arg = hw_out if hw_out is not None else q_out.view(-1)[:1]
+            qw_c = self.q_norm.weight if self.q_norm.weight.stride(0) == 1 else self.q_norm.weight.contiguous()
+            hq_pad = max(1, 1 << (self.num_q_heads - 1).bit_length())
+            _triton_fused_qnorm_softplus_kernel[(n_tok,)](
+                qhk,
+                qhk.stride(0),
+                qw_c,
+                q_out,
+                0,
+                128,
+                self.num_q_heads * 128,
+                hw_arg,
+                0,
+                1,
+                self.num_q_heads if has_hp else 0,
+                n_tok,
+                n_tok,
+                H_Q=self.num_q_heads,
+                H_Q_PAD=hq_pad,
+                HAS_HEAD_PROJ=has_hp,
+                NORM_EPS=float(self.q_norm.eps),
+                INV_SOFTPLUS_1=float(_INV_SOFTPLUS_1),
+                num_warps=2,
+            )
+            return q_out, k_raw_tok, hw_out
+
+        q_raw = qhk[:, :q_dim].view(
+            n_tok, self.num_kv_heads, self.num_q_heads_per_kv, self.head_dim
+        )
+        q_normed = self.q_norm(q_raw.float()).to(q_out_dtype).contiguous()
+        if self.head_proj is not None:
+            raw_w = qhk[:, q_dim : q_dim + h_dim].float()
+            hw_out = F.softplus(raw_w + _INV_SOFTPLUS_1).view(
+                n_tok, self.num_kv_heads, self.num_q_heads_per_kv
+            ).contiguous()
+        else:
+            hw_out = None
+        return q_normed, k_raw_tok, hw_out
+
+    @torch.no_grad()
+    def project_raw_keys_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project only `k_idx_raw` `[N, H_k, d_idx]` (skips `q_idx`, `q_norm`, and `head_w`!)."""
+        h_2d = hidden_states.reshape(-1, self.hidden_size)
+        n_tok = int(h_2d.shape[0])
+        if n_tok == 0:
+            return torch.empty(
+                (0, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=h_2d.device,
+            )
+        q_dim = self.num_q_heads * self.head_dim
+        h_dim = self.num_q_heads if self.head_proj is not None else 0
+        w_k = self._get_fused_qhk_weight_bf16()[q_dim + h_dim :]
+        h_in = h_2d if h_2d.dtype == w_k.dtype else h_2d.to(w_k.dtype)
+        return F.linear(h_in, w_k).view(n_tok, self.num_kv_heads, self.head_dim)
 
     def project_queries(
         self,
@@ -1542,6 +2212,61 @@ class DecoupledNoPEPageIndexer(nn.Module):
             raise ValueError(
                 f"Expected hidden_states trailing dim {self.hidden_size}, got {d_in}"
             )
+        if (
+            not torch.is_grad_enabled()
+            and triton is not None
+            and h.is_cuda
+            and self.head_dim == 128
+            and t_len > 0
+        ):
+            q_dim = self.num_q_heads * 128
+            has_hp = self.head_proj is not None
+            h_dim = self.num_q_heads if has_hp else 0
+            w_qh = self._get_fused_qhk_weight_bf16()[: q_dim + h_dim]
+            h_2d = h.reshape(bsz * t_len, d_in)
+            h_in = h_2d if h_2d.dtype == w_qh.dtype else h_2d.to(w_qh.dtype)
+            qh = F.linear(h_in, w_qh)
+            q_out = torch.empty(
+                (bsz, self.num_kv_heads, self.num_q_heads_per_kv, t_len, 128),
+                dtype=torch.float32,
+                device=h.device,
+            )
+            hw_out = (
+                torch.empty(
+                    (bsz, self.num_kv_heads, self.num_q_heads_per_kv, t_len),
+                    dtype=torch.float32,
+                    device=h.device,
+                )
+                if has_hp
+                else None
+            )
+            hw_arg = hw_out if hw_out is not None else q_out.view(-1)[:1]
+            qw_c = self.q_norm.weight if self.q_norm.weight.stride(0) == 1 else self.q_norm.weight.contiguous()
+            hq_pad = max(1, 1 << (self.num_q_heads - 1).bit_length())
+            n_total = bsz * t_len
+            _triton_fused_qnorm_softplus_kernel[(n_total,)](
+                qh,
+                qh.stride(0),
+                qw_c,
+                q_out,
+                self.num_q_heads * t_len * 128,
+                t_len * 128,
+                128,
+                hw_arg,
+                (self.num_q_heads * t_len) if has_hp else 0,
+                t_len if has_hp else 0,
+                1 if has_hp else 0,
+                n_total,
+                t_len,
+                H_Q=self.num_q_heads,
+                H_Q_PAD=hq_pad,
+                HAS_HEAD_PROJ=has_hp,
+                NORM_EPS=float(self.q_norm.eps),
+                INV_SOFTPLUS_1=float(_INV_SOFTPLUS_1),
+                num_warps=2,
+            )
+            return q_out, hw_out
+
         w_q = self.attn_q_proj.weight
         h_cast = h.to(dtype=w_q.dtype)
         q_raw = F.linear(h_cast, w_q).view(
@@ -1961,8 +2686,8 @@ class HNSARv3KVSession:
         batch_size: int = 1,
         max_seq_len: int = 131072,
         kv_mode: str = "bfloat16",
-        summary_kv_mode: SummaryKVMode = "bfloat16",
-        enable_cmp: bool = True,
+        summary_kv_mode: SummaryKVMode = "q4_0",
+        enable_cmp: bool = False,
         store_kv: bool = True,
         num_qo_heads: int = 32,
         num_kv_heads: int = 2,
@@ -2281,44 +3006,66 @@ class HNSARv3KVSession:
                 self._v_pages_ref[:, :, p_ids, s_ids, :] = v_bhsd.to(torch.bfloat16)
 
         # 2. Incremental 4-token sub-block indexer key append (Pure NoPE linear mean + k_norm -> Quantized!):
-        k_raw = core.indexer.project_raw_keys(hidden_states_btd).float()  # [B, H_k, seq_add, d_idx]
-        sb = self.subblock_size
-        cur = 0
-        if self.tail_sub4_len > 0:
-            take = min(sb - self.tail_sub4_len, seq_add)
-            self.tail_idx_k_raw[:, :, self.tail_sub4_len : self.tail_sub4_len + take, :] = k_raw[
-                :, :, :take, :
-            ]
-            self.tail_sub4_len += take
-            cur += take
-            if self.tail_sub4_len == sb:
-                k_bar = core.indexer.k_norm(self.tail_idx_k_raw.mean(dim=2, keepdim=True))
-                u_idx = self.num_committed_sub4
-                self.idx_k_sub4_cache.write_index(
-                    (slice(None), slice(None), slice(u_idx, u_idx + 1)), k_bar
+        if (
+            triton is not None
+            and self.device.type == "cuda"
+            and self.subblock_size == 4
+            and self.num_kv_heads == 2
+            and self.indexer_head_dim == 128
+        ):
+            from ..serving.triton_nope_decode import append_contiguous_subblock4_triton
+
+            h_in = hidden_states_btd.unsqueeze(0) if hidden_states_btd.ndim == 2 else hidden_states_btd
+            k_raw_tok = core.indexer.project_raw_keys_tokens(h_in)  # [B*seq_add, 2, 128] BF16
+            k_raw_bgsd = k_raw_tok.view(self.batch_size, seq_add, 2, 128).transpose(1, 2)
+            self.num_committed_sub4, self.tail_sub4_len = append_contiguous_subblock4_triton(
+                k_raw_bgsd=k_raw_bgsd,
+                tail_idx_k_raw=self.tail_idx_k_raw,
+                k_norm_weight=core.indexer.k_norm.weight,
+                idx_k_sub4_cache=self.idx_k_sub4_cache,
+                num_committed_sub4=self.num_committed_sub4,
+                tail_sub4_len=self.tail_sub4_len,
+                norm_eps=float(core.indexer.k_norm.eps),
+            )
+        else:
+            k_raw = core.indexer.project_raw_keys(hidden_states_btd).float()  # [B, H_k, seq_add, d_idx]
+            sb = self.subblock_size
+            cur = 0
+            if self.tail_sub4_len > 0:
+                take = min(sb - self.tail_sub4_len, seq_add)
+                self.tail_idx_k_raw[:, :, self.tail_sub4_len : self.tail_sub4_len + take, :] = k_raw[
+                    :, :, :take, :
+                ]
+                self.tail_sub4_len += take
+                cur += take
+                if self.tail_sub4_len == sb:
+                    k_bar = core.indexer.k_norm(self.tail_idx_k_raw.mean(dim=2, keepdim=True))
+                    u_idx = self.num_committed_sub4
+                    self.idx_k_sub4_cache.write_index(
+                        (slice(None), slice(None), slice(u_idx, u_idx + 1)), k_bar
+                    )
+                    self.num_committed_sub4 += 1
+                    self.tail_sub4_len = 0
+
+            rem_add = seq_add - cur
+            n_full_sub = rem_add // sb
+            if n_full_sub > 0:
+                end_full = cur + n_full_sub * sb
+                k_bar_full = core.indexer.pool_subblocks4_from_raw_keys(
+                    k_raw[:, :, cur:end_full, :], summary_kv_mode=None
                 )
-                self.num_committed_sub4 += 1
-                self.tail_sub4_len = 0
+                u0 = self.num_committed_sub4
+                u1 = u0 + n_full_sub
+                self.idx_k_sub4_cache.write_index(
+                    (slice(None), slice(None), slice(u0, u1)), k_bar_full
+                )
+                self.num_committed_sub4 = u1
+                cur = end_full
 
-        rem_add = seq_add - cur
-        n_full_sub = rem_add // sb
-        if n_full_sub > 0:
-            end_full = cur + n_full_sub * sb
-            k_bar_full = core.indexer.pool_subblocks4_from_raw_keys(
-                k_raw[:, :, cur:end_full, :], summary_kv_mode=None
-            )
-            u0 = self.num_committed_sub4
-            u1 = u0 + n_full_sub
-            self.idx_k_sub4_cache.write_index(
-                (slice(None), slice(None), slice(u0, u1)), k_bar_full
-            )
-            self.num_committed_sub4 = u1
-            cur = end_full
-
-        if cur < seq_add:
-            left = seq_add - cur
-            self.tail_idx_k_raw[:, :, :left, :] = k_raw[:, :, cur:seq_add, :]
-            self.tail_sub4_len = left
+            if cur < seq_add:
+                left = seq_add - cur
+                self.tail_idx_k_raw[:, :, :left, :] = k_raw[:, :, cur:seq_add, :]
+                self.tail_sub4_len = left
 
         # 3. Optional quantized `cmp_64` coarse summary append (skipped completely when enable_cmp=False!):
         if (
@@ -2449,7 +3196,7 @@ class HNSARv3KVSession:
             device=self.device,
         )
         if self.tail_cmp64_len > 0:
-            counts[-1] = self.tail_cmp64_len
+            counts[-1:].fill_(int(self.tail_cmp64_len))
         kc = torch.cat(kc_parts, dim=2) if len(kc_parts) > 1 else kc_parts[0]
         vc = torch.cat(vc_parts, dim=2) if len(vc_parts) > 1 else vc_parts[0]
         return kc, vc, counts
@@ -2929,58 +3676,108 @@ class HNSARv3Core(nn.Module):
                 q_tile_size=tile_sz,
                 q_token_chunk=self.config.indexer_q_token_chunk,
             )
-        tile_page_mask = build_prefill_tile_page16_mask(
-            tile_page_scores=tile_page_scores,
-            seq_len=k_len,
-            q_offset=q_off,
-            q_len=q_len,
-            q_tile_size=tile_sz,
-            qt_start=qt_start,
-            config=self.config,
-            budget_cap=b_cap,
-            budget_ratio=b_rat,
-            enable_cmp=cmp_on,
+        use_mask_free_triton_prefill = (
+            not torch.is_grad_enabled()
+            and not plan.is_dense_passthrough
+            and active_backend in ("triton", "auto")
+            and triton is not None
+            and device.type == "cuda"
+            and self.config.head_dim == 128
+            and self.config.gqa_group_size == 16
         )
-
-        # 3. Execute causal tile-coalesced P=16 block-sparse `slc` attention:
-        # Early tiles inside a chunk have smaller seq_len (and thus smaller `cmp` reservation or
-        # dense passthrough up to `effective_budget`), so bound `max_sel_pages` by `effective_budget`!
-        max_sel_bound = (
-            None
-            if plan.is_dense_passthrough
-            else min(
-                int(tile_page_mask.shape[-1]),
-                max(plan.total_slc_pages16, (plan.effective_budget + 15) // 16)
-                + ((tile_sz + 15) // 16)
-                + 2,
+        if use_mask_free_triton_prefill:
+            need_n_rem = bool(cmp_on and plan.cmp_total_blocks > 0)
+            sel_p, sel_cnt, n_rem_direct = run_triton_build_prefill_sorted_sel_pages(
+                tile_page_scores=tile_page_scores,
+                seq_len=k_len,
+                q_offset=q_off,
+                q_len=q_len,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                config=self.config,
+                budget_cap=b_cap,
+                budget_ratio=b_rat,
+                enable_cmp=cmp_on,
+                compute_n_rem=need_n_rem,
             )
-        )
-        u_slc, lse_slc = self._execute_prefill_slc_p16(
-            q_tilde_bhsd=q_tilde_bhsd,
-            k_tilde_bhsd=k_tilde_bhsd,
-            v_bhsd=v_bhsd,
-            tile_page_mask_2kv=tile_page_mask,
-            q_tile_size=tile_sz,
-            qt_start=qt_start,
-            q_offset=q_off,
-            backend=active_backend,
-            max_sel_pages=max_sel_bound,
-        )
+            u_slc, lse_slc = _run_triton_p16_block_sparse_prefill_from_sel_pages(
+                q_tilde_bhsd=q_tilde_bhsd,
+                k_tilde_bhsd=k_tilde_bhsd,
+                v_bhsd=v_bhsd,
+                sel_p_bgrm=sel_p,
+                sel_cnt_bgr=sel_cnt,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                q_offset=q_off,
+                sm_scale=self.config.sm_scale,
+            )
+            num_tiles_f = int(tile_page_scores.shape[2])
+            num_pages = int(tile_page_scores.shape[-1])
+            qt_last = qt_start + num_tiles_f - 1
+            t_first_last = max(q_off, qt_last * tile_sz)
+            t_last_p = (k_len - 1) // 16
+            tail_p_eff = max(1, plan.tail_pages16)
+            t_tail_start_last = min(t_first_last // 16, max(0, t_last_p + 1 - tail_p_eff))
+            sink_p_eff = min(num_pages, plan.sink_pages16)
+            anc_p_last = sink_p_eff + max(0, num_pages - max(sink_p_eff, t_tail_start_last))
+            avail_cand_last = max(0, t_tail_start_last - sink_p_eff)
+            k_take_last = min(avail_cand_last, plan.slc_dyn_pages16)
+            sel_pages_last = anc_p_last + k_take_last
+            slc_act_est = min(k_len, max(0, sel_pages_last * 16 - (num_pages * 16 - k_len)))
+            slc_tok_last = torch.full((bsz, h_kv), slc_act_est, dtype=torch.int32, device=device)
+            tile_page_mask = torch.empty((0,), dtype=torch.bool, device=device)
+        else:
+            n_rem_direct = None
+            tile_page_mask = build_prefill_tile_page16_mask(
+                tile_page_scores=tile_page_scores,
+                seq_len=k_len,
+                q_offset=q_off,
+                q_len=q_len,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                config=self.config,
+                budget_cap=b_cap,
+                budget_ratio=b_rat,
+                enable_cmp=cmp_on,
+            )
 
-        num_pages = int(tile_page_mask.shape[-1])
-        p_valid_tok = torch.clamp(
-            k_len - torch.arange(num_pages, device=device, dtype=torch.int32) * 16,
-            min=0,
-            max=16,
-        )
-        slc_tok_last = (
-            tile_page_mask[:, :, -1, :].to(torch.int32) * p_valid_tok.view(1, 1, -1)
-        ).sum(dim=-1)
+            # 3. Execute causal tile-coalesced P=16 block-sparse `slc` attention:
+            max_sel_bound = (
+                None
+                if plan.is_dense_passthrough
+                else min(
+                    int(tile_page_mask.shape[-1]),
+                    max(plan.total_slc_pages16, (plan.effective_budget + 15) // 16)
+                    + ((tile_sz + 15) // 16)
+                    + 2,
+                )
+            )
+            u_slc, lse_slc = self._execute_prefill_slc_p16(
+                q_tilde_bhsd=q_tilde_bhsd,
+                k_tilde_bhsd=k_tilde_bhsd,
+                v_bhsd=v_bhsd,
+                tile_page_mask_2kv=tile_page_mask,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                q_offset=q_off,
+                backend=active_backend,
+                max_sel_pages=max_sel_bound,
+            )
+
+            num_pages = int(tile_page_mask.shape[-1])
+            p_valid_tok = torch.clamp(
+                k_len - torch.arange(num_pages, device=device, dtype=torch.int32) * 16,
+                min=0,
+                max=16,
+            )
+            slc_tok_last = (
+                tile_page_mask[:, :, -1, :].to(torch.int32) * p_valid_tok.view(1, 1, -1)
+            ).sum(dim=-1)
 
         # 4. Branch Fusion: Pure `slc` when `enable_cmp=False` OR dense passthrough!
         if (not cmp_on) or plan.is_dense_passthrough or plan.cmp_total_blocks <= 0:
             n_rem_zero = torch.zeros(
-                (bsz, h_kv, int(tile_page_mask.shape[2]), 0),
+                (bsz, h_kv, int(tile_page_scores.shape[2]), 0),
                 dtype=torch.int32,
                 device=device,
             )
@@ -3023,16 +3820,19 @@ class HNSARv3Core(nn.Module):
             dyadic_level_m=plan.dyadic_level_m,
             valid_counts64=valid_counts64,
         )
-        n_rem_tile = self._compute_prefill_n_rem_from_tile_p16_mask(
-            tile_page_mask_2kv=tile_page_mask,
-            seq_len=k_len,
-            q_tile_size=tile_sz,
-            qt_start=qt_start,
-            q_offset=q_off,
-            q_len=q_len,
-            dyadic_level_m=plan.dyadic_level_m,
-            base_cmp_block_size=self.config.base_cmp_block_size,
-        )
+        if n_rem_direct is not None:
+            n_rem_tile = n_rem_direct
+        else:
+            n_rem_tile = self._compute_prefill_n_rem_from_tile_p16_mask(
+                tile_page_mask_2kv=tile_page_mask,
+                seq_len=k_len,
+                q_tile_size=tile_sz,
+                qt_start=qt_start,
+                q_offset=q_off,
+                q_len=q_len,
+                dyadic_level_m=plan.dyadic_level_m,
+                base_cmp_block_size=self.config.base_cmp_block_size,
+            )
         slc_cap_prefill = float(max(1, plan.anchor_tokens + plan.slc_dyn_tokens))
         use_triton_cmp = (
             active_backend in ("triton", "auto")
@@ -3930,19 +4730,25 @@ def load_hnsar_v3_checkpoint(
         k.endswith(".indexer.head_proj.weight") for k in raw_tensors
     )
 
+    idx_h_dim = int(meta.get("indexer_head_dim", 128))
+    default_sm = (
+        "q4_0"
+        if (idx_h_dim % 32 == 0 and int(meta.get("head_dim", 128)) % 32 == 0)
+        else normalize_summary_kv_mode(meta.get("summary_kv_mode", "nvfp4"))
+    )
     cfg_kwargs: dict[str, Any] = {
         "hidden_size": int(meta.get("hidden_size", 6656)),
         "num_qo_heads": int(meta.get("num_qo_heads", 32)),
         "num_kv_heads": int(meta.get("num_kv_heads", 2)),
         "head_dim": int(meta.get("head_dim", 128)),
         "num_indexer_q_heads_per_kv": int(meta.get("num_indexer_q_heads_per_kv", 4)),
-        "indexer_head_dim": int(meta.get("indexer_head_dim", 128)),
+        "indexer_head_dim": idx_h_dim,
         "q_tile_size": int(meta.get("q_tile_size", 16)),
         "use_head_proj": use_head_proj,
-        "enable_cmp": (meta.get("enable_cmp", "1" if has_cmp else "0") == "1") and has_cmp,
+        "enable_cmp": False,
         "include_cmp_modules": has_cmp,
         "fusion_mode": str(meta.get("fusion_mode", "online_lse")),
-        "summary_kv_mode": normalize_summary_kv_mode(meta.get("summary_kv_mode", "bfloat16")),
+        "summary_kv_mode": default_sm,
         "param_dtype": param_dtype,
     }
     if config_overrides is not None:
@@ -4000,6 +4806,7 @@ def load_hnsar_v3_checkpoint(
                     fk = f"layers.{l_idx}.self_attn.fusion.{pname}"
                     if fk in raw_tensors:
                         p.copy_(raw_tensors[fk].to(device=dev, dtype=param_dtype))
+            core.indexer.invalidate_fused_weights()
 
     payload = {
         "metadata": meta,

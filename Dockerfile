@@ -17,14 +17,14 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
 # NoPE-Indexer serving controls (13 Global NoPE layers: 3, 7, 11, ..., 51; 100% frozen backbone):
 # - MUSE_SPARSE_MODE               : nope_indexer (default — auto-loads weights/nope_indexer_fp8.safetensors)
 # - MUSE_SPARSE_BUDGET             : 4096 (default) | 1024 (extreme) | 2048 | 8192 | 16384 | top_2pct | top_1pct
-# - MUSE_SPARSE_BACKGROUND_SUMMARY : 1 (default — adaptive Online-LSE Background Summary ON) | 0 (OFF)
-# - MUSE_SPARSE_INDEX_CACHE        : fp4 (default — 4-bit FP4, 72 B/vec) | int4 | fp8 | bf16
+# - MUSE_SPARSE_BACKGROUND_SUMMARY : 0 (default — OFF; 100% budget to exact 16-token pages) | 1 ([Experimental] ON)
+# - MUSE_SPARSE_INDEX_CACHE        : int4 (default — 4-bit INT4 Q4_0, 72 B/vec) | fp4 | fp8 | bf16
 ENV MUSE_SPARSE_HOME=/opt/muse-sparse \
     MUSE_SPARSE_ENABLE=1 \
     MUSE_SPARSE_MODE=nope_indexer \
     MUSE_SPARSE_BUDGET=4096 \
-    MUSE_SPARSE_BACKGROUND_SUMMARY=1 \
-    MUSE_SPARSE_INDEX_CACHE=fp4 \
+    MUSE_SPARSE_BACKGROUND_SUMMARY=0 \
+    MUSE_SPARSE_INDEX_CACHE=int4 \
     MUSE_SPARSE_Q_TILE_SIZE=16 \
     MUSE_SPARSE_INDEXER_WEIGHTS_PATH= \
     MODEL_CONTAINER_PATH=/models/Muse-Glimmer-1.5-30B-NVFP4 \
