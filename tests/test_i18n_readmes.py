@@ -76,6 +76,11 @@ FORBIDDEN_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cmp=ON", re.compile(r"cmp=ON", re.IGNORECASE)),
     ("cmp=OFF", re.compile(r"cmp=OFF", re.IGNORECASE)),
     ("Unit-Scale NVFP4", re.compile(r"Unit-Scale\s+NVFP4", re.IGNORECASE)),
+    ("Background Summary v1/v2", re.compile(r"Background\s+Summary\s+v[12]\b", re.IGNORECASE)),
+    ("ZH/JA BG Summary v1/v2", re.compile(r"背景(?:摘要|要約)\s*v[12]\b", re.IGNORECASE)),
+    ("BG v1/v2", re.compile(r"\bBG\s+v[12]\b", re.IGNORECASE)),
+    ("upgraded in v2", re.compile(r"upgraded\s+in\s+v2\b", re.IGNORECASE)),
+    ("v1 prose jargon", re.compile(r"(?<![/\w.-])v1(?![/\w.-])", re.IGNORECASE)),
 )
 
 # Hex-encoded workstation / personal / forbidden external tokens (zero raw literals in test source):
@@ -277,8 +282,8 @@ _GITHUB_DISALLOWED_MATH_MACROS: tuple[str, ...] = (
 _GITHUB_DISALLOWED_MATH_MACRO_RX = re.compile(
     r"(?:" + "|".join(re.escape(m) for m in _GITHUB_DISALLOWED_MATH_MACROS) + r")(?![A-Za-z])"
 )
-_INLINE_FORBIDDEN_ESCAPES: tuple[str, ...] = (r"\_", r"\{", r"\}", r"\,", r"\;", r"\!")
-_DISPLAY_FORBIDDEN_ESCAPES: tuple[str, ...] = (r"\_", r"\{", r"\}")
+_INLINE_FORBIDDEN_ESCAPES: tuple[str, ...] = (r"\\", r"\|", r"\_", r"\{", r"\}", r"\,", r"\;", r"\!")
+_DISPLAY_FORBIDDEN_ESCAPES: tuple[str, ...] = (r"\\", r"\|", r"\_", r"\{", r"\}")
 _ALLOWED_BEFORE_INLINE_MATH: frozenset[str] = frozenset({" ", "\t", "(", "["})
 _ALLOWED_AFTER_INLINE_MATH: frozenset[str] = frozenset(
     {" ", "\t", ".", ",", ";", ":", ")", "]", "）", "，", "。", "、", "：", "；"}
@@ -707,6 +712,25 @@ class TestMultilingualReadmes(unittest.TestCase):
             18,
             f"Expected >= 18 Vaswani module labels in {REQUIRED_BACKGROUND_SUMMARY_SVG}, got {len(svg_text_labels)}",
         )
+        for required_svg_label in (
+            "Block-Sparse Attention",
+            "Page IDs",
+            "Selected K, V",
+            "Complement Mask",
+            "Q",
+            "K, V",
+        ):
+            self.assertIn(
+                required_svg_label,
+                svg_text_labels,
+                f"{REQUIRED_BACKGROUND_SUMMARY_SVG} missing required label {required_svg_label!r}; got {svg_text_labels}",
+            )
+        self.assertNotIn(
+            "Exact Page Attention",
+            svg_text_labels,
+            f"{REQUIRED_BACKGROUND_SUMMARY_SVG} must rename 'Exact Page Attention' to 'Block-Sparse Attention'",
+        )
+        self.assertNotIn("Exact Page Attention", svg_text)
 
         banned_highlights_headings = {
             "## Highlights",
@@ -1015,6 +1039,18 @@ class TestMultilingualReadmes(unittest.TestCase):
                 "disallowed-dfrac-display",
                 "$$\ns = \\dfrac{a}{b}\n$$\n",
             ),
+            (
+                "display-double-backslash-rowbreak",
+                "$$\n\\begin{cases} a \\\\ b \\end{cases}\n$$\n",
+            ),
+            (
+                "display-escaped-pipe-norm",
+                "$$\n\\left\\| x \\right\\|_2\n$$\n",
+            ),
+            (
+                "inline-escaped-pipe-norm",
+                "Norm $\\| x \\|$ here.",
+            ),
             ("backtick-in-math", "Bad $`code`$ span."),
             ("cjk-no-space-inline", "超块$b$内"),
         )
@@ -1035,8 +1071,16 @@ class TestMultilingualReadmes(unittest.TestCase):
         # Positive self-checks on valid GitHub-safe inline + column-0 multi-line display math:
         self.assertEqual(
             _find_github_gfm_katex_math_violations(
-                "$$\n\\tilde{q}_{t,h} = 3.87 \\mathrm{QKNorm}(W_Q^{(h)} h_t)\n$$\n",
-                "<pos-mathrm-qknorm>",
+                "$$\n"
+                "\\begin{aligned}\n"
+                "e_K &= \\left\\lVert \\tilde{k}_{j,g} \\right\\rVert_2^2 \\cr\n"
+                "s &= \\begin{cases}\n"
+                "a, & n > 0 \\cr\n"
+                "-\\infty, & n = 0\n"
+                "\\end{cases}\n"
+                "\\end{aligned}\n"
+                "$$\n",
+                "<pos-aligned-cr-lvert-cases>",
             ),
             [],
         )

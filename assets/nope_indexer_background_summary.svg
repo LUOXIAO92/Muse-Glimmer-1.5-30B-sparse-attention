@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 860" width="900" height="860" role="img" aria-labelledby="bg-sum-title bg-sum-desc">
   <title id="bg-sum-title">Global NoPE Layer Block Architecture with Switchable Background Summary</title>
-  <desc id="bg-sum-desc">Formula-free bottom-to-top block-flow schematic of the 13 Global NoPE layers showing Routing, Exact KV, Switchable Background Summary, Gate Bypass, Online-LSE Merge, and Residual connections.</desc>
+  <desc id="bg-sum-desc">Formula-free bottom-to-top block-flow schematic of the 13 Global NoPE layers showing NoPE-Indexer Routing into BF16 KV Cache, Block-Sparse Attention, Switchable Background Summary, Gate Bypass, Online-LSE Merge, and Residual connections.</desc>
   <defs>
     <marker id="arr-dark" viewBox="0 0 10 10" refX="7.0" refY="5.0" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
       <path d="M 0.5 1.0 L 9.5 5.0 L 0.5 9.0 z" fill="#1E293B"/>
@@ -12,148 +12,156 @@
   <rect x="0" y="0" width="900" height="860" rx="12" fill="#FFFFFF"/>
   <rect x="1" y="1" width="898" height="858" rx="11.5" fill="none" stroke="#CBD5E1" stroke-width="1.4"/>
   <!-- Outer 13x Global NoPE Layer Frame -->
-  <rect x="94.5" y="71" width="784" height="712" rx="20" fill="#0F172A" fill-opacity="0.05"/>
-  <rect x="92" y="68" width="784" height="712" rx="20" fill="#F3F4F6" stroke="#1E293B" stroke-width="2.3"/>
+  <rect x="94.5" y="71" width="784" height="716" rx="20" fill="#0F172A" fill-opacity="0.05"/>
+  <rect x="92" y="68" width="784" height="716" rx="20" fill="#F3F4F6" stroke="#1E293B" stroke-width="2.3"/>
   <text x="46" y="418" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="23" font-weight="bold" fill="#0F172A" text-anchor="middle">13×</text>
   <text x="46" y="441" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.2" font-weight="bold" fill="#334155" text-anchor="middle">Global NoPE</text>
   <text x="46" y="457" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.2" font-weight="bold" fill="#334155" text-anchor="middle">Layers</text>
   <!-- Switchable Background Summary Sub-Container -->
-  <rect x="506" y="374" width="210" height="238" rx="12" fill="#FAF5FF" stroke="#6D28D9" stroke-width="1.8" stroke-dasharray="6,4"/>
-  <text x="635" y="394" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.3" font-weight="bold" fill="#5B21B6" text-anchor="middle">Experimental BG Summary</text>
-  <text x="635" y="409" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.2" font-weight="bold" fill="#6D28D9" text-anchor="middle">(Default OFF)</text>
+  <rect x="520" y="354" width="202" height="272" rx="12" fill="#FAF5FF" stroke="#6D28D9" stroke-width="1.8" stroke-dasharray="6,4"/>
+  <text x="644" y="373" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.2" font-weight="bold" fill="#5B21B6" text-anchor="middle">Experimental BG Summary</text>
+  <text x="644" y="387" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.1" font-weight="bold" fill="#6D28D9" text-anchor="middle">(Default OFF)</text>
   <!-- Bottom-to-Top Orthogonal Rounded-Corner Dataflow Arrows -->
-  <path d="M 498 804 L 498 750.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <circle cx="498" cy="764" r="3.5" fill="#1E293B"/>
-  <path d="M 498 764 L 128 764 Q 116 764 116 752 L 116 110 Q 116 98 128 98 L 480.4 98" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <line x1="498" y1="710" x2="498" y2="686" stroke="#1E293B" stroke-width="2.0" stroke-linecap="round"/>
-  <circle cx="498" cy="686" r="3.3" fill="#1E293B"/>
-  <circle cx="394" cy="686" r="3.3" fill="#1E293B"/>
-  <path d="M 498 686 L 223 686 Q 214 686 214 677 L 214 662.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 394 686 L 394 662.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 498 686 L 790 686 Q 799 686 799 677 L 799 662.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 214 622 L 214 562.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 214 522 L 214 462.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 288 441 L 313.4 441" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 214 422 L 214 401 Q 214 394 221 394 L 429.5 394 A 6.5 6.5 0 0 1 442.5 394 L 475 394 Q 482 394 482 401 L 482 425 Q 482 432 489 432 L 521.4 432" fill="none" stroke="#6D28D9" stroke-width="1.9" stroke-dasharray="5.5,3.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-purple)"/>
-  <path d="M 394 622 L 394 598.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 328 558 L 328 462.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 408 558 L 408 534.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 408 494 L 408 462.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 472 577 L 521.4 577" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <circle cx="493" cy="577" r="3.2" fill="#1E293B"/>
-  <path d="M 493 577 L 493 455 Q 493 448 500 448 L 521.4 448" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 608 558 L 608 530.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 608 490 L 608 462.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 436 422 L 436 346.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 560 422 L 560 346.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 799 622 L 799 534.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 799 494 L 799 279 Q 799 268 788 268 L 515.6 268" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 498 306 L 498 285.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 498 253 L 498 232.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 498 194 L 498 173.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 498 135 L 498 115.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
-  <path d="M 498 83 L 498 54.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 498 806 L 498 754.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <circle cx="498" cy="768" r="3.5" fill="#1E293B"/>
+  <path d="M 498 768 L 126 768 Q 114 768 114 756 L 114 108 Q 114 96 126 96 L 480.4 96" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <line x1="498" y1="714" x2="498" y2="692" stroke="#1E293B" stroke-width="2.0" stroke-linecap="round"/>
+  <circle cx="498" cy="692" r="3.3" fill="#1E293B"/>
+  <circle cx="400" cy="692" r="3.3" fill="#1E293B"/>
+  <path d="M 498 692 L 209.83 692 Q 202 692 202 684.17 L 202 674.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 400 692 L 400 674.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 498 692 L 794.17 692 Q 802 692 802 684.17 L 802 674.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 202 634 L 202 604.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 202 564 L 202 534.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 274 513 L 331.4 513" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 202 494 L 202 381 Q 202 374 209 374 L 429.5 374 A 6.5 6.5 0 0 1 442.5 374 L 491 374 Q 498 374 498 381 L 498 402 Q 498 409 505 409 L 533.4 409" fill="none" stroke="#6D28D9" stroke-width="1.9" stroke-dasharray="5.5,3.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-purple)"/>
+  <path d="M 400 634 L 400 612.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 396 572 L 396 534.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 396 494 L 396 438.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 468 572 L 468 438.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <circle cx="468" cy="476" r="3.2" fill="#1E293B"/>
+  <path d="M 468 476 L 495 476 Q 502 476 502 469 L 502 433 Q 502 426 509 426 L 533.4 426" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 480 591 L 533.4 591" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 620 572 L 620 525.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 620 485 L 620 438.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 436 398 L 436 338.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 562 398 L 562 338.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 802 634 L 802 534.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 802 494 L 802 271 Q 802 260 791 260 L 515.6 260" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 498 298 L 498 277.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 498 245 L 498 228.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 498 190 L 498 171.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 498 133 L 498 113.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <path d="M 498 81 L 498 54.6" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-dark)"/>
+  <!-- Signal Wire Labels -->
+  <text x="302" y="505" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.2" font-weight="bold" fill="#0F172A" text-anchor="middle">Page IDs</text>
+  <text x="316" y="366" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.2" font-weight="bold" fill="#6D28D9" text-anchor="middle">Complement Mask</text>
+  <text x="388" y="469" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.3" font-weight="bold" fill="#0F172A" text-anchor="end">Selected K, V</text>
+  <text x="388" y="556" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.3" font-weight="bold" fill="#0F172A" text-anchor="end">K, V</text>
+  <text x="500" y="583" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.2" font-weight="bold" fill="#0F172A" text-anchor="middle">K, V</text>
+  <text x="461" y="460" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.5" font-weight="bold" fill="#0F172A" text-anchor="end">Q</text>
+  <text x="492" y="491" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="9.5" font-weight="bold" fill="#0F172A" text-anchor="middle">Q</text>
   <!-- Bottom Entry & Input Normalization -->
   <g id="box-hidden-states">
-    <rect x="414.8" y="806.2" width="170" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="413" y="804" width="170" height="38" rx="8" fill="#E2E8F0" stroke="#1E293B" stroke-width="2"/>
-    <text x="498" y="826.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Hidden States</text>
+    <rect x="414.8" y="808.2" width="170" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="413" y="806" width="170" height="38" rx="8" fill="#E2E8F0" stroke="#1E293B" stroke-width="2"/>
+    <text x="498" y="828.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Hidden States</text>
   </g>
   <g id="box-input-norm">
-    <rect x="409.8" y="712.2" width="180" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="408" y="710" width="180" height="38" rx="8" fill="#FEF9C3" stroke="#1E293B" stroke-width="2"/>
-    <text x="498" y="732.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Input RMSNorm</text>
+    <rect x="409.8" y="716.2" width="180" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="408" y="714" width="180" height="38" rx="8" fill="#FEF9C3" stroke="#1E293B" stroke-width="2"/>
+    <text x="498" y="736.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Input RMSNorm</text>
   </g>
   <!-- Lane 1: Routing Lane (Sky Blue #BAE6FD) -->
   <g id="box-nope-indexer">
-    <rect x="141.8" y="624.2" width="148" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="140" y="622" width="148" height="38" rx="8" fill="#BAE6FD" stroke="#1E293B" stroke-width="2"/>
-    <text x="214" y="644.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">NoPE-Indexer</text>
+    <rect x="131.8" y="636.2" width="144" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="130" y="634" width="144" height="38" rx="8" fill="#BAE6FD" stroke="#1E293B" stroke-width="2"/>
+    <text x="202" y="656.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">NoPE-Indexer</text>
   </g>
   <g id="box-index-cache">
-    <rect x="141.8" y="524.2" width="148" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="140" y="522" width="148" height="38" rx="8" fill="#BAE6FD" stroke="#1E293B" stroke-width="2"/>
-    <text x="214" y="544.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">INT4 Index Cache</text>
+    <rect x="131.8" y="566.2" width="144" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="130" y="564" width="144" height="38" rx="8" fill="#BAE6FD" stroke="#1E293B" stroke-width="2"/>
+    <text x="202" y="586.85" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11" font-weight="bold" fill="#0F172A" text-anchor="middle">INT4 Index Cache</text>
   </g>
   <g id="box-topk-select">
-    <rect x="141.8" y="424.2" width="148" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="140" y="422" width="148" height="38" rx="8" fill="#BAE6FD" stroke="#1E293B" stroke-width="2"/>
-    <text x="214" y="444.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Top-K Page Select</text>
+    <rect x="131.8" y="496.2" width="144" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="130" y="494" width="144" height="38" rx="8" fill="#BAE6FD" stroke="#1E293B" stroke-width="2"/>
+    <text x="202" y="516.85" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11" font-weight="bold" fill="#0F172A" text-anchor="middle">Top-K Page Select</text>
   </g>
-  <!-- Lane 2: Exact KV Lane (Soft Peach #FED7AA) -->
+  <!-- Lane 2: Block-Sparse KV Lane (Soft Peach #FED7AA) -->
   <g id="box-qkv-linear">
-    <rect x="317.8" y="624.2" width="156" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="316" y="622" width="156" height="38" rx="8" fill="#FED7AA" stroke="#1E293B" stroke-width="2"/>
-    <text x="394" y="644.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Q / K / V Linear</text>
+    <rect x="321.8" y="636.2" width="160" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="320" y="634" width="160" height="38" rx="8" fill="#FED7AA" stroke="#1E293B" stroke-width="2"/>
+    <text x="400" y="656.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Q / K / V Linear</text>
   </g>
   <g id="box-qk-norm">
-    <rect x="317.8" y="560.2" width="156" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="316" y="558" width="156" height="38" rx="8" fill="#FED7AA" stroke="#1E293B" stroke-width="2"/>
-    <text x="394" y="580.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">QK Norm</text>
+    <rect x="321.8" y="574.2" width="160" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="320" y="572" width="160" height="38" rx="8" fill="#FED7AA" stroke="#1E293B" stroke-width="2"/>
+    <text x="400" y="594.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">QK Norm</text>
   </g>
   <g id="box-bf16-kv-cache">
-    <rect x="345.8" y="496.2" width="128" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="344" y="494" width="128" height="38" rx="8" fill="#FED7AA" stroke="#1E293B" stroke-width="2"/>
-    <text x="408" y="516.815" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.9" font-weight="bold" fill="#0F172A" text-anchor="middle">BF16 KV Cache</text>
+    <rect x="335.8" y="496.2" width="120" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="334" y="494" width="120" height="38" rx="8" fill="#FED7AA" stroke="#1E293B" stroke-width="2"/>
+    <text x="394" y="516.78" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.8" font-weight="bold" fill="#0F172A" text-anchor="middle">BF16 KV Cache</text>
   </g>
-  <g id="box-exact-attn">
-    <rect x="317.8" y="424.2" width="156" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="316" y="422" width="156" height="38" rx="8" fill="#FED7AA" stroke="#1E293B" stroke-width="2"/>
-    <text x="394" y="444.78" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.8" font-weight="bold" fill="#0F172A" text-anchor="middle">Exact Page Attention</text>
+  <g id="box-block-sparse-attn">
+    <rect x="317.8" y="400.2" width="172" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="316" y="398" width="172" height="38" rx="8" fill="#FED7AA" stroke="#1E293B" stroke-width="2"/>
+    <text x="402" y="420.745" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.7" font-weight="bold" fill="#0F172A" text-anchor="middle">Block-Sparse Attention</text>
   </g>
   <!-- Lane 3: Switchable Background Summary Blocks (Soft Lavender #DDD6FE) -->
   <g id="box-salience-pool">
-    <rect x="525.8" y="560.2" width="168" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="524" y="558" width="168" height="38" rx="8" fill="#DDD6FE" stroke="#1E293B" stroke-width="2"/>
-    <text x="608" y="580.71" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.6" font-weight="bold" fill="#0F172A" text-anchor="middle">64-Token Mean Pool</text>
+    <rect x="537.8" y="574.2" width="168" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="536" y="572" width="168" height="38" rx="8" fill="#DDD6FE" stroke="#1E293B" stroke-width="2"/>
+    <text x="620" y="594.71" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.6" font-weight="bold" fill="#0F172A" text-anchor="middle">64-Token Mean Pool</text>
   </g>
   <g id="box-dyadic-pyramid">
-    <rect x="525.8" y="492.2" width="168" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="524" y="490" width="168" height="38" rx="8" fill="#DDD6FE" stroke="#1E293B" stroke-width="2"/>
-    <text x="608" y="512.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Dyadic Pyramid</text>
+    <rect x="537.8" y="487.2" width="168" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="536" y="485" width="168" height="38" rx="8" fill="#DDD6FE" stroke="#1E293B" stroke-width="2"/>
+    <text x="620" y="507.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Dyadic Pyramid</text>
   </g>
   <g id="box-bg-attn">
-    <rect x="525.8" y="424.2" width="168" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="524" y="422" width="168" height="38" rx="8" fill="#DDD6FE" stroke="#1E293B" stroke-width="2"/>
-    <text x="608" y="444.78" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.8" font-weight="bold" fill="#0F172A" text-anchor="middle">Background Attention</text>
+    <rect x="537.8" y="400.2" width="168" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="536" y="398" width="168" height="38" rx="8" fill="#DDD6FE" stroke="#1E293B" stroke-width="2"/>
+    <text x="620" y="420.78" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="10.8" font-weight="bold" fill="#0F172A" text-anchor="middle">Background Attention</text>
   </g>
   <!-- Lane 4: Gate Bypass Lane (Soft Pink #FADADD) -->
   <g id="box-gate-linear">
-    <rect x="739.8" y="624.2" width="122" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="738" y="622" width="122" height="38" rx="8" fill="#FADADD" stroke="#1E293B" stroke-width="2"/>
-    <text x="799" y="644.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Gate Linear</text>
+    <rect x="743.8" y="636.2" width="120" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="742" y="634" width="120" height="38" rx="8" fill="#FADADD" stroke="#1E293B" stroke-width="2"/>
+    <text x="802" y="656.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Gate Linear</text>
   </g>
   <g id="box-sigmoid">
-    <rect x="739.8" y="496.2" width="122" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="738" y="494" width="122" height="38" rx="8" fill="#FADADD" stroke="#1E293B" stroke-width="2"/>
-    <text x="799" y="516.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Sigmoid</text>
+    <rect x="743.8" y="496.2" width="120" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="742" y="494" width="120" height="38" rx="8" fill="#FADADD" stroke="#1E293B" stroke-width="2"/>
+    <text x="802" y="516.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Sigmoid</text>
   </g>
   <!-- Upper Convergence Stack & Top Output -->
   <g id="box-online-lse">
-    <rect x="401.8" y="308.2" width="196" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="400" y="306" width="196" height="38" rx="8" fill="#BBF7D0" stroke="#1E293B" stroke-width="2"/>
-    <text x="498" y="328.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Online-LSE Merge</text>
+    <rect x="401.8" y="300.2" width="196" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="400" y="298" width="196" height="38" rx="8" fill="#BBF7D0" stroke="#1E293B" stroke-width="2"/>
+    <text x="498" y="320.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Online-LSE Merge</text>
   </g>
   <g id="op-gate-mul">
-    <circle cx="499.4" cy="269.8" r="15" fill="#0F172A" fill-opacity="0.07"/>
-    <circle cx="498" cy="268" r="15" fill="#FFFFFF" stroke="#1E293B" stroke-width="2"/>
-    <circle cx="498" cy="268" r="3.6" fill="#1E293B"/>
+    <circle cx="499.4" cy="261.8" r="15" fill="#0F172A" fill-opacity="0.07"/>
+    <circle cx="498" cy="260" r="15" fill="#FFFFFF" stroke="#1E293B" stroke-width="2"/>
+    <circle cx="498" cy="260" r="3.6" fill="#1E293B"/>
   </g>
   <g id="box-output-linear">
-    <rect x="414.8" y="196.2" width="170" height="36" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="413" y="194" width="170" height="36" rx="8" fill="#E2E8F0" stroke="#1E293B" stroke-width="2"/>
-    <text x="498" y="215.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Output Linear</text>
+    <rect x="414.8" y="192.2" width="170" height="36" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="413" y="190" width="170" height="36" rx="8" fill="#E2E8F0" stroke="#1E293B" stroke-width="2"/>
+    <text x="498" y="211.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Output Linear</text>
   </g>
   <g id="box-post-norm">
-    <rect x="406.8" y="137.2" width="186" height="36" rx="8" fill="#0F172A" fill-opacity="0.07"/>
-    <rect x="405" y="135" width="186" height="36" rx="8" fill="#FEF9C3" stroke="#1E293B" stroke-width="2"/>
-    <text x="498" y="156.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Post-Attn RMSNorm</text>
+    <rect x="406.8" y="135.2" width="186" height="36" rx="8" fill="#0F172A" fill-opacity="0.07"/>
+    <rect x="405" y="133" width="186" height="36" rx="8" fill="#FEF9C3" stroke="#1E293B" stroke-width="2"/>
+    <text x="498" y="154.99" font-family="'DejaVu Sans', 'Segoe UI', Arial, sans-serif" font-size="11.4" font-weight="bold" fill="#0F172A" text-anchor="middle">Post-Attn RMSNorm</text>
   </g>
   <g id="op-residual-add">
-    <circle cx="499.4" cy="99.8" r="15" fill="#0F172A" fill-opacity="0.07"/>
-    <circle cx="498" cy="98" r="15" fill="#FFFFFF" stroke="#1E293B" stroke-width="2"/>
-    <line x1="490.8" y1="98" x2="505.2" y2="98" stroke="#1E293B" stroke-width="2.1" stroke-linecap="round"/>
-    <line x1="498" y1="90.8" x2="498" y2="105.2" stroke="#1E293B" stroke-width="2.1" stroke-linecap="round"/>
+    <circle cx="499.4" cy="97.8" r="15" fill="#0F172A" fill-opacity="0.07"/>
+    <circle cx="498" cy="96" r="15" fill="#FFFFFF" stroke="#1E293B" stroke-width="2"/>
+    <line x1="490.8" y1="96" x2="505.2" y2="96" stroke="#1E293B" stroke-width="2.1" stroke-linecap="round"/>
+    <line x1="498" y1="88.8" x2="498" y2="103.2" stroke="#1E293B" stroke-width="2.1" stroke-linecap="round"/>
   </g>
   <g id="box-layer-output">
     <rect x="414.8" y="16.2" width="170" height="38" rx="8" fill="#0F172A" fill-opacity="0.07"/>

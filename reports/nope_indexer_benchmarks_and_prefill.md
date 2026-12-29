@@ -11,7 +11,7 @@
 - [`assets/nope_indexer_e2e_speed_and_breakdown.png`](../assets/nope_indexer_e2e_speed_and_breakdown.png) (4-panel all-linear-Y End-to-End `1k–256k` `TTFT`, `Prefilling tok/s`, `CUDAGraph Decode TPS` across `NVFP4` & `GGUF Q4_K_M`, and `39-SWA / 13-Global / 52-MLP` breakdown with `±1σ` SE error bars)
 - [`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](../assets/nope_indexer_e2e_speed_linear_x_comparison.png) (Companion all-linear X & Y `0→256k` / `0→128k` proportional token-axis view showing `≥64k` spans `75%` of the context window and `O(N)` rays vs `O(N²)` parabolas)
 - [`assets/nope_indexer_quantized_hero.png`](../assets/nope_indexer_quantized_hero.png) (All-linear Panel A `1k–256k` `NVFP4 vLLM` & `GGUF Q4_K_M CUDAGraph` speed + horizontal accuracy parity, `RULER`, `32k` KL, and `1k` `Background Summary ON/OFF`)
-- [`assets/nope_indexer_background_summary.svg`](../assets/nope_indexer_background_summary.svg) (Formula-free Vaswani-style vector block-flow schematic of the 13 Global NoPE layers with Routing, Exact KV, Switchable Background Summary, Gate Bypass, and Pre-Gate `Online-LSE` partition merge)
+- [`assets/nope_indexer_background_summary.svg`](../assets/nope_indexer_background_summary.svg) (Formula-free Vaswani-style vector block-flow schematic of the 13 Global NoPE layers showing `Top-K Page Select --(Page IDs)--> BF16 KV Cache --(Selected K, V)--> Block-Sparse Attention`, switchable `[Experimental] Background Summary`, Gate Bypass, and Pre-Gate `Online-LSE` partition merge)
 
 ---
 
@@ -21,10 +21,10 @@ To isolate genuine backbone quantization and attention-routing effects from cach
 
 - **Identical `NoPE-Indexer` Checkpoint (`0` Retraining Steps)**: Both `NVFP4` (`vLLM` & PyTorch/Triton) and `GGUF Q4_K_M` load the exact same **`68.38 MiB`** per-row `FP8`-packed checkpoint (`nope_indexer_fp8.safetensors`, SHA-256 `e7792effd0041e990de420de96ba2e60d091ab90416db7ce114ea9731a001645`, hosted alongside the lossless `131.72 MiB` `nope_indexer_bf16.safetensors` master and `BF16`-derived `F16`/`Q8_0` companion GGUFs on [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer), with SHA-256 manifest tracked in [`weights/nope_indexer_manifest.json`](../weights/nope_indexer_manifest.json); `67,764,480` trainable parameters across the 13 Global NoPE layers `[3, 7, 11, ..., 51]`), unpacked to identical `FP32` compute precision at runtime with **zero retraining steps**.
 - **Identical Uncompressed `BF16` Main Attention KV Caches**: Both `NVFP4` and `GGUF Q4_K_M` keep the main attention KV cache uncompressed in `BF16` across all 13 Global NoPE layers (`1,664 MiB` at `128k`; `3,328 MiB` at `256k`) and enforce bounded sliding-window caching across all 39 Local `SWA-2048` layers (`<= 2,047` cached tokens, **`78.0 MiB` fixed** regardless of sequence length).
-- **Universal Default `INT4 (GGML Q4_0, 72 B/vec)` `4-Bit Index Cache` & Default `BG OFF`**: Across `vLLM 0.36.0`, Native C++/CUDA `llama.cpp`, and `GGUF Q4_K_M`, **`INT4`** (`GGML Q4_0`: `4` sub-groups of `32` int4 weights + `FP16` scale = `72 B/vec`, `3.56×` smaller than `256 B/vec` `BF16`, **`58.5 MiB` total at `128k`**, `117.0 MiB` at `256k`) is the universal production default (`MUSE_SPARSE_INDEX_CACHE=int4`, with `fp4`, `fp8`, and `bf16` remaining selectable), and `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) is the production default (`[Experimental]` Background Summary `v2` `+12.5%` is opt-in via `MUSE_SPARSE_BACKGROUND_SUMMARY=1`).
+- **Universal Default `INT4 (GGML Q4_0, 72 B/vec)` `4-Bit Index Cache` & Default `BG OFF`**: Across `vLLM 0.36.0`, Native C++/CUDA `llama.cpp`, and `GGUF Q4_K_M`, **`INT4`** (`GGML Q4_0`: `4` sub-groups of `32` int4 weights + `FP16` scale = `72 B/vec`, `3.56×` smaller than `256 B/vec` `BF16`, **`58.5 MiB` total at `128k`**, `117.0 MiB` at `256k`) is the universal production default (`MUSE_SPARSE_INDEX_CACHE=int4`, with `fp4`, `fp8`, and `bf16` remaining selectable), and `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) is the production default (`[Experimental] Background Summary` `+12.5%` is opt-in via `MUSE_SPARSE_BACKGROUND_SUMMARY=1`).
 - **100% Frozen `30.5B` Backbone + `1.8B ViT-G/14` Vision Encoder**: Zero base weights are modified and zero LoRA adapters are used. Multimodal features for `MMMU Pro` (`n = 60`) and `ScreenSpot-Pro` (`n = 48`) are extracted once from the official read-only `BF16` `1.8B ViT-G/14` encoder (verified bit-exact `max_abs_diff = 0.0` against live placeholder embedding splicing).
 - **Backbone & Serving Provenance (Strictly Sequential Zero-Contention Execution on `1×` `32.6 GiB` RTX 5090)**:
-  - **Production `vLLM 0.36.0` + `FULL CUDAGraph` (`NVFP4` + Default `INT4 Q4_0` + Fused Zero-Sync Triton)**: Live OpenAI-compatible multimodal server (`muse-glimmer-sparse-vllm:latest` built `FROM vllm/vllm-openai:latest`, `max_model_len = 266,240`, `gpu_memory_utilization = 0.92`, `language_model_only = false`, `enforce_eager = false`, `FULL_AND_PIECEWISE` CUDAGraph verified across all 5 configs including `[Experimental]` `BG v2 +12.5%`, `519k–611k` KV-cache token capacity). Fuses `(q_idx, k_idx, head_w)` into one `[N, 6656] × [6656, 772]` GEMM, skips `q_idx`/`head_w` projections entirely on `seq_len <= budget` dense passthrough chunks, and runs mask-free sorted Triton Top-K + `INT4` `Q4_0` tile-max scoring with zero host-device syncs. Cold prefill enforced via unique token-0 nonces per request (`0%` prefix-cache hit rate), `stream=True`, `ignore_eos=True`, `128` completion tokens.
+  - **Production `vLLM 0.36.0` + `FULL CUDAGraph` (`NVFP4` + Default `INT4 Q4_0` + Fused Zero-Sync Triton)**: Live OpenAI-compatible multimodal server (`muse-glimmer-sparse-vllm:latest` built `FROM vllm/vllm-openai:latest`, `max_model_len = 266,240`, `gpu_memory_utilization = 0.92`, `language_model_only = false`, `enforce_eager = false`, `FULL_AND_PIECEWISE` CUDAGraph verified across all 5 configs including `[Experimental]` `BG +12.5%`, `519k–611k` KV-cache token capacity). Fuses `(q_idx, k_idx, head_w)` into one `[N, 6656] × [6656, 772]` GEMM, skips `q_idx`/`head_w` projections entirely on `seq_len <= budget` dense passthrough chunks, and runs mask-free sorted Triton Top-K + `INT4` `Q4_0` tile-max scoring with zero host-device syncs. Cold prefill enforced via unique token-0 nonces per request (`0%` prefix-cache hit rate), `stream=True`, `ignore_eos=True`, `128` completion tokens.
   - **Native C++/CUDA `llama.cpp` (`Q4_K_M` + `INT4 Q4_0 __dp4a` + `nvcuda::wmma` TensorCores, `1k → 256k`)**: Compiled C++/CUDA `llama.cpp` binaries patched via [`llama_cpp/nope_indexer_llama_cpp.patch`](../llama_cpp/README.md) executing real `17.37 GiB` `Muse-Glimmer-1.5-30B-Q4_K_M-NoPE-Indexer.gguf` (`731` `Q4_K_M` backbone tensors + `65` `F16`/`F32` `NoPE-Indexer` tensors; `ngl = 999`, `flash_attn = on`, `swa_full = false`, peak `22.07 GiB` VRAM at `256k`, `128` greedy decode tokens per repeat).
   - **Static-KV 52-Layer `CUDAGraph` `GGUF Q4_K_M` Runner (`1k → 256k`) & Dual-Engine 3-Way Profiler**: In-repo bit-exact PyTorch+Triton `GGML` `Q4_K`/`Q6_K`/`Q4_0` engine ([`src/muse_sparse/runtime/q4_gguf_model.py`](../src/muse_sparse/runtime/q4_gguf_model.py)) pairing `1,237–1,586 GB/s` `Q4_K`/`Q6_K` GEMV kernels with a pre-allocated Static KV Cache (`78 MiB` ring `SWA-2048` + `3.25 GiB` Global `BF16` KV + `72 B/vec` `Q4_0` Index Cache; peak `21.27–21.70 GiB` VRAM at `256k`) and a single captured 52-layer `torch.cuda.CUDAGraph`.
 
@@ -36,7 +36,7 @@ Measured sequentially with zero GPU contention (`0 MiB` idle verified between co
 
 ### 2.1 Single-Stream (`c=1`) End-to-End `TTFT` & `Prefilling Throughput` (`1k → 256k`)
 
-| Horizon | Full Attn TTFT (`s ± 1σ`) | Full Attn Prefill (`tok/s ± 1σ`) | **`4k` Default (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full)** | **`4k` (`BG OFF`) Prefill (`tok/s ± 1σ`)** | `1k` Extreme (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) Prefill (`tok/s ± 1σ`) | `4k` (`[Exp] BG v2 +12.5%`) TTFT (`s ± 1σ`, vs Full) | `4k` (`BG v2`) Prefill (`tok/s ± 1σ`) | `1k` (`[Exp] BG v2 +12.5%`) TTFT (`s ± 1σ`, vs Full) |
+| Horizon | Full Attn TTFT (`s ± 1σ`) | Full Attn Prefill (`tok/s ± 1σ`) | **`4k` Default (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full)** | **`4k` (`BG OFF`) Prefill (`tok/s ± 1σ`)** | `1k` Extreme (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) Prefill (`tok/s ± 1σ`) | `4k` (`[Exp] BG +12.5%`) TTFT (`s ± 1σ`, vs Full) | `4k` (`[Exp] BG`) Prefill (`tok/s ± 1σ`) | `1k` (`[Exp] BG +12.5%`) TTFT (`s ± 1σ`, vs Full) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `1k` | `0.094 ± 0.000` | `10,881 ± 35` | **`0.094 ± 0.000` (`1.00×`, `-0.2%` tax)** | **`10,910 ± 15`** | `0.096 ± 0.001` (`0.98×`) | `10,681 ± 76` | `0.096 ± 0.000` (`0.98×`, `+1.7%`) | `10,705 ± 26` | `0.097 ± 0.001` (`0.97×`) |
 | `2k` | `0.182 ± 0.000` | `11,228 ± 13` | `0.184 ± 0.000` (`0.99×`, `+0.7%` tax) | `11,146 ± 25` | `0.186 ± 0.001` (`0.98×`) | `11,003 ± 27` | `0.185 ± 0.000` (`0.99×`, `+1.4%`) | `11,072 ± 5` | `0.197 ± 0.000` (`0.92×`) |
@@ -48,21 +48,21 @@ Measured sequentially with zero GPU contention (`0 MiB` idle verified between co
 | `128k` | `22.595 ± 0.011` | `5,801 ± 3` | **`13.157 ± 0.171` (`1.72×`)** | **`9,964 ± 129`** | **`12.714 ± 0.153` (`1.78×`)** | **`10,311 ± 124`** | **`15.228 ± 1.151` (`1.48×`)** | **`8,657 ± 654`** | **`13.838 ± 0.431` (`1.63×`)** |
 | `256k` | `67.856 ± 0.083` | `3,863 ± 5` | **`26.596 ± 0.054` (`2.55×`)** | **`9,857 ± 20`** | **`25.708 ± 0.057` (`2.64×`)** | **`10,197 ± 23`** | **`28.695 ± 0.002` (`2.36×`)** | **`9,136 ± 1`** | **`27.285 ± 0.072` (`2.49×`)** |
 
-#### Exact Operator-Fusion Prefill Overhead Reduction vs. Prior `vLLM` Baseline
+#### Exact Operator-Fusion Prefill Overhead Reduction vs. Unfused `vLLM` Baseline
 
-Fusing `(q_idx, k_idx, head_w)` into a single `[N, 6656] × [6656, 772]` GEMM, skipping `q_idx`/`head_w` projections during `seq_len <= budget` dense passthrough, hoisting step metadata to Layer 3 (`1×` instead of `13×`), replacing dense boolean page masks with mask-free sorted Triton Top-K, and replacing the `6×` `128×128` FP32 `v1` MLP with zero-MLP `BG v2` eliminated **`96%–100%`** of short-context prefill tax and accelerated `256k` sparse prefill by **`+16.1%` to `+17.6%`**:
+Fusing `(q_idx, k_idx, head_w)` into a single `[N, 6656] × [6656, 772]` GEMM, skipping `q_idx`/`head_w` projections during `seq_len <= budget` dense passthrough, hoisting step metadata to Layer 3 (`1×` instead of `13×`), replacing dense boolean page masks with mask-free sorted Triton Top-K, and extracting `64`-token background moments with a parameter-free streaming Triton kernel eliminated **`96%–100%`** of short-context prefill tax and accelerated `256k` sparse prefill by **`+16.1%` to `+17.6%`**:
 
-| Horizon | Prior `4k BG OFF` Overhead vs Full | **Fused `INT4 4k BG OFF` Overhead vs Full** | Prior `4k BG v1 ON` Overhead vs Full | **Fused `INT4 4k BG v2 ON` Overhead vs Full** | `256k` Sparse TTFT Improvement |
+| Horizon | Unfused `4k BG OFF` Overhead vs Full | **Fused `INT4 4k BG OFF` Overhead vs Full** | Unfused `4k BG ON` Overhead vs Full | **Fused `INT4 4k [Exp] BG ON` Overhead vs Full** | `256k` Sparse TTFT Improvement |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `1k` | `+16.09%` (`0.1075 s`) | **`-0.21%` (`0.0939 s` vs `0.0941 s`)** | `+41.14%` (`0.1307 s`) | **`+1.70%` (`0.0957 s` — `96%` tax eliminated)** | — |
 | `4k` | `+9.27%` (`0.3983 s`) | **`+0.19%` (`0.3730 s` vs `0.3723 s` — `98%` eliminated)** | `+19.97%` (`0.4373 s`) | **`+1.32%` (`0.3772 s` — `93%` tax eliminated)** | — |
 | `16k` | `+11.28%` (`1.7657 s`) | **`-3.38%` (`1.5685 s`, `1.035×` faster than Full!)** | `+22.92%` (`1.9503 s`) | **`+3.06%` (`1.6730 s`)** | — |
 | `32k` | `+1.40%` (`3.5523 s`) | **`-11.49%` (`3.1707 s`, `1.130×` faster than Full!)** | `+13.70%` (`3.9829 s`) | **`-4.78%` (`3.4111 s`, `1.050×` faster than Full!)** | — |
-| `256k` | `-53.16%` (`30.8742 s`, `2.13×`) | **`-60.81%` (`26.5955 s`, `2.55×`, saving `41.26 s`!)** | `-48.79%` (`33.7585 s`, `1.95×`) | **`-57.71%` (`28.6948 s`, `2.36×`, saving `39.16 s`!)** | **`4.28 s` (`BG OFF`) / `5.06 s` (`BG v2`) faster** |
+| `256k` | `-53.16%` (`30.8742 s`, `2.13×`) | **`-60.81%` (`26.5955 s`, `2.55×`, saving `41.26 s`!)** | `-48.79%` (`33.7585 s`, `1.95×`) | **`-57.71%` (`28.6948 s`, `2.36×`, saving `39.16 s`!)** | **`4.28 s` (`BG OFF`) / `5.06 s` (`BG ON`) faster** |
 
 ### 2.2 Single-Stream (`c=1`) End-to-End `Decode TPS` & `TPOT` (`1k → 256k`, `FULL CUDAGraph`)
 
-| Horizon | Full Attn Decode TPS (`tok/s ± 1σ`, TPOT) | **`4k` Default (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full)** | `1k` Extreme (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full) | `4k` (`[Exp] BG v2 +12.5%`) Decode TPS (`± 1σ`, vs Full) | `1k` (`[Exp] BG v2 +12.5%`) Decode TPS (`± 1σ`, vs Full) |
+| Horizon | Full Attn Decode TPS (`tok/s ± 1σ`, TPOT) | **`4k` Default (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full)** | `1k` Extreme (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full) | `4k` (`[Exp] BG +12.5%`) Decode TPS (`± 1σ`, vs Full) | `1k` (`[Exp] BG +12.5%`) Decode TPS (`± 1σ`, vs Full) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `1k` | `72.35 ± 0.03` (`13.82 ms`) | **`72.65 ± 0.01` (`+0.4%`)** | **`72.77 ± 0.02` (`+0.6%`)** | **`73.21 ± 0.02` (`+1.2%`)** | `71.87 ± 0.02` (`-0.7%`) |
 | `2k` | `66.63 ± 0.00` (`15.01 ms`) | `66.12 ± 0.03` (`-0.8%`) | **`66.76 ± 0.00` (`+0.2%`)** | **`67.10 ± 0.01` (`+0.7%`)** | `66.05 ± 0.01` (`-0.9%`) |
@@ -78,7 +78,7 @@ Fusing `(q_idx, k_idx, head_w)` into a single `[N, 6656] × [6656, 772]` GEMM, s
 
 ### 2.3 Multi-Stream Concurrent (`c=4` & `c=2`) End-to-End `TTFT` & Aggregate `Decode TPS`
 
-| Regime (Total Active KV) | Full Attn TTFT (`s ± 1σ`) | Full Attn Agg. TPS (`tok/s ± 1σ`) | **`4k` Default (`BG OFF`) TTFT (`s`)** | **`4k` (`BG OFF`) Agg. TPS (`vs Full`)** | `1k` (`BG OFF`) TTFT (`s`) | `1k` (`BG OFF`) Agg. TPS (`vs Full`) | `4k` (`BG v2`) Agg. TPS (`vs Full`) | `1k` (`BG v2`) Agg. TPS (`vs Full`) |
+| Regime (Total Active KV) | Full Attn TTFT (`s ± 1σ`) | Full Attn Agg. TPS (`tok/s ± 1σ`) | **`4k` Default (`BG OFF`) TTFT (`s`)** | **`4k` (`BG OFF`) Agg. TPS (`vs Full`)** | `1k` (`BG OFF`) TTFT (`s`) | `1k` (`BG OFF`) Agg. TPS (`vs Full`) | `4k` (`[Exp] BG`) Agg. TPS (`vs Full`) | `1k` (`[Exp] BG`) Agg. TPS (`vs Full`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `4k` (`c=4`, `16k` KV) | `1.05 ± 0.001` | `264.6 ± 0.5` | `1.23 ± 0.00` | `261.6 ± 0.1` (`-1.1%`) | `1.23 ± 0.00` | `263.6 ± 0.0` (`-0.4%`) | `261.5 ± 0.0` (`-1.1%`) | `261.2 ± 0.3` (`-1.3%`) |
 | `16k` (`c=4`, `64k` KV) | `4.30 ± 0.000` | `256.4 ± 0.6` | `5.78 ± 1.46` | **`261.3 ± 0.1` (`+1.9%`)** | `5.19 ± 0.97` | **`264.5 ± 0.9` (`+3.2%`)** | **`260.6 ± 0.5` (`+1.6%`)** | **`261.2 ± 0.7` (`+1.9%`)** |
@@ -112,7 +112,7 @@ Executed directly on compiled C++/CUDA `llama.cpp` ([`llama_cpp/`](../llama_cpp/
 
 Executed on `GGUFQ4StaticCUDAGraphRunner` (`15.74 GiB` `Q4_K`/`Q6_K` weights, `78 MiB` ring `SWA-2048` + `3.25 GiB` Global `BF16` KV + `72 B/vec` `INT4 Q4_0` Index Cache, single captured 52-layer `torch.cuda.CUDAGraph`, `prefill_chunk_size = 8,192`, `3` warmup + `32` timed decode tokens, `r = 2` empirical `±1σ` SE):
 
-| Horizon | Full Attn TTFT (`s ± 1σ`) | Full Attn Prefill (`tok/s ± 1σ`) | **`4k` Default (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full)** | **`4k` (`BG OFF`) Prefill (`tok/s ± 1σ`)** | `1k` (`BG OFF`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) Prefill (`tok/s ± 1σ`) | `4k` (`[Exp] BG v2`) TTFT (`s ± 1σ`, vs Full) | `1k` (`[Exp] BG v2`) TTFT (`s ± 1σ`, vs Full) |
+| Horizon | Full Attn TTFT (`s ± 1σ`) | Full Attn Prefill (`tok/s ± 1σ`) | **`4k` Default (`INT4, BG OFF`) TTFT (`s ± 1σ`, vs Full)** | **`4k` (`BG OFF`) Prefill (`tok/s ± 1σ`)** | `1k` (`BG OFF`) TTFT (`s ± 1σ`, vs Full) | `1k` (`BG OFF`) Prefill (`tok/s ± 1σ`) | `4k` (`[Exp] BG +12.5%`) TTFT (`s ± 1σ`, vs Full) | `1k` (`[Exp] BG +12.5%`) TTFT (`s ± 1σ`, vs Full) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `1k` | `0.327 ± 0.001` | `3,134 ± 11` | `0.332 ± 0.001` (`0.99×`) | `3,088 ± 8` | `0.334 ± 0.002` (`0.98×`) | `3,067 ± 15` | `0.334 ± 0.001` (`0.98×`) | `0.333 ± 0.002` (`0.98×`) |
 | `2k` | `0.602 ± 0.019` | `3,408 ± 107` | **`0.592 ± 0.000` (`1.02×`)** | `3,461 ± 1` | **`0.592 ± 0.002` (`1.02×`)** | `3,457 ± 11` | **`0.592 ± 0.002` (`1.02×`)** | `1.037 ± 0.431` (`0.58×`) |
@@ -126,7 +126,7 @@ Executed on `GGUFQ4StaticCUDAGraphRunner` (`15.74 GiB` `Q4_K`/`Q6_K` weights, `7
 
 ### 2B.2 In-Repo `GGUF Q4_K_M` 52-Layer `CUDAGraph` `Decode TPS`, `TPOT`, & Peak VRAM (`1k → 256k`)
 
-| Horizon | Full Attn Decode TPS (`tok/s ± 1σ`, TPOT) | **`4k` Default (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full)** | `1k` (`BG OFF`) Decode TPS (`± 1σ`, vs Full) | `4k` (`[Exp] BG v2`) Decode TPS (`± 1σ`, vs Full) | `1k` (`[Exp] BG v2`) Decode TPS (`± 1σ`, vs Full) | Peak VRAM Full / Sparse (`GiB`) |
+| Horizon | Full Attn Decode TPS (`tok/s ± 1σ`, TPOT) | **`4k` Default (`INT4, BG OFF`) Decode TPS (`± 1σ`, vs Full)** | `1k` (`BG OFF`) Decode TPS (`± 1σ`, vs Full) | `4k` (`[Exp] BG +12.5%`) Decode TPS (`± 1σ`, vs Full) | `1k` (`[Exp] BG +12.5%`) Decode TPS (`± 1σ`, vs Full) | Peak VRAM Full / Sparse (`GiB`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `1k` | `55.74 ± 0.07` (`17.94 ms`) | `55.47 ± 0.06` (`-0.5%`) | `54.98 ± 0.05` (`-1.4%`) | `55.48 ± 0.07` (`-0.5%`) | `54.91 ± 0.06` (`-1.5%`) | `20.00` / `20.18` |
 | `2k` | `54.59 ± 0.02` (`18.32 ms`) | **`55.22 ± 0.01` (`+1.2%`)** | **`54.75 ± 0.01` (`+0.3%`)** | **`55.22 ± 0.01` (`+1.2%`)** | **`54.80 ± 0.01` (`+0.4%`)** | `20.16` / `20.40` |
@@ -208,12 +208,12 @@ Executed on a single `32.6 GiB` RTX 5090 (`chunk_size = 8,192`, `BoundedSlidingW
 | `NVFP4 Full Attention` | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
 | `NVFP4 + NoPE-Indexer` (`BG ON`, `FP4` Cache) | `8,192` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
 | **`NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `BG OFF` Default)** | **`4,096`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`98.46 ± 1.54%`** | **`99.62 ± 0.38%`** |
-| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `[Exp] BG v2 +12.5%`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `98.46 ± 1.54%` | `99.23 ± 0.77%` | **`99.42 ± 0.43%`** |
-| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `[Exp] BG v2 +12.5%`) | `1,024` | `92.31 ± 7.69%` | `97.69 ± 2.31%` | `96.15 ± 3.85%` | **`96.92 ± 3.08%`** | **`95.77 ± 2.30%`** |
+| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `98.46 ± 1.54%` | `99.23 ± 0.77%` | **`99.42 ± 0.43%`** |
+| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `1,024` | `92.31 ± 7.69%` | `97.69 ± 2.31%` | `96.15 ± 3.85%` | **`96.92 ± 3.08%`** | **`95.77 ± 2.30%`** |
 | `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `BG OFF` Extreme) | `1,024` | `92.31 ± 7.69%` | `98.46 ± 1.54%` | `88.46 ± 8.31%` | `88.46 ± 8.31%` | `91.92 ± 3.47%` |
-| `NVFP4 + NoPE-Indexer` (`FP4` Cache, Legacy `BG v1`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `96.92 ± 3.08%` | `99.23 ± 0.77%` | `99.04 ± 0.79%` |
+| `NVFP4 + NoPE-Indexer` (`FP4` Cache, Slot-MLP `BG ON`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `96.92 ± 3.08%` | `99.23 ± 0.77%` | `99.04 ± 0.79%` |
 | `NVFP4 + NoPE-Indexer` (`FP4` Cache, `BG OFF`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `98.46 ± 1.54%` | `99.23 ± 0.77%` | `99.42 ± 0.43%` |
-| `NVFP4 + NoPE-Indexer` (`FP4` Cache, Legacy `BG v1`) | `1,024` | `89.23 ± 8.04%` | `98.46 ± 1.54%` | `89.23 ± 8.04%` | `89.23 ± 8.04%` | `91.54 ± 3.45%` |
+| `NVFP4 + NoPE-Indexer` (`FP4` Cache, Slot-MLP `BG ON`) | `1,024` | `89.23 ± 8.04%` | `98.46 ± 1.54%` | `89.23 ± 8.04%` | `89.23 ± 8.04%` | `91.54 ± 3.45%` |
 | `NVFP4 + NoPE-Indexer` (`FP4` Cache, `BG OFF`) | `1,024` | `92.31 ± 7.69%` | `96.92 ± 3.08%` | `96.15 ± 3.85%` | `89.23 ± 8.04%` | `93.65 ± 2.98%` |
 | `GGUF Q4_K_M Full Attention` | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
 | `GGUF Q4_K_M + NoPE-Indexer` (`BG ON`, `INT4` Cache) | `8,192` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | `99.23 ± 0.77%` | `99.62 ± 0.27%` |
@@ -232,8 +232,8 @@ Unlike finite-sample binary QA suites, exact per-token softcapped logit KL (`fin
 | **`GGUF Q4_K_M` Intra-Backbone (`BG ON`, `INT4`)** | — | `0.0063 ± 0.0043` | `0.0088 ± 0.0044` | `0.0174 ± 0.0048` | `0.0287 ± 0.0059` | `0.0538 ± 0.0122` | **`0.0772`** |
 | `GGUF Q4_K_M` Intra-Backbone (`BG OFF`, `INT4`) | — | `0.0056 ± 0.0036` | `0.0106 ± 0.0048` | `0.0184 ± 0.0056` | `0.0299 ± 0.0075` | `0.0556 ± 0.0130` | `0.0846` |
 | **`NVFP4` Intra-Backbone (`INT4 Q4_0` Default, `BG OFF`)** | — | `0.0282 ± 0.0138` | `0.0359 ± 0.0173` | **`0.0452 ± 0.0177`** | `0.0641 ± 0.0242` | `0.0920 ± 0.0303` | `0.1122` |
-| **`NVFP4` Intra-Backbone (`INT4 Q4_0`, `[Exp] BG v2 +12.5%`)** | — | **`0.0282 ± 0.0140`** | **`0.0327 ± 0.0140`** | **`0.0427 ± 0.0169`** | **`0.0606 ± 0.0217`** | **`0.0843 ± 0.0253`** | `0.1123` |
-| `NVFP4` Intra-Backbone (`FP4`, Legacy `BG v1`) | — | `0.0291 ± 0.0142` | `0.0348 ± 0.0170` | `0.0425 ± 0.0159` | `0.0594 ± 0.0191` | `0.0896 ± 0.0267` | `0.1214` |
+| **`NVFP4` Intra-Backbone (`INT4 Q4_0`, `[Exp] BG +12.5%`)** | — | **`0.0282 ± 0.0140`** | **`0.0327 ± 0.0140`** | **`0.0427 ± 0.0169`** | **`0.0606 ± 0.0217`** | **`0.0843 ± 0.0253`** | `0.1123` |
+| `NVFP4` Intra-Backbone (`FP4`, Slot-MLP `BG ON`) | — | `0.0291 ± 0.0142` | `0.0348 ± 0.0170` | `0.0425 ± 0.0159` | `0.0594 ± 0.0191` | `0.0896 ± 0.0267` | `0.1214` |
 | `NVFP4` Intra-Backbone (`FP4`, `BG OFF`) | — | `0.0291 ± 0.0140` | `0.0357 ± 0.0182` | `0.0440 ± 0.0169` | `0.0593 ± 0.0195` | `0.0913 ± 0.0285` | `0.1253` |
 | **`GGUF Q4_K_M` End-to-End vs `BF16_Full` (`BG ON`)** | **`0.0556 ± 0.0290`** | `0.0601 ± 0.0333` | `0.0608 ± 0.0328` | `0.0632 ± 0.0291` | `0.0777 ± 0.0320` | `0.1019 ± 0.0368` | `0.1067` |
 | **`NVFP4` End-to-End vs `BF16_Full` (`BG ON`)** | **`0.1724 ± 0.1490`** | `0.1798 ± 0.1569` | `0.2034 ± 0.1771` | `0.2166 ± 0.1819` | `0.2426 ± 0.1920` | `0.2924 ± 0.2169` | `0.1233` |
@@ -259,7 +259,7 @@ To eliminate between-item variance masking (`±6–9%` unpaired binomial SE on `
 | `1,024` | `0.125` (`+12.5%`) | `64` (`48`) | `+128` | `0.098691` (`-15.5%`) | `-0.018131 ± 0.016245` | `[-0.054143, +0.002060]` | `9.87e-01` / `5.07e-01` | `114 / 119` (`0.793`) | `-0.07726` | `+0.00392` |
 | `1,024` | `0.25` (`+25.0%`) | `64` (`48`) | `+256` | `0.086697` (`-25.8%`) | `-0.030126 ± 0.021010` | `[-0.075932, +0.001178]` | `4.79e-01` / `2.39e-01` | `109 / 124` (`0.359`) | `-0.12557` | `+0.00519` |
 
-**Honest Empirical Synthesis (`BG OFF` Default vs. `[Experimental]` `BG v2 +12.5%`)**:
+**Honest Empirical Synthesis (`BG OFF` Default vs. `[Experimental] Background Summary` `+12.5%`)**:
 1. **`+12.5%` (`MUSE_SPARSE_BG_BUDGET_RATIO=0.125`) Is the Exact Statistical & Granularity Knee When `BG=1`**: At `B = 4,096`, `softcapped_kl` decreases strictly monotonically across `0% → 3.125% → 6.25% → 12.5% → 25%`, reaching **`p = 1.87 × 10^-3`** (`95% CI = [-0.00327, -0.00037]`, `138` wins vs `95` losses) at `+12.5%` (`m = 0`, `B_bg = 64` at `32k`), with **zero sharp-needle KL loss** (`ruler_sharp_needle` `0.00130 → 0.00094`) and **improved greedy `RULER 16k–128k` at `1k` (`91.92% → 95.77%`, `100.00%` NIAH at `32k–128k`)**.
 2. **Why `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) Remains the Strict Production Default**: At `B = 4,096`, `BG OFF` already achieves **`99.62 ± 0.38%`** on `RULER 16k–128k`, runs **`2.10 s` faster at `256k` `vLLM` (`26.60 s` vs `28.69 s`, `0.0%` `1k` prefill tax)**, matches native C++/CUDA `llama.cpp` directly, and avoids smoothing extreme high-entropy random-UUID token continuations (`uuid_multikey_retrieval` ground-truth `token_nll` `18.95 → 19.22 nats`, whereas `ruler_freq_aggregation` NLL improves `0.432 → 0.399..0.376 nats`, `p = 0.0195`). Keeping Background Summary `[Experimental]` (default `OFF`) gives production users maximum speed out-of-the-box while preserving an empirically validated `+12.5%` opt-in for diffuse aggregation and teacher-KL alignment.
 
@@ -290,112 +290,138 @@ Every binary evaluation suite below reports exact item count `n` and binomial st
   - **`Background Summary ON` (`MUSE_SPARSE_BACKGROUND_SUMMARY=1`, Default)**: Cuts `32k` diffuse-document aggregation KL by **`-3.1%`** on `NVFP4` (`0.1214` vs `0.1253`) and **`-8.7%`** on `GGUF Q4_K_M` (`0.0772` vs `0.0846`), and preserves holistic reasoning context on `MMMU Pro @ 1k` (`65.00%` vs `61.67%` on `NVFP4`; `66.67%` vs `65.00%` on `GGUF Q4_K_M`).
   - **`Background Summary OFF` (`MUSE_SPARSE_BACKGROUND_SUMMARY=0`)**: Allocates `100%` of the `1,024`-token budget to exact `16`-token pages, cutting `256k` `vLLM` TTFT further (`29.94 s` vs `33.13 s`, `2.20×` vs `1.99×`) and lifting `256k` `vLLM` Decode TPS to **`64.81 tok/s` (`+11.1%`)**, while favoring sharp localized retrieval/grounding (`ScreenSpot-Pro @ 1k`: `64.58%` vs `60.42%` on both backbones; `RULER 4-Len @ 1k`: `93.65%` vs `91.54%` on `NVFP4`).
 
-### 5.1 How Adaptive Background Summary & Zero-Double-Counting Online-LSE Work
+### 5.1 Mathematical Formulation: `NoPE-Indexer` & `[Experimental] Background Summary`
 
 ![Global NoPE Layer Block Architecture with Switchable Background Summary](../assets/nope_indexer_background_summary.svg)
 
 Across each of the 13 Global NoPE layers (`[3, 7, 11, ..., 51]`, `32 Q : 2 KV` with 16:1 GQA group $g = \lfloor h / 16 \rfloor$, head dimension $d = 128$, and `rope_theta = 0`), the frozen `30.5B` backbone maps post-norm hidden states $h _ t \in \mathbb{R}^{6656}$ to scaled `qk_norm` queries and keys, values, and pre-output sigmoid gates (`gate_proj`):
 
 $$
-\tilde{q}_{t,h} = 3.87 \mathrm{QKNorm}\left(W_Q^{(h)} h_t\right), \qquad \tilde{k}_{j,g} = \mathrm{QKNorm}\left(W_K^{(g)} h_j\right), \qquad v_{j,g} = W_V^{(g)} h_j, \qquad g_{t,h} = \sigma\left(W_{\text{gate}}^{(h)} h_t\right) \in (0, 1)^d
+\begin{aligned}
+\tilde{q}_{t,h} &= 3.87 \mathrm{QKNorm}\left(W_Q^{(h)} h_t\right) \cr
+\tilde{k}_{j,g} &= \mathrm{QKNorm}\left(W_K^{(g)} h_j\right) \cr
+v_{j,g} &= W_V^{(g)} h_j \cr
+g_{t,h} &= \sigma\left(W_{\text{gate}}^{(h)} h_t\right) \in (0, 1)^d
+\end{aligned}
 $$
 
-Whenever $N \le B _ {\text{eff}}$, `NoPE-Indexer` executes unmodified causal dense attention (`is_dense_passthrough = True`, zero short-context drift). In the sparse regime ($N > B _ {\text{eff}}$), the decoupled Pure-NoPE `4×4 → P=16` indexer selects physical `16`-token pages $\mathcal{S} _ {t,g}$ (combining fixed sink/tail anchors $\mathcal{S} _ {\text{anc}}$ of `512` tokens for budgets $\ge 4096$ or `256` tokens for `1024..2048` with retrieved top-K pages $\mathcal{S} _ {\text{topk}}$), while the optional Background Summary branch ([`src/muse_sparse/attention/background_summary.py`](../src/muse_sparse/attention/background_summary.py)) summarizes unselected completed-past tokens in four stages:
+#### Decoupled Pure-NoPE `4×4 → P=16` Page Indexer & `BF16 KV Cache` Gather
 
-#### Stage 1 — Base 64-Token Value-Salience Pooling (`BackgroundSummaryBranch.compress_base_blocks64`)
-
-Every contiguous `64`-token KV block (`4` physical `P = 16` pages, block index $n$, valid token count $c _ n = \min(64, N - 64n)$) is pooled per KV head $g$ using value-driven salience weights $\pi _ {n,i}^{(g)}$ and intra-block slot-embedding residual MLPs (`SiLU`):
+Whenever $N \le B _ {\text{exact}}$, `NoPE-Indexer` executes unmodified causal dense attention (`is_dense_passthrough = True`, zero short-context drift). In the sparse regime ($N > B _ {\text{exact}}$), `NoPE-Indexer` projects post-norm hidden states $h _ t$ directly into dedicated Pure-NoPE indexer queries (`2` query sub-heads $r \in [0, 1]$ per KV group $g$), `4`-token linear-mean `INT4` cached sub-block keys $\bar{k} _ {s,g}^{\text{idx}}$, and positive softplus sub-head weights $w _ {t,g,r}^{\text{idx}}$:
 
 $$
-a_{n,i}^{(g)} = \begin{cases} \langle w_{\text{sal}}^{(g)}, V_{n,i}^{(g)} \rangle, & 0 \le i < c_n \\ -\infty, & c_n \le i < 64 \end{cases}, \qquad \pi_{n,i}^{(g)} = \frac{\exp\left(a_{n,i}^{(g)}\right)}{\sum_{j=0}^{c_n - 1} \exp\left(a_{n,j}^{(g)}\right)}
+\begin{aligned}
+q_{t,g,r}^{\text{idx}} &= \mathrm{RMSNorm}_{q}\left(W_{Q,\text{idx}}^{(g,r)} h_t\right) \cr
+\bar{k}_{s,g}^{\text{idx}} &= \mathrm{RMSNorm}_{k}\left(\frac{1}{\left|\mathcal{I}_s\right|} \sum_{j \in \mathcal{I}_s} W_{K,\text{idx}}^{(g)} h_j\right) \cr
+w_{t,g,r}^{\text{idx}} &= \mathrm{softplus}\left(\left\langle w_{\text{head}}^{(g,r)}, h_t \right\rangle + \ln(e - 1)\right) \cr
+S_{t,p}^{(g)} &= \max_{u \in \lbrace 0,1,2,3 \rbrace} \sum_{r=0}^{1} w_{t,g,r}^{\text{idx}} \mathrm{ReLU}\left(\frac{\left\langle q_{t,g,r}^{\text{idx}}, \bar{k}_{4p+u,g}^{\text{idx}} \right\rangle}{\sqrt{d}}\right) \cr
+\mathcal{S}_{t,g} &= \mathcal{S}_{\text{anc}}(t) \cup \mathrm{TopK}_{p}\left(S_{t,p}^{(g)}, P_{\text{exact}} - \left|\mathcal{S}_{\text{anc}}(t)\right|\right)
+\end{aligned}
 $$
 
-$$
-\phi_K^{(g)}(z) = W_{\text{bg},K2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},K1}^{(g)} z\right), \qquad \phi_V^{(g)}(z) = W_{\text{bg},V2}^{(g)} \mathrm{SiLU}\left(W_{\text{bg},V1}^{(g)} z\right)
-$$
+`Top-K Page Select` passes the selected `Page IDs` $\mathcal{S} _ {t,g}$ into `BF16 KV Cache` to gather unmodified `BF16` `Selected K, V` pages, over which `Block-Sparse Attention` computes running peak logit $s _ {\max,\text{slc},t}^{(h)}$, natural log-sum-exp denominator $L _ {\text{slc},t}^{(h)}$, and exact selected-branch output $u _ {\text{slc},t}^{(h)}$ across causal selected tokens $\mathcal{T}(\mathcal{S} _ {t,g})$:
 
 $$
-\bar{K}_n^{(0),(g)} = \sum_{i=0}^{c_n - 1} \pi_{n,i}^{(g)} \left(\tilde{K}_{n,i}^{(g)} + \phi_K^{(g)}\left(\tilde{K}_{n,i}^{(g)} + E_{K,i}^{(g)}\right)\right), \qquad \bar{V}_n^{(0),(g)} = \sum_{i=0}^{c_n - 1} \pi_{n,i}^{(g)} \left(V_{n,i}^{(g)} + \phi_V^{(g)}\left(V_{n,i}^{(g)} + E_{V,i}^{(g)}\right)\right)
+\begin{aligned}
+s_{\max,\text{slc},t}^{(h)} &= \max_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \frac{\left\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \right\rangle}{\sqrt{d}} \cr
+L_{\text{slc},t}^{(h)} &= \ln \sum_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \exp\left(\frac{\left\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \right\rangle}{\sqrt{d}}\right) \cr
+u_{\text{slc},t}^{(h)} &= \sum_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \exp\left(\frac{\left\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \right\rangle}{\sqrt{d}} - L_{\text{slc},t}^{(h)}\right) v_{j,g}
+\end{aligned}
 $$
 
-Here $E _ K$ and $E _ V$ in $\mathbb{R}^{2 \times 64 \times 128}$ provide learnable intra-block slot embeddings, $w _ {\text{sal}} \in \mathbb{R}^{2 \times 128}$ is zero-initialized (so $\pi _ {n,i}^{(g)}$ equals $1 / c _ n$ at initialization), and the output projections of $\phi _ K$ and $\phi _ V$ are zero-initialized identity-preserving residuals. Committed base summaries $\bar{K} _ n^{(0)}$ and $\bar{V} _ n^{(0)}$ are cached incrementally in the active summary cache format (`72 B/vec` 4-bit `FP4`/`INT4`, `FP8`, or `BF16`).
+- **Notation & Subscripts (`NoPE-Indexer`)**:
+  - $t, j \in [0, N - 1]$ and $N$: current query token index $t$, cached key/value token index $j \le t$, and sequence length $N$, with post-norm hidden state $h _ t \in \mathbb{R}^{6656}$ and head dimension $d = 128$.
+  - $h \in [0, 31]$, $g = \lfloor h / 16 \rfloor \in [0, 1]$, and $r \in [0, 1]$: main attention query head index $h$ (`32` Q heads), `16:1` GQA KV group index $g$ (`2` KV heads), and decoupled indexer query sub-head index $r$ (`2` indexer Q sub-heads per KV group).
+  - $s \in [0, \lceil N / 4 \rceil - 1]$, $p \in [0, \lceil N / 16 \rceil - 1]$, and $v _ p \in [1, 16]$: `4`-token sub-block index $s$ (token span $\mathcal{I} _ s = [4s, \min(N, 4s + 4) - 1]$, valid count $|\mathcal{I} _ s| \in [1, 4]$) and `16`-token physical KV page index $p$ holding $v _ p = \mathrm{clamp}(N - 16p, 0, 16)$ valid tokens (`4` sub-blocks $4p + u$, $u \in \lbrace 0, 1, 2, 3 \rbrace$).
+  - $B _ {\text{exact}}$, $P _ {\text{exact}}$, and $\mathcal{S} _ {t,g}$: active exact token budget $B _ {\text{exact}}$ (`4,096` default, `1,024` extreme), exact page budget $P _ {\text{exact}}$ (equal to $\lfloor B _ {\text{exact}} / 16 \rfloor$), and selected causal `P = 16` page set $\mathcal{S} _ {t,g}$ (combining deterministic sink/tail anchors $\mathcal{S} _ {\text{anc}}(t)$ of `512` tokens for budgets $\ge 4096$ or `256` tokens for `1024..2048` with dynamic Top-K pages).
 
-#### Stage 2 — Parameter-Free Dyadic Pyramid & Budget Conservation (`adaptive_cmp_cap_for_budget`, `pool_dyadic_pyramid`)
+#### Stage 1 — Additive `+r_bg` Summary Budget (`MUSE_SPARSE_BACKGROUND_SUMMARY=1`)
 
-To prevent long-horizon summary slots from starving exact `P = 16` pages at tight budgets (`1k–4k`) or ultra-long contexts (`128k–256k+`), an adaptive slot cap $C _ {\max}$ bounds summary allocation:
-
-$$
-C_{\max}(B_{\text{eff}}) = \begin{cases} \min\left(64, \max\left(16, \lfloor (B_{\text{eff}} - B_{\text{anc}}) / 4 \rfloor\right)\right), & B_{\text{eff}} \le 1024 \\ 128, & 1024 < B_{\text{eff}} \le 2048 \\ 512, & 2048 < B_{\text{eff}} \le 4096 \\ 1024, & B_{\text{eff}} > 4096 \end{cases}, \qquad C_{\text{eff}} = \min\left(\left\lceil \frac{N}{64} \right\rceil, C_{\max}(B_{\text{eff}}), B_{\text{eff}} - B_{\text{anc}}\right)
-$$
-
-The dyadic level $m \ge 0$ and coarse super-block span $B _ {\text{bg}}$ scale automatically with **zero extra learned parameters**:
+When `[Experimental] Background Summary` is enabled (`MUSE_SPARSE_BACKGROUND_SUMMARY=1`, additive ratio $r _ {\text{bg}} = 0.125$ default), exact page selection $\mathcal{S} _ {t,g}$ retains `100%` of $P _ {\text{exact}}$ (zero exact-page deduction) while unselected background tokens receive an additive slot cap $C _ {\text{bg}}$ and minimal integer dyadic level $m \ge 0$:
 
 $$
-m = \max\left(0, \left\lceil \log_2\left(\frac{N}{64 \cdot C_{\text{eff}}}\right) \right\rceil\right), \qquad B_{\text{bg}} = 64 \cdot 2^m, \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{eff}}
+\begin{aligned}
+P_{\text{exact}} &= \left\lfloor \frac{B_{\text{exact}}}{16} \right\rfloor \cr
+C_{\text{bg}} &= \max\left(16, \mathrm{round}\left(B_{\text{exact}} \cdot r_{\text{bg}}\right)\right) \cr
+B_{\text{bg}} &= 64 \cdot 2^m \cr
+N_{\text{bg}} &= \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{bg}}
+\end{aligned}
 $$
 
-Pooling each dyadic group $\mathcal{G} _ b$ of $2^m$ base summaries weighted by valid token counts $c _ u$ produces super-block summaries:
+#### Stage 2 — Parameter-Free 64-Token Moments & Exact Dyadic Second-Moment Closure
+
+A single-pass streaming Triton kernel extracts per-`block64` mean key, mean value, and scalar squared key energy (`4 B` per `block64` per KV head = `208 KB` total across 13 Global layers at `128k`), closing without approximation under valid-count-weighted ($C _ b$) dyadic pooling over $\mathcal{G} _ b$:
 
 $$
-\bar{K}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u \bar{K}_u^{(0),(g)}}{\max\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad \bar{V}_b^{(m),(g)} = \frac{\sum_{u \in \mathcal{G}_b} c_u \bar{V}_u^{(0),(g)}}{\max\left(1, \sum_{u \in \mathcal{G}_b} c_u\right)}, \qquad B_{\text{anc}} + B_{\text{dyn}} + N_{\text{bg}} \le B_{\text{eff}}
-$$
-
-where the dynamic page budget $B _ {\text{dyn}}$ rounds remaining token capacity down to `16`-token page multiples, enforcing strict per-KV-head active-budget conservation.
-
-#### Stage 3 — Disjoint Unselected Remainder & Zero-Double-Counting Mass Bias (`_compute_prefill_n_rem_from_tile_p16_mask`)
-
-Let $\mathcal{P} _ b$ denote the `4 * 2^m` physical `P = 16` pages inside super-block $b$, where page $p$ holds $v _ p = \mathrm{clamp}(N - 16p, 0, 16)$ valid tokens. Pages already selected in $\mathcal{S} _ {t,g}$ are **excluded** from the remainder count $n _ {\text{rem},t,b}^{(g)}$ (zero double-counting), and any super-block overlapping or succeeding the active prefill query tile start $t _ {\text{start}}$ is masked to zero (zero future-token leakage):
-
-$$
-n_{\text{rem},t,b}^{(g)} = \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p
-$$
-
-During single-token decode at $t = N - 1$, the active trailing block is covered by the exact tail anchor $\mathcal{S} _ {\text{anc}}$, so counting unselected tokens outside $\mathcal{S} _ {t,g}$ inside $\mathcal{P} _ b$ is identically causal. Each query head $h$ in GQA group $g$ scores only super-blocks with $n _ {\text{rem},t,b}^{(g)} > 0$, adding exact log-cardinality bias $+\ln n _ {\text{rem},t,b}^{(g)}$:
-
-$$
-s_{t,h,b}^{\text{bg}} = \begin{cases} \alpha_h \frac{\langle \tilde{q}_{t,h}, \bar{K}_b^{(m),(g)} \rangle}{\sqrt{d}} + \ln\left(n_{\text{rem},t,b}^{(g)}\right), & n_{\text{rem},t,b}^{(g)} > 0 \\ -\infty, & n_{\text{rem},t,b}^{(g)} = 0 \end{cases}
-$$
-
-$$
-L_{\text{bg},t}^{(h)} = \ln \sum_{b=0}^{N_{\text{bg}} - 1} \exp\left(s_{t,h,b}^{\text{bg}}\right), \qquad u_{\text{bg},t}^{(h)} = \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t}^{(h)}\right) \bar{V}_b^{(m),(g)}
-$$
-
-#### Stage 4 — Calibrated Pre-Gate Online-LSE Partition Merge & ON/OFF Switch (`OnlineLSEBranchFusion`)
-
-In parallel, exact `BF16` block-sparse attention over selected tokens $\mathcal{T} _ t$ (causal tokens whose page belongs to $\mathcal{S} _ {t,g}$) yields exact branch output $u _ {\text{slc},t}^{(h)}$ and natural log-sum-exp $L _ {\text{slc},t}^{(h)}$:
-
-$$
-L_{\text{slc},t}^{(h)} = \ln \sum_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \exp\left(\frac{\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \rangle}{\sqrt{d}}\right), \qquad u_{\text{slc},t}^{(h)} = \sum_{j \in \mathcal{T}(\mathcal{S}_{t,g})} \exp\left(\frac{\langle \tilde{q}_{t,h}, \tilde{k}_{j,g} \rangle}{\sqrt{d}} - L_{\text{slc},t}^{(h)}\right) v_{j,g}
-$$
-
-Summing unselected tokens $N _ {\text{rem},t}^{(g)}$ across all super-blocks and letting $B _ {\text{slc}}$ denote the selected-token budget, horizon-remainder scaling $\gamma _ {\text{rem},t}^{(g)}$ prevents unbounded $O(N)$ unselected tail mass at `128k–256k+` from diluting sharp needle retrieval, while per-head query-gate calibration $\psi _ {t,h}$ (`FP32`, initialized at $\delta _ h = -2.0$ and $w _ {\psi,h} = 0$) compensates for intra-block compression variance:
-
-$$
-\gamma_{\text{rem},t}^{(g)} = \min\left(1, \frac{B_{\text{slc}}}{\max\left(1, N_{\text{rem},t}^{(g)}\right)}\right), \qquad \psi_{t,h} = \delta_h + \left\langle w_{\psi,h}, [\tilde{q}_{t,h} ; g_{t,h}] \right\rangle
+\begin{aligned}
+\bar{k}_u^{(0),(g)} &= \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} \tilde{k}_{j,g} \cr
+\bar{v}_u^{(0),(g)} &= \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} v_{j,g} \cr
+e_{K,u}^{(0),(g)} &= \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} \left\lVert \tilde{k}_{j,g} \right\rVert_2^2
+\end{aligned}
 $$
 
 $$
-\lambda_{\text{bg},t}^{(h)} = \begin{cases} \sigma\left(L_{\text{bg},t}^{(h)} + \ln\gamma_{\text{rem},t}^{(g)} + \psi_{t,h} - L_{\text{slc},t}^{(h)}\right), & N_{\text{rem},t}^{(g)} > 0 \land \mathrm{BG} = 1 \\ 0, & N_{\text{rem},t}^{(g)} = 0 \lor \mathrm{BG} = 0 \end{cases}
+\begin{aligned}
+\bar{k}_b^{(m),(g)} &= \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \bar{k}_u^{(0),(g)} \cr
+\bar{v}_b^{(m),(g)} &= \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \bar{v}_u^{(0),(g)} \cr
+e_{K,b}^{(m),(g)} &= \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u e_{K,u}^{(0),(g)}
+\end{aligned}
+$$
+
+#### Stage 3 — Disjoint Unselected Remainder & Second-Moment REM-Capped Log-Partition Score
+
+Excluding already-selected pages $\mathcal{S} _ {t,g}$ from super-block $\mathcal{P} _ b$ (`Complement Mask`, zero double-counting) and masking any super-block overlapping or succeeding the active prefill query tile start $t _ {\text{start}}$ (zero future leakage) yields disjoint remainder count $n _ {\text{rem},t,b}^{(g)}$. Adding trace-matched within-block logit variance $v _ {t,h,b}$ (`beta_var = 0.35`) under a smooth Random Energy Model (REM) upper envelope corrects unit-RMS key-mean norm collapse ($\lVert \bar{k} _ b^{(m),(g)} \rVert ^ 2$ below $e _ {K,b}^{(m),(g)}$):
+
+$$
+\begin{aligned}
+n_{\text{rem},t,b}^{(g)} &= \mathbb{I}\left[(b + 1) B_{\text{bg}} \le t_{\text{start}}\right] \sum_{p \in \mathcal{P}_b \setminus \mathcal{S}_{t,g}} v_p \cr
+\mu_{t,h,b} &= \frac{\left\langle \tilde{q}_{t,h}, \bar{k}_b^{(m),(g)} \right\rangle}{\sqrt{d}} \cr
+v_{t,h,b} &= \beta_{\text{var}} \frac{\left\lVert \tilde{q}_{t,h} \right\rVert_2^2}{d^2} \max\left(0, e_{K,b}^{(m),(g)} - \left\lVert \bar{k}_b^{(m),(g)} \right\rVert_2^2\right)
+\end{aligned}
 $$
 
 $$
-u_{\text{fused},t}^{(h)} = \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, \qquad y_t = W_O \mathrm{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
+s_{t,h,b}^{\text{bg}} = \begin{cases}
+\mu_{t,h,b} + \ln n_{\text{rem},t,b}^{(g)} + \frac{1}{2} v_{t,h,b}, & n_{\text{rem},t,b}^{(g)} > 0 \land v_{t,h,b} \le 2 \ln n_{\text{rem},t,b}^{(g)} \cr
+\mu_{t,h,b} + \sqrt{2 \ln\left(n_{\text{rem},t,b}^{(g)}\right) \cdot v_{t,h,b}}, & n_{\text{rem},t,b}^{(g)} > 0 \land v_{t,h,b} > 2 \ln n_{\text{rem},t,b}^{(g)} \cr
+-\infty, & n_{\text{rem},t,b}^{(g)} = 0
+\end{cases}
 $$
 
-- **Exact Partition-Merge Limit & Pre-Gate Placement**: When $\alpha _ h = 1$, $\gamma _ {\text{rem},t}^{(g)} = 1$, and $\psi _ {t,h} = 0$, the exact branch weight $1 - \lambda _ {\text{bg},t}^{(h)}$ recovers the exact two-partition softmax `Online-LSE` denominator identity in $O(1)$ register operations without re-scanning KV tokens:
+$$
+\begin{aligned}
+L_{\text{bg},t}^{(h)} &= \ln \sum_{b=0}^{N_{\text{bg}} - 1} \exp\left(s_{t,h,b}^{\text{bg}}\right) \cr
+u_{\text{bg},t}^{(h)} &= \sum_{b : n_{\text{rem},t,b}^{(g)} > 0} \exp\left(s_{t,h,b}^{\text{bg}} - L_{\text{bg},t}^{(h)}\right) \bar{v}_b^{(m),(g)}
+\end{aligned}
+$$
+
+#### Stage 4 — Selected-Page Concentration Hard Gate (`p_max`) & Pre-Gate Online-LSE Merge
+
+Peak selected probability mass $p _ {\max,t}^{(h)}$ is recovered in $O(1)$ registers from $s _ {\max,\text{slc},t}^{(h)}$ and $L _ {\text{slc},t}^{(h)}$. A piecewise-linear ReLU concentration gate (`tau_sharp = 0.25`, `m_sharp = 0.15`, `delta_bg = -1.25`) forces exact IEEE-754 zero ($\lambda _ {\text{bg},t}^{(h)} = 0$, plus immediate Triton CTA early-exit) on sharp retrieval/copy heads ($p _ {\max,t}^{(h)} \ge 0.25$), while fusing diffuse aggregation heads strictly before frozen `gate_proj` and `o_proj`:
 
 $$
-1 - \lambda_{\text{bg},t}^{(h)} = \frac{\exp\left(L_{\text{slc},t}^{(h)}\right)}{\exp\left(L_{\text{slc},t}^{(h)}\right) + \exp\left(L_{\text{bg},t}^{(h)}\right)}
+\begin{aligned}
+p_{\max,t}^{(h)} &= \exp\left(\min\left(0, s_{\max,\text{slc},t}^{(h)} - L_{\text{slc},t}^{(h)}\right)\right) \cr
+g_{\text{ent},t}^{(h)} &= \mathrm{clamp}\left(\frac{\tau_{\text{sharp}} - p_{\max,t}^{(h)}}{m_{\text{sharp}}}, 0, 1\right) \cr
+\lambda_{\text{bg},t}^{(h)} &= g_{\text{ent},t}^{(h)} \cdot \sigma\left(L_{\text{bg},t}^{(h)} + \delta_{\text{bg}} - L_{\text{slc},t}^{(h)}\right) \cr
+u_{\text{fused},t}^{(h)} &= \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)} \cr
+y_t &= W_O \mathrm{concat}_{h=0}^{31}\left(g_{t,h} \odot u_{\text{fused},t}^{(h)}\right)
+\end{aligned}
 $$
 
-Fusing $u _ {\text{slc},t}^{(h)}$ and $u _ {\text{bg},t}^{(h)}$ **strictly before** frozen multiplicative gating (`gate_proj`) and output projection $W _ O$ (`o_proj`) preserves the base `30.5B` layer's output subspace.
-
-- **Zero-Retraining `MUSE_SPARSE_BACKGROUND_SUMMARY=1|0` Switch**: Toggling `MUSE_SPARSE_BACKGROUND_SUMMARY=0` on the identical `NoPE-Indexer` checkpoint (`nope_indexer_bf16.safetensors` / `nope_indexer_fp8.safetensors` on [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)) sets $N _ {\text{bg}} = 0$ and $\lambda _ {\text{bg},t}^{(h)} = 0$ (so $u _ {\text{fused},t}^{(h)}$ equals $u _ {\text{slc},t}^{(h)}$), routing `100%` of the dynamic page budget to exact `P = 16` pages and bypassing summary cache allocation and fusion kernels altogether.
+- **Notation & Subscripts (`[Experimental] Background Summary`)**:
+  - $\tilde{q} _ {t,h}$, $\tilde{k} _ {j,g}$, $v _ {j,g}$, and $g _ {t,h} \in \mathbb{R}^{d}$: scaled `qk_norm` query (`3.87` factor), unit-RMS `qk_norm` key, value vector, and pre-output sigmoid gate (`gate_proj`) at head dimension $d = 128$.
+  - $r _ {\text{bg}}$, $C _ {\text{bg}}$, $m \ge 0$, $B _ {\text{bg}}$, and $N _ {\text{bg}}$: additive summary ratio $r _ {\text{bg}}$ (`0.125` default), summary slot cap $C _ {\text{bg}}$, minimal integer dyadic pyramid level $m$ with $\lceil N / (64 \cdot 2^m) \rceil \le C _ {\text{bg}}$, super-block token span $B _ {\text{bg}} = 64 \cdot 2^m$, and active summary block count $N _ {\text{bg}}$.
+  - $u$, $\mathcal{B} _ u$, $c _ u$, $b \in [0, N _ {\text{bg}} - 1]$, $\mathcal{G} _ b$, $C _ b$, and $\mathcal{P} _ b$: base `64`-token block index $u$ (token set $\mathcal{B} _ u$, valid count $c _ u = \min(64, N - 64u) \in [1, 64]$) and dyadic super-block index $b$ grouping $2^m$ base blocks $\mathcal{G} _ b$ with total valid token count $C _ b$ (summing $c _ u$ across $\mathcal{G} _ b$), covering up to $4 \cdot 2^m$ physical `P = 16` pages $\mathcal{P} _ b$.
+  - $\bar{k} _ b^{(m),(g)}$, $\bar{v} _ b^{(m),(g)}$, and $e _ {K,b}^{(m),(g)}$: super-block mean key, mean value, and mean squared Euclidean key energy $e _ K$ at dyadic level $m$ (`m = 0` denotes base `64`-token moments $\bar{k} _ u^{(0),(g)}$, $\bar{v} _ u^{(0),(g)}$, $e _ {K,u}^{(0),(g)}$).
+  - $t _ {\text{start}}$, $n _ {\text{rem},t,b}^{(g)}$, $\mu _ {t,h,b}$, $v _ {t,h,b}$, and $s _ {t,h,b}^{\text{bg}}$: active `16`-token prefill query tile start $t _ {\text{start}}$ (or $t$ during decode), disjoint unselected token count $n _ {\text{rem},t,b}^{(g)}$ outside $\mathcal{S} _ {t,g}$, mean dot-product logit $\mu _ {t,h,b}$, scaled within-block logit variance $v _ {t,h,b}$ ($\beta _ {\text{var}} = 0.35$), and REM-capped background log-mass score $s _ {t,h,b}^{\text{bg}}$.
+  - $s _ {\max,\text{slc},t}^{(h)}$, $L _ {\text{slc},t}^{(h)}$, $u _ {\text{slc},t}^{(h)}$, $L _ {\text{bg},t}^{(h)}$, $u _ {\text{bg},t}^{(h)}$, $p _ {\max,t}^{(h)}$, $g _ {\text{ent},t}^{(h)}$, $\lambda _ {\text{bg},t}^{(h)}$, $u _ {\text{fused},t}^{(h)}$, and $y _ t$: `Block-Sparse Attention` peak logit, log-sum-exp, and output vector; background log-sum-exp and output vector; peak selected probability mass $p _ {\max,t}^{(h)}$, concentration gate $g _ {\text{ent},t}^{(h)}$ ($\tau _ {\text{sharp}} = 0.25$, $m _ {\text{sharp}} = 0.15$), Online-LSE mixing weight $\lambda _ {\text{bg},t}^{(h)}$ ($\delta _ {\text{bg}} = -1.25$), fused pre-gate output $u _ {\text{fused},t}^{(h)}$, and final layer output $y _ t$.
+- **Zero-Retraining `MUSE_SPARSE_BACKGROUND_SUMMARY=0|1` Switch**: Toggling `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (default) or `MUSE_SPARSE_BG_BUDGET_RATIO=0` sets $N _ {\text{bg}} = 0$ and $\lambda _ {\text{bg},t}^{(h)} = 0$, returning bit-exact $u _ {\text{slc},t}^{(h)}$ and bypassing summary cache allocation and fusion kernels altogether.
 
 ### 5.2 Literature & Theoretical Provenance
 
-`Background Summary` synthesizes three established sparse-attention and exact softmax-partition principles, adapted specifically to `Muse-Glimmer-1.5-30B`'s frozen Global NoPE (`rope_theta = 0`) gated architecture:
+`NoPE-Indexer` and `[Experimental] Background Summary` synthesize three established sparse-attention and exact softmax-partition principles, adapted specifically to `Muse-Glimmer-1.5-30B`'s frozen Global NoPE (`rope_theta = 0`) gated architecture:
 
-- **Coarse-Compression + Fine-Selection Branch Decomposition & Intra-Block Slot MLP**: Builds on **DeepSeek Native Sparse Attention (NSA)** (Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025) and **InfLLM-v2** (2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)) — simplified from three branches to two on Global NoPE layers (since `39/52` layers already run hardware `SWA-2048` local attention) and augmented with learnable `64`-slot intra-block positional embeddings $E _ K$ and $E _ V$ to preserve token order under NoPE (`rope_theta = 0`).
-- **Value-Driven Salience Pooling, Unnormalized Key Cumulant Bound, & Parameter-Free Dyadic Pyramid**: Value-salience weighting draws on **Dynamic Mask Attention (DMA)** (2025, [arXiv:2508.02124](https://arxiv.org/abs/2508.02124)) and **Dynamic Memory Compression (DMC)** (Nawrot et al., 2024, [arXiv:2403.09636](https://arxiv.org/abs/2403.09636), ICML 2024), keeping compressed keys unnormalized to satisfy Jensen's log-sum-exp cumulant bound without post-pooling `qk_norm` distortion, and extending fixed `64`-token pooling to `128k–1M` contexts via a parameter-free dyadic $64 \cdot 2^m$ pyramid.
-- **Disjoint Complement Masking, $+\ln n _ {\text{rem}}$ Multiplicity Bias, & Pre-Gate `Online-LSE` Partition Merge**: Two-partition log-sum-exp rescaling follows **Online Softmax** (Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)) and **FlashAttention** (Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022), combined with cluster-cardinality log-mass compensation $+\ln n _ {\text{rem}}$ from **Clustered / Multipole Attention** (Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825); Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)) — adding strict complement masking to exclude selected pages $\mathcal{S} _ {t,g}$ from super-block $\mathcal{P} _ b$ (zero double-counting) and fusing strictly before frozen multiplicative `gate_proj`.
+- **Coarse-Compression + Fine-Selection Branch Decomposition**: Builds on **DeepSeek Native Sparse Attention (NSA)** (Yuan et al., 2025, [arXiv:2502.11089](https://arxiv.org/abs/2502.11089), ACL 2025) and **InfLLM-v2** (2025, [arXiv:2509.24663](https://arxiv.org/abs/2509.24663)) — simplified from three branches to two on Global NoPE layers (since `39/52` layers already run hardware `SWA-2048` local attention) and paired with an additive `+r_bg` summary budget that never deducts exact `P = 16` pages.
+- **Unnormalized Key Cumulant Bound, Second-Moment Partition Correction, & Parameter-Free Dyadic Pyramid**: Builds on **Dynamic Mask Attention (DMA)** (2025, [arXiv:2508.02124](https://arxiv.org/abs/2508.02124)) and **Dynamic Memory Compression (DMC)** (Nawrot et al., 2024, [arXiv:2403.09636](https://arxiv.org/abs/2403.09636), ICML 2024), keeping compressed keys unnormalized while compensating unit-RMS key-mean norm collapse via exact dyadic key-energy $e _ K$ second-moment cumulants across a parameter-free $64 \cdot 2^m$ pyramid.
+- **Disjoint Complement Masking, $+\ln n _ {\text{rem}}$ Multiplicity Bias, & Pre-Gate `Online-LSE` Partition Merge**: Two-partition log-sum-exp rescaling follows **Online Softmax** (Milakov & Gimelshein, 2018, [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)) and **FlashAttention** (Dao et al., 2022, [arXiv:2205.14135](https://arxiv.org/abs/2205.14135), NeurIPS 2022), combined with cluster-cardinality log-mass compensation $+\ln n _ {\text{rem}}$ from **Clustered / Multipole Attention** (Vyas et al., NeurIPS 2020, [arXiv:2007.04825](https://arxiv.org/abs/2007.04825); Kang et al., [arXiv:2310.11960](https://arxiv.org/abs/2310.11960)) — adding strict complement masking to exclude selected pages $\mathcal{S} _ {t,g}$ from super-block $\mathcal{P} _ b$ (zero double-counting), $p _ {\max}$ concentration hard-gating (zero needle dilution), and pre-`gate_proj` fusion.

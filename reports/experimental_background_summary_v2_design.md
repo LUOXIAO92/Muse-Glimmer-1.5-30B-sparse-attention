@@ -33,7 +33,10 @@ Given sequence length $N$, exact token budget $B _ {\text{exact}}$ (in `P = 16` 
 2. **Exact-Page Invariance ($N > B _ {\text{exact}}$)**:
 
 $$
-P_{\text{exact}} = \left\lfloor \frac{B_{\text{exact}}}{16} \right\rfloor, \qquad P_{\text{dyn}} = P_{\text{exact}} - P_{\text{anc}}
+\begin{aligned}
+P_{\text{exact}} &= \left\lfloor \frac{B_{\text{exact}}}{16} \right\rfloor \cr
+P_{\text{dyn}} &= P_{\text{exact}} - P_{\text{anc}}
+\end{aligned}
 $$
 
 Both $P _ {\text{exact}}$ and $P _ {\text{dyn}}$ are **100% invariant** to $r _ {\text{bg}}$ (full `256` pages / `224` dynamic pages at `4,096`; full `64` pages / `48` dynamic pages at `1,024`), guaranteeing zero exact-page cannibalization.
@@ -42,11 +45,13 @@ Both $P _ {\text{exact}}$ and $P _ {\text{dyn}}$ are **100% invariant** to $r _ 
 4. **Minimal Dyadic Level for `bg_budget_ratio > 0`**: Allocate additive summary cap $C _ {\text{bg}}$ and choose the minimal integer dyadic level $m \ge 0$ satisfying exact integer ceiling division (zero floating-point `log2` boundary rounding bugs):
 
 $$
-C_{\text{bg}} = \max\left(16, \mathrm{round}\left(B_{\text{exact}} \cdot r_{\text{bg}}\right)\right), \qquad m = \min\left(k \in \mathbb{Z}_{\ge 0} : \left\lceil \frac{N}{64 \cdot 2^k} \right\rceil \le C_{\text{bg}}\right)
-$$
-
-$$
-B_{\text{bg}} = 64 \cdot 2^m, \qquad N_{\text{bg}} = \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{bg}}, \qquad S_{\text{active}} = 16 P_{\text{exact}} + N_{\text{bg}}
+\begin{aligned}
+C_{\text{bg}} &= \max\left(16, \mathrm{round}\left(B_{\text{exact}} \cdot r_{\text{bg}}\right)\right) \cr
+m &= \min\left(k \in \mathbb{Z}_{\ge 0} : \left\lceil \frac{N}{64 \cdot 2^k} \right\rceil \le C_{\text{bg}}\right) \cr
+B_{\text{bg}} &= 64 \cdot 2^m \cr
+N_{\text{bg}} &= \left\lceil \frac{N}{B_{\text{bg}}} \right\rceil \le C_{\text{bg}} \cr
+S_{\text{active}} &= 16 P_{\text{exact}} + N_{\text{bg}}
+\end{aligned}
 $$
 
 #### Granularity Scaling Table (`B_exact = 4,096` and `B_exact = 1,024`)
@@ -69,7 +74,11 @@ $$
 Background Summary v2 eliminates **all** trainable `128x128` MLPs (`0` trainable parameters vs `229,632` FP32 parameters per layer in v1). For each base `64`-token block $u$ with valid token count $c _ u = \min(64, N - 64u)$ and KV head $g$, a single-pass streaming Triton kernel extracts three exact moments:
 
 $$
-\bar{k}_u^{(0),(g)} = \frac{1}{c_u} \sum_{j \in B_u} \tilde{k}_{j,g}, \qquad \bar{v}_u^{(0),(g)} = \frac{1}{c_u} \sum_{j \in B_u} v_{j,g}, \qquad e_{K,u}^{(0),(g)} = \frac{1}{c_u} \sum_{j \in B_u} \left\|\tilde{k}_{j,g}\right\|_2^2
+\begin{aligned}
+\bar{k}_u^{(0),(g)} &= \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} \tilde{k}_{j,g} \cr
+\bar{v}_u^{(0),(g)} &= \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} v_{j,g} \cr
+e_{K,u}^{(0),(g)} &= \frac{1}{c_u} \sum_{j \in \mathcal{B}_u} \left\lVert \tilde{k}_{j,g} \right\rVert_2^2
+\end{aligned}
 $$
 
 The extra scalar energy $e _ K$ occupies **`4 B` per `block64` per KV head** (`8 B` per 64 tokens across 2 KV heads = `16 KB` per layer at `128k` tokens, `208 KB` total across all 13 Global layers!).
@@ -79,13 +88,20 @@ The extra scalar energy $e _ K$ occupies **`4 B` per `block64` per KV head** (`8
 When $2^m$ base blocks $u \in \mathcal{G} _ b$ are pooled by valid token counts (`C_b = sum_{u in G_b} c_u`) into super-block $b$, linearity of expectation preserves the **exact** super-block second moment at every dyadic level $m \ge 0$:
 
 $$
-\bar{k}_b^{(m),(g)} = \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \bar{k}_u^{(0),(g)}, \qquad \bar{v}_b^{(m),(g)} = \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \bar{v}_u^{(0),(g)}, \qquad e_{K,b}^{(m),(g)} = \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u e_{K,u}^{(0),(g)}
+\begin{aligned}
+\bar{k}_b^{(m),(g)} &= \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \bar{k}_u^{(0),(g)} \cr
+\bar{v}_b^{(m),(g)} &= \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \bar{v}_u^{(0),(g)} \cr
+e_{K,b}^{(m),(g)} &= \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u e_{K,u}^{(0),(g)}
+\end{aligned}
 $$
 
 Consequently, the trace of the true within-super-block key covariance matrix automatically decomposes into intra-block64 variance plus inter-block64 centroid spread with zero approximation error:
 
 $$
-\mathrm{tr}\left(\Sigma_{K,b}^{(m),(g)}\right) = e_{K,b}^{(m),(g)} - \left\|\bar{k}_b^{(m),(g)}\right\|_2^2 = \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \left(e_{K,u}^{(0),(g)} - \left\|\bar{k}_u^{(0),(g)}\right\|_2^2\right) + \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \left\|\bar{k}_u^{(0),(g)} - \bar{k}_b^{(m),(g)}\right\|_2^2 \ge 0
+\begin{aligned}
+\mathrm{tr}\left(\Sigma_{K,b}^{(m),(g)}\right) &= e_{K,b}^{(m),(g)} - \left\lVert \bar{k}_b^{(m),(g)} \right\rVert_2^2 \cr
+&= \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \left(e_{K,u}^{(0),(g)} - \left\lVert \bar{k}_u^{(0),(g)} \right\rVert_2^2\right) + \frac{1}{C_b} \sum_{u \in \mathcal{G}_b} c_u \left\lVert \bar{k}_u^{(0),(g)} - \bar{k}_b^{(m),(g)} \right\rVert_2^2 \ge 0
+\end{aligned}
 $$
 
 #### Trace-Matched Second-Moment Cumulant & Random Energy Model (REM) Envelope
@@ -93,19 +109,29 @@ $$
 Let $s _ j$ denote individual attention logits `dot(q_tilde, k_tilde_j) / sqrt(d)` inside super-block $b$. Expanding the log-partition sum via its cumulant generating function yields:
 
 $$
-\ln \sum_{j \in B_b} e^{s_j} = \ln n_b + \mu_{t,h,b} + \frac{1}{2} \sigma_{t,h,b}^2 + \cdots, \qquad \mu_{t,h,b} = \frac{\langle \tilde{q}_{t,h}, \bar{k}_b^{(m),(g)} \rangle}{\sqrt{d}}
+\begin{aligned}
+\mu_{t,h,b} &= \frac{\left\langle \tilde{q}_{t,h}, \bar{k}_b^{(m),(g)} \right\rangle}{\sqrt{d}} \cr
+\ln \sum_{j \in B_b} e^{s_j} &= \ln n_b + \mu_{t,h,b} + \frac{1}{2} \sigma_{t,h,b}^2 + \cdots
+\end{aligned}
 $$
 
 Under an isotropic trace-matched within-block key covariance (`Sigma_{K,b} ~= (tr(Sigma_{K,b}) / d) * I_d`), the expected within-block logit variance for query $\tilde{q} _ {t,h}$ is dimensionally exact (one $1/d$ factor from the attention dot-product scale $1/\sqrt{d}$ squared, and one $1/d$ factor converting total trace variance to per-coordinate variance):
 
 $$
-\hat{\sigma}_{t,h,b}^2 = \frac{\|\tilde{q}_{t,h}\|_2^2}{d} \cdot \frac{\max\left(0, e_{K,b}^{(m),(g)} - \|\bar{k}_b^{(m),(g)}\|_2^2\right)}{d} = \frac{\|\tilde{q}_{t,h}\|_2^2}{d^2} \max\left(0, e_{K,b}^{(m),(g)} - \|\bar{k}_b^{(m),(g)}\|_2^2\right)
+\begin{aligned}
+\hat{\sigma}_{t,h,b}^2 &= \frac{\left\lVert \tilde{q}_{t,h} \right\rVert_2^2}{d} \cdot \frac{\max\left(0, e_{K,b}^{(m),(g)} - \left\lVert \bar{k}_b^{(m),(g)} \right\rVert_2^2\right)}{d} \cr
+&= \frac{\left\lVert \tilde{q}_{t,h} \right\rVert_2^2}{d^2} \max\left(0, e_{K,b}^{(m),(g)} - \left\lVert \bar{k}_b^{(m),(g)} \right\rVert_2^2\right)
+\end{aligned}
 $$
 
-Notice that for unit-RMS queries and independent unit-RMS keys ($\|\tilde{q}\| _ 2^2 = d$, $e _ K = d$, mean squared norm `||k_bar||^2 ~= d / n_b`), this reduces to `sigma_b^2 = 1 - 1 / n_b`, matching the exact empirical sample variance. For `Muse-Glimmer-1.5-30B`'s large query scale (`qk_scale_factor = 3.87`, where $\hat{\sigma} _ b$ can exceed the finite-sample Random Energy Model condensation threshold `sigma_c = sqrt(2 * ln(n_rem))`), an uncapped quadratic term $+\frac{1}{2}\hat{\sigma} _ b^2$ slightly overshoots the finite-sample extreme-value bound `sigma_b * sqrt(2 * ln(n_rem))`. Applying the `C^1`-smooth Random Energy Model upper envelope (continuous value and first derivative at $v = 2 \ln n _ {\text{rem}}$) with scaling $\beta _ {\text{var}} \ge 0$ (default `1.0`) gives:
+Notice that for unit-RMS queries and independent unit-RMS keys ($\lVert \tilde{q} \rVert ^ 2 = d$, $e _ K = d$, mean squared norm `||k_bar||^2 ~= d / n_b`), this reduces to `sigma_b^2 = 1 - 1 / n_b`, matching the exact empirical sample variance. For `Muse-Glimmer-1.5-30B`'s large query scale (`qk_scale_factor = 3.87`, where $\hat{\sigma} _ b$ can exceed the finite-sample Random Energy Model condensation threshold `sigma_c = sqrt(2 * ln(n_rem))`), an uncapped quadratic term $+\frac{1}{2}\hat{\sigma} _ b^2$ slightly overshoots the finite-sample extreme-value bound `sigma_b * sqrt(2 * ln(n_rem))`. Applying the `C^1`-smooth Random Energy Model upper envelope (continuous value and first derivative at $v = 2 \ln n _ {\text{rem}}$) with scaling $\beta _ {\text{var}} \ge 0$ (default `1.0`) defines $v _ {t,h,b}$ as $\beta _ {\text{var}}$ times $\hat{\sigma} _ {t,h,b}^2$:
 
 $$
-v_{t,h,b} = \beta_{\text{var}} \hat{\sigma}_{t,h,b}^2, \qquad s_{t,h,b}^{\text{bg}} = \begin{cases} \mu_{t,h,b} + \ln n_{\text{rem},t,b}^{(g)} + \frac{1}{2} v_{t,h,b}, & v_{t,h,b} \le 2 \ln n_{\text{rem},t,b}^{(g)} \\ \mu_{t,h,b} + \sqrt{2 \ln\left(n_{\text{rem},t,b}^{(g)}\right) \cdot v_{t,h,b}}, & v_{t,h,b} > 2 \ln n_{\text{rem},t,b}^{(g)} \end{cases}
+s_{t,h,b}^{\text{bg}} = \begin{cases}
+\mu_{t,h,b} + \ln n_{\text{rem},t,b}^{(g)} + \frac{1}{2} v_{t,h,b}, & n_{\text{rem},t,b}^{(g)} > 0 \land v_{t,h,b} \le 2 \ln n_{\text{rem},t,b}^{(g)} \cr
+\mu_{t,h,b} + \sqrt{2 \ln\left(n_{\text{rem},t,b}^{(g)}\right) \cdot v_{t,h,b}}, & n_{\text{rem},t,b}^{(g)} > 0 \land v_{t,h,b} > 2 \ln n_{\text{rem},t,b}^{(g)} \cr
+-\infty, & n_{\text{rem},t,b}^{(g)} = 0
+\end{cases}
 $$
 
 for every super-block with disjoint unselected token count $n _ {\text{rem},t,b}^{(g)} > 0$ (and $-\infty$ when $n _ {\text{rem},t,b}^{(g)} = 0$). When $n _ {\text{rem}} = 1$, $2\ln 1 = 0$, so the variance correction vanishes identically.
@@ -132,11 +158,17 @@ $$
 Background Summary v2 gates pre-gate Online-LSE fusion via a ReLU hinge (supporting `peak_mass` default, optional `normalized_entropy` using `H_slc / ln(B_exact)`, or `hybrid` elementwise minimum):
 
 $$
-g_{\text{ent},t}^{(h)} = \mathrm{clamp}\left(\frac{\tau_{\text{sharp}} - p_{\max,t}^{(h)}}{m_{\text{hinge}}}, 0, 1\right), \qquad \lambda_{\text{bg},t}^{(h)} = g_{\text{ent},t}^{(h)} \cdot \sigma\left(L_{\text{bg},t}^{(h)} + \delta_h - L_{\text{slc},t}^{(h)}\right)
+\begin{aligned}
+g_{\text{ent},t}^{(h)} &= \mathrm{clamp}\left(\frac{\tau_{\text{sharp}} - p_{\max,t}^{(h)}}{m_{\text{hinge}}}, 0, 1\right) \cr
+\lambda_{\text{bg},t}^{(h)} &= g_{\text{ent},t}^{(h)} \cdot \sigma\left(L_{\text{bg},t}^{(h)} + \delta_h - L_{\text{slc},t}^{(h)}\right)
+\end{aligned}
 $$
 
 $$
-u_{\text{fused},t}^{(h)} = \begin{cases} u_{\text{slc},t}^{(h)}, & \lambda_{\text{bg},t}^{(h)} = 0 \lor N_{\text{rem},t}^{(g)} = 0 \lor r_{\text{bg}} = 0 \\ \left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, & \text{otherwise} \end{cases}
+u_{\text{fused},t}^{(h)} = \begin{cases}
+u_{\text{slc},t}^{(h)}, & \lambda_{\text{bg},t}^{(h)} = 0 \lor N_{\text{rem},t}^{(g)} = 0 \lor r_{\text{bg}} = 0 \cr
+\left(1 - \lambda_{\text{bg},t}^{(h)}\right) u_{\text{slc},t}^{(h)} + \lambda_{\text{bg},t}^{(h)} u_{\text{bg},t}^{(h)}, & \text{otherwise}
+\end{cases}
 $$
 
 Default thresholds (`tau_sharp = 0.25`, `margin_sharp = 0.15`) provide three crisp operational regimes:

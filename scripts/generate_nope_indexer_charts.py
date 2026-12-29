@@ -2971,7 +2971,7 @@ def render_background_summary_svg(out_path: Path) -> None:
     parts: list[str] = [
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 860" width="900" height="860" role="img" aria-labelledby="bg-sum-title bg-sum-desc">',
         '  <title id="bg-sum-title">Global NoPE Layer Block Architecture with Switchable Background Summary</title>',
-        '  <desc id="bg-sum-desc">Formula-free bottom-to-top block-flow schematic of the 13 Global NoPE layers showing Routing, Exact KV, Switchable Background Summary, Gate Bypass, Online-LSE Merge, and Residual connections.</desc>',
+        '  <desc id="bg-sum-desc">Formula-free bottom-to-top block-flow schematic of the 13 Global NoPE layers showing NoPE-Indexer Routing into BF16 KV Cache, Block-Sparse Attention, Switchable Background Summary, Gate Bypass, Online-LSE Merge, and Residual connections.</desc>',
         "  <defs>",
         '    <marker id="arr-dark" viewBox="0 0 10 10" refX="7.0" refY="5.0" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">',
         '      <path d="M 0.5 1.0 L 9.5 5.0 L 0.5 9.0 z" fill="#1E293B"/>',
@@ -2987,14 +2987,14 @@ def render_background_summary_svg(out_path: Path) -> None:
     parts.append(_svg_rect(1, 1, 898, 858, fill="none", stroke="#CBD5E1", sw=1.4, rx=11.5))
 
     # ==========================================================================
-    # OUTER 13x LAYER FRAME (Vaswani Nx container: x=92..876, y=68..780)
+    # OUTER 13x LAYER FRAME (Vaswani Nx container: x=92..876, y=68..784)
     # ==========================================================================
-    parts.append('  <!-- Outer 13x Global NoPE Layer Frame -->')
+    parts.append("  <!-- Outer 13x Global NoPE Layer Frame -->")
     parts.append(
-        '  <rect x="94.5" y="71" width="784" height="712" rx="20" fill="#0F172A" fill-opacity="0.05"/>'
+        '  <rect x="94.5" y="71" width="784" height="716" rx="20" fill="#0F172A" fill-opacity="0.05"/>'
     )
     parts.append(
-        _svg_rect(92, 68, 784, 712, fill="#F3F4F6", stroke="#1E293B", sw=2.3, rx=20)
+        _svg_rect(92, 68, 784, 716, fill="#F3F4F6", stroke="#1E293B", sw=2.3, rx=20)
     )
     parts.append(
         _svg_text(46, 418, "13×", size=23, fill="#0F172A", weight="bold", anchor="middle")
@@ -3007,15 +3007,15 @@ def render_background_summary_svg(out_path: Path) -> None:
     )
 
     # ==========================================================================
-    # SWITCHABLE BACKGROUND SUMMARY SUB-CONTAINER (Lane 3: x=506..716, y=374..612)
+    # SWITCHABLE BACKGROUND SUMMARY SUB-CONTAINER (Lane 3: x=520..722, y=354..626)
     # ==========================================================================
-    parts.append('  <!-- Switchable Background Summary Sub-Container -->')
+    parts.append("  <!-- Switchable Background Summary Sub-Container -->")
     parts.append(
         _svg_rect(
-            506,
-            374,
-            210,
-            238,
+            520,
+            354,
+            202,
+            272,
             fill="#FAF5FF",
             stroke="#6D28D9",
             sw=1.8,
@@ -3023,13 +3023,13 @@ def render_background_summary_svg(out_path: Path) -> None:
             dash="6,4",
         )
     )
-    # Clean top-right corner header inside the dashed container (right of x=560 exit shaft):
+    # Clean top-right corner header inside the dashed container (right of x=562 exit shaft):
     parts.append(
         _svg_text(
-            635,
-            394,
+            644,
+            373,
             "Experimental BG Summary",
-            size=9.3,
+            size=9.2,
             fill="#5B21B6",
             weight="bold",
             anchor="middle",
@@ -3037,10 +3037,10 @@ def render_background_summary_svg(out_path: Path) -> None:
     )
     parts.append(
         _svg_text(
-            635,
-            409,
+            644,
+            387,
             "(Default OFF)",
-            size=9.2,
+            size=9.1,
             fill="#6D28D9",
             weight="bold",
             anchor="middle",
@@ -3048,117 +3048,158 @@ def render_background_summary_svg(out_path: Path) -> None:
     )
 
     # ==========================================================================
-    # DATAFLOW ARROWS & JUNCTIONS (Drawn beneath module borders or terminating cleanly)
+    # DATAFLOW ARROWS & JUNCTIONS (Zero Crossing Planar KV-Gather Routing)
     # ==========================================================================
-    parts.append('  <!-- Bottom-to-Top Orthogonal Rounded-Corner Dataflow Arrows -->')
+    parts.append("  <!-- Bottom-to-Top Orthogonal Rounded-Corner Dataflow Arrows -->")
 
     # 1. Hidden States -> Input RMSNorm + Left-Rail Residual Bypass up to Circle (+)
-    parts.append(_svg_ortho_arrow([(498, 804), (498, 748)]))
-    parts.append('  <circle cx="498" cy="764" r="3.5" fill="#1E293B"/>')
+    parts.append(_svg_ortho_arrow([(498, 806), (498, 752)]))
+    parts.append('  <circle cx="498" cy="768" r="3.5" fill="#1E293B"/>')
     parts.append(
         _svg_ortho_arrow(
-            [(498, 764), (116, 764), (116, 98), (483, 98)],
+            [(498, 768), (114, 768), (114, 96), (483, 96)],
             r=12.0,
         )
     )
 
-    # 2. Fan-out Bus from Input RMSNorm (y=710) to the parallel vertical lanes (y=686)
-    parts.append('  <line x1="498" y1="710" x2="498" y2="686" stroke="#1E293B" stroke-width="2.0" stroke-linecap="round"/>')
-    parts.append('  <circle cx="498" cy="686" r="3.3" fill="#1E293B"/>')
-    parts.append('  <circle cx="394" cy="686" r="3.3" fill="#1E293B"/>')
-    # To Lane 1: NoPE-Indexer (center x=214)
-    parts.append(_svg_ortho_arrow([(498, 686), (214, 686), (214, 660)], r=9.0))
-    # To Lane 2: Q / K / V Linear (center x=394)
-    parts.append(_svg_ortho_arrow([(394, 686), (394, 660)]))
-    # To Lane 4: Gate Linear (center x=799)
-    parts.append(_svg_ortho_arrow([(498, 686), (799, 686), (799, 660)], r=9.0))
-
-    # 3. Lane 1 Internal Arrows (Routing Lane: x=214)
-    parts.append(_svg_ortho_arrow([(214, 622), (214, 560)]))
-    parts.append(_svg_ortho_arrow([(214, 522), (214, 460)]))
-    # Top-K Page Select -> Exact Page Attention (solid)
-    parts.append(_svg_ortho_arrow([(288, 441), (316, 441)]))
-    # Top-K Page Select -> Background Attention (dashed complement mask with clean bridge hop over x=436)
+    # 2. Fan-out Bus from Input RMSNorm (y=714) to the parallel vertical lanes (y=692)
     parts.append(
-        '  <path d="M 214 422 L 214 401 Q 214 394 221 394 L 429.5 394 A 6.5 6.5 0 0 1 442.5 394'
-        ' L 475 394 Q 482 394 482 401 L 482 425 Q 482 432 489 432 L 521.4 432"'
+        '  <line x1="498" y1="714" x2="498" y2="692" stroke="#1E293B" stroke-width="2.0" stroke-linecap="round"/>'
+    )
+    parts.append('  <circle cx="498" cy="692" r="3.3" fill="#1E293B"/>')
+    parts.append('  <circle cx="400" cy="692" r="3.3" fill="#1E293B"/>')
+    # To Lane 1: NoPE-Indexer (center x=202)
+    parts.append(_svg_ortho_arrow([(498, 692), (202, 692), (202, 672)], r=9.0))
+    # To Lane 2: Q / K / V Linear (center x=400)
+    parts.append(_svg_ortho_arrow([(400, 692), (400, 672)]))
+    # To Lane 4: Gate Linear (center x=802)
+    parts.append(_svg_ortho_arrow([(498, 692), (802, 692), (802, 672)], r=9.0))
+
+    # 3. Lane 1 Internal Arrows (Routing Lane: center x=202)
+    parts.append(_svg_ortho_arrow([(202, 634), (202, 602)]))
+    parts.append(_svg_ortho_arrow([(202, 564), (202, 532)]))
+    # Top-K Page Select --(Page IDs)--> BF16 KV Cache (horizontal address/gather wire, zero crossing)
+    parts.append(_svg_ortho_arrow([(274, 513), (334, 513)]))
+    # Top-K Page Select --(Complement Mask)--> Background Attention (dashed purple)
+    parts.append(
+        '  <path d="M 202 494 L 202 381 Q 202 374 209 374 L 429.5 374 A 6.5 6.5 0 0 1 442.5 374'
+        ' L 491 374 Q 498 374 498 381 L 498 402 Q 498 409 505 409 L 533.4 409"'
         ' fill="none" stroke="#6D28D9" stroke-width="1.9" stroke-dasharray="5.5,3.8"'
         ' stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-purple)"/>'
     )
 
-    # 4. Lane 2 Internal Arrows (Exact KV Lane: x=394)
-    parts.append(_svg_ortho_arrow([(394, 622), (394, 596)]))
-    # From QK Norm: direct Q bypass (x=328) + KV through BF16 KV Cache (x=408) -> Exact Page Attention
-    parts.append(_svg_ortho_arrow([(328, 558), (328, 460)]))
-    parts.append(_svg_ortho_arrow([(408, 558), (408, 532)]))
-    parts.append(_svg_ortho_arrow([(408, 494), (408, 460)]))
+    # 4. Lane 2 Internal Arrows (Block-Sparse Attention & BF16 KV Cache)
+    parts.append(_svg_ortho_arrow([(400, 634), (400, 610)]))
+    # QK Norm --(K, V)--> BF16 KV Cache (write wire)
+    parts.append(_svg_ortho_arrow([(396, 572), (396, 532)]))
+    # BF16 KV Cache --(Selected K, V)--> Block-Sparse Attention (single gathered KV feed)
+    parts.append(_svg_ortho_arrow([(396, 494), (396, 436)]))
+    # QK Norm --(Q)--> Block-Sparse Attention + branch --(Q)--> Background Attention
+    parts.append(_svg_ortho_arrow([(468, 572), (468, 436)]))
+    parts.append('  <circle cx="468" cy="476" r="3.2" fill="#1E293B"/>')
+    parts.append(_svg_ortho_arrow([(468, 476), (502, 476), (502, 426), (536, 426)], r=7.0))
 
-    # 5. Q / K / V Feed from QK Norm (right edge x=472, y=577) into Background Summary
-    parts.append(_svg_ortho_arrow([(472, 577), (524, 577)]))
-    parts.append('  <circle cx="493" cy="577" r="3.2" fill="#1E293B"/>')
-    parts.append(_svg_ortho_arrow([(493, 577), (493, 448), (524, 448)], r=7.0))
+    # 5. QK Norm --(K, V)--> 64-Token Mean Pool (horizontal write branch into Background Summary)
+    parts.append(_svg_ortho_arrow([(480, 591), (536, 591)]))
 
-    # 6. Lane 3 Internal Arrows (Background Summary: center x=608)
-    parts.append(_svg_ortho_arrow([(608, 558), (608, 528)]))
-    parts.append(_svg_ortho_arrow([(608, 490), (608, 460)]))
+    # 6. Lane 3 Internal Arrows (Background Summary: center x=620)
+    parts.append(_svg_ortho_arrow([(620, 572), (620, 523)]))
+    parts.append(_svg_ortho_arrow([(620, 485), (620, 436)]))
 
-    # 7. Symmetric Convergence into Online-LSE Merge (x=436 from Exact, x=560 from Background)
-    parts.append(_svg_ortho_arrow([(436, 422), (436, 344)]))
-    parts.append(_svg_ortho_arrow([(560, 422), (560, 344)]))
+    # 7. Symmetric Convergence into Online-LSE Merge (x=436 from Block-Sparse, x=562 from Background)
+    parts.append(_svg_ortho_arrow([(436, 398), (436, 336)]))
+    parts.append(_svg_ortho_arrow([(562, 398), (562, 336)]))
 
-    # 8. Lane 4 Internal Arrows (Gate Bypass Lane: x=799 -> Multiplicative Circle)
-    parts.append(_svg_ortho_arrow([(799, 622), (799, 532)]))
-    parts.append(_svg_ortho_arrow([(799, 494), (799, 268), (513, 268)], r=11.0))
+    # 8. Lane 4 Internal Arrows (Gate Bypass Lane: x=802 -> Multiplicative Circle)
+    parts.append(_svg_ortho_arrow([(802, 634), (802, 532)]))
+    parts.append(_svg_ortho_arrow([(802, 494), (802, 260), (513, 260)], r=11.0))
 
     # 9. Upper Convergence Spine Arrows (x=498)
-    parts.append(_svg_ortho_arrow([(498, 306), (498, 283)]))
-    parts.append(_svg_ortho_arrow([(498, 253), (498, 230)]))
-    parts.append(_svg_ortho_arrow([(498, 194), (498, 171)]))
-    parts.append(_svg_ortho_arrow([(498, 135), (498, 113)]))
-    parts.append(_svg_ortho_arrow([(498, 83), (498, 52)]))
+    parts.append(_svg_ortho_arrow([(498, 298), (498, 275)]))
+    parts.append(_svg_ortho_arrow([(498, 245), (498, 226)]))
+    parts.append(_svg_ortho_arrow([(498, 190), (498, 169)]))
+    parts.append(_svg_ortho_arrow([(498, 133), (498, 111)]))
+    parts.append(_svg_ortho_arrow([(498, 81), (498, 52)]))
+
+    # ==========================================================================
+    # WIRE LABELS (Crisp Architectural Signal Names, Zero Formula Symbols)
+    # ==========================================================================
+    parts.append("  <!-- Signal Wire Labels -->")
+    parts.append(
+        _svg_text(302, 505, "Page IDs", size=9.2, fill="#0F172A", weight="bold", anchor="middle")
+    )
+    parts.append(
+        _svg_text(
+            316, 366, "Complement Mask", size=9.2, fill="#6D28D9", weight="bold", anchor="middle"
+        )
+    )
+    parts.append(
+        _svg_text(388, 469, "Selected K, V", size=9.3, fill="#0F172A", weight="bold", anchor="end")
+    )
+    parts.append(
+        _svg_text(388, 556, "K, V", size=9.3, fill="#0F172A", weight="bold", anchor="end")
+    )
+    parts.append(
+        _svg_text(500, 583, "K, V", size=9.2, fill="#0F172A", weight="bold", anchor="middle")
+    )
+    parts.append(
+        _svg_text(461, 460, "Q", size=9.5, fill="#0F172A", weight="bold", anchor="end")
+    )
+    parts.append(
+        _svg_text(492, 491, "Q", size=9.5, fill="#0F172A", weight="bold", anchor="middle")
+    )
 
     # ==========================================================================
     # MODULE BLOCKS & OPERATOR CIRCLES (Strict Zero-Formula 1-4 Word Module Labels)
     # ==========================================================================
-    parts.append('  <!-- Bottom Entry & Input Normalization -->')
+    parts.append("  <!-- Bottom Entry & Input Normalization -->")
     parts.extend(
-        _svg_vaswani_box("box-hidden-states", 413, 804, 170, 38, "Hidden States", fill="#E2E8F0")
+        _svg_vaswani_box("box-hidden-states", 413, 806, 170, 38, "Hidden States", fill="#E2E8F0")
     )
     parts.extend(
-        _svg_vaswani_box("box-input-norm", 408, 710, 180, 38, "Input RMSNorm", fill="#FEF9C3")
-    )
-
-    parts.append('  <!-- Lane 1: Routing Lane (Sky Blue #BAE6FD) -->')
-    parts.extend(
-        _svg_vaswani_box("box-nope-indexer", 140, 622, 148, 38, "NoPE-Indexer", fill="#BAE6FD")
-    )
-    parts.extend(
-        _svg_vaswani_box("box-index-cache", 140, 522, 148, 38, "INT4 Index Cache", fill="#BAE6FD")
-    )
-    parts.extend(
-        _svg_vaswani_box("box-topk-select", 140, 422, 148, 38, "Top-K Page Select", fill="#BAE6FD")
+        _svg_vaswani_box("box-input-norm", 408, 714, 180, 38, "Input RMSNorm", fill="#FEF9C3")
     )
 
-    parts.append('  <!-- Lane 2: Exact KV Lane (Soft Peach #FED7AA) -->')
+    parts.append("  <!-- Lane 1: Routing Lane (Sky Blue #BAE6FD) -->")
     parts.extend(
-        _svg_vaswani_box("box-qkv-linear", 316, 622, 156, 38, "Q / K / V Linear", fill="#FED7AA")
+        _svg_vaswani_box("box-nope-indexer", 130, 634, 144, 38, "NoPE-Indexer", fill="#BAE6FD")
     )
     parts.extend(
-        _svg_vaswani_box("box-qk-norm", 316, 558, 156, 38, "QK Norm", fill="#FED7AA")
+        _svg_vaswani_box("box-index-cache", 130, 564, 144, 38, "INT4 Index Cache", fill="#BAE6FD", font_size=11.0)
     )
     parts.extend(
-        _svg_vaswani_box("box-bf16-kv-cache", 344, 494, 128, 38, "BF16 KV Cache", fill="#FED7AA", font_size=10.9)
-    )
-    parts.extend(
-        _svg_vaswani_box("box-exact-attn", 316, 422, 156, 38, "Exact Page Attention", fill="#FED7AA", font_size=10.8)
+        _svg_vaswani_box("box-topk-select", 130, 494, 144, 38, "Top-K Page Select", fill="#BAE6FD", font_size=11.0)
     )
 
-    parts.append('  <!-- Lane 3: Switchable Background Summary Blocks (Soft Lavender #DDD6FE) -->')
+    parts.append("  <!-- Lane 2: Block-Sparse KV Lane (Soft Peach #FED7AA) -->")
+    parts.extend(
+        _svg_vaswani_box("box-qkv-linear", 320, 634, 160, 38, "Q / K / V Linear", fill="#FED7AA")
+    )
+    parts.extend(
+        _svg_vaswani_box("box-qk-norm", 320, 572, 160, 38, "QK Norm", fill="#FED7AA")
+    )
+    parts.extend(
+        _svg_vaswani_box("box-bf16-kv-cache", 334, 494, 120, 38, "BF16 KV Cache", fill="#FED7AA", font_size=10.8)
+    )
+    parts.extend(
+        _svg_vaswani_box(
+            "box-block-sparse-attn",
+            316,
+            398,
+            172,
+            38,
+            "Block-Sparse Attention",
+            fill="#FED7AA",
+            font_size=10.7,
+        )
+    )
+
+    parts.append("  <!-- Lane 3: Switchable Background Summary Blocks (Soft Lavender #DDD6FE) -->")
     parts.extend(
         _svg_vaswani_box(
             "box-salience-pool",
-            524,
-            558,
+            536,
+            572,
             168,
             38,
             "64-Token Mean Pool",
@@ -3167,13 +3208,13 @@ def render_background_summary_svg(out_path: Path) -> None:
         )
     )
     parts.extend(
-        _svg_vaswani_box("box-dyadic-pyramid", 524, 490, 168, 38, "Dyadic Pyramid", fill="#DDD6FE")
+        _svg_vaswani_box("box-dyadic-pyramid", 536, 485, 168, 38, "Dyadic Pyramid", fill="#DDD6FE")
     )
     parts.extend(
         _svg_vaswani_box(
             "box-bg-attn",
-            524,
-            422,
+            536,
+            398,
             168,
             38,
             "Background Attention",
@@ -3182,26 +3223,26 @@ def render_background_summary_svg(out_path: Path) -> None:
         )
     )
 
-    parts.append('  <!-- Lane 4: Gate Bypass Lane (Soft Pink #FADADD) -->')
+    parts.append("  <!-- Lane 4: Gate Bypass Lane (Soft Pink #FADADD) -->")
     parts.extend(
-        _svg_vaswani_box("box-gate-linear", 738, 622, 122, 38, "Gate Linear", fill="#FADADD")
+        _svg_vaswani_box("box-gate-linear", 742, 634, 120, 38, "Gate Linear", fill="#FADADD")
     )
     parts.extend(
-        _svg_vaswani_box("box-sigmoid", 738, 494, 122, 38, "Sigmoid", fill="#FADADD")
+        _svg_vaswani_box("box-sigmoid", 742, 494, 120, 38, "Sigmoid", fill="#FADADD")
     )
 
-    parts.append('  <!-- Upper Convergence Stack & Top Output -->')
+    parts.append("  <!-- Upper Convergence Stack & Top Output -->")
     parts.extend(
-        _svg_vaswani_box("box-online-lse", 400, 306, 196, 38, "Online-LSE Merge", fill="#BBF7D0")
+        _svg_vaswani_box("box-online-lse", 400, 298, 196, 38, "Online-LSE Merge", fill="#BBF7D0")
     )
-    parts.extend(_svg_operator_circle("op-gate-mul", 498, 268, kind="mul", r=15.0))
+    parts.extend(_svg_operator_circle("op-gate-mul", 498, 260, kind="mul", r=15.0))
     parts.extend(
-        _svg_vaswani_box("box-output-linear", 413, 194, 170, 36, "Output Linear", fill="#E2E8F0")
+        _svg_vaswani_box("box-output-linear", 413, 190, 170, 36, "Output Linear", fill="#E2E8F0")
     )
     parts.extend(
-        _svg_vaswani_box("box-post-norm", 405, 135, 186, 36, "Post-Attn RMSNorm", fill="#FEF9C3")
+        _svg_vaswani_box("box-post-norm", 405, 133, 186, 36, "Post-Attn RMSNorm", fill="#FEF9C3")
     )
-    parts.extend(_svg_operator_circle("op-residual-add", 498, 98, kind="add", r=15.0))
+    parts.extend(_svg_operator_circle("op-residual-add", 498, 96, kind="add", r=15.0))
     parts.extend(
         _svg_vaswani_box("box-layer-output", 413, 14, 170, 38, "Layer Output", fill="#E2E8F0")
     )
@@ -3232,6 +3273,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bg-summary-svg", type=Path, default=DEFAULT_BG_SUMMARY_SVG)
     parser.add_argument(
         "--only-bg-summary-svg",
+        "--svg-only",
+        dest="only_bg_summary_svg",
         action="store_true",
         help="Render only assets/nope_indexer_background_summary.svg without touching existing PNGs.",
     )

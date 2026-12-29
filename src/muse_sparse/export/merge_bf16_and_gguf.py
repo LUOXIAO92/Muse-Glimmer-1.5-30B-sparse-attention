@@ -2816,7 +2816,7 @@ MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 docker compose up -d
 # Extreme 1k budget (128x active-KV compression @ 128k):
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 MUSE_SPARSE_BUDGET=1024 docker compose up -d
 
-# [Experimental] Opt-in +12.5% additive entropy-gated Background Summary v2:
+# [Experimental] Opt-in +12.5% additive entropy-gated Background Summary:
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \\
   MUSE_SPARSE_BACKGROUND_SUMMARY=1 MUSE_SPARSE_BG_BUDGET_RATIO=0.125 \\
   docker compose up -d
@@ -2847,9 +2847,9 @@ python3 scripts/export_merged_bf16_and_gguf.py export-gguf \\
 
 ![All-Linear 1k-256k End-to-End Speed & 39-SWA Breakdown](assets/nope_indexer_e2e_speed_and_breakdown.png)
 
-- **`1k–256k` `vLLM 0.36.0 + FULL CUDAGraph` (`NVFP4` + Default `INT4 Q4_0`, Single 32 GB GPU)**: Zero short-context prefill tax at `1k–4k` (`< 0.2%`, overtaking Full Attention from `8k` onward), cutting `256k` TTFT from `67.86 ± 0.08 s` down to **`26.60 ± 0.05 s` (`4k` default, `2.55×`)**, **`25.71 ± 0.06 s` (`1k` extreme, `2.64×`)**, and **`28.70 ± 0.00 s` (`4k [Experimental] BG v2 +12.5%`, `2.36×`)**, while lifting `256k` Decode TPS by **`+13.9%..+15.3%`** (`56.56 -> 64.45–65.19 tok/s`, and `260.6 vs 225.0 tok/s` `+15.8%` at `64k c=4`).
+- **`1k–256k` `vLLM 0.36.0 + FULL CUDAGraph` (`NVFP4` + Default `INT4 Q4_0`, Single 32 GB GPU)**: Zero short-context prefill tax at `1k–4k` (`< 0.2%`, overtaking Full Attention from `8k` onward), cutting `256k` TTFT from `67.86 ± 0.08 s` down to **`26.60 ± 0.05 s` (`4k` default, `2.55×`)**, **`25.71 ± 0.06 s` (`1k` extreme, `2.64×`)**, and **`28.70 ± 0.00 s` (`4k [Experimental] BG +12.5%`, `2.36×`)**, while lifting `256k` Decode TPS by **`+13.9%..+15.3%`** (`56.56 -> 64.45–65.19 tok/s`, and `260.6 vs 225.0 tok/s` `+15.8%` at `64k c=4`).
 - **`1k–256k` Native C++/CUDA `llama.cpp` (`Q4_K_M` + `INT4 Q4_0 __dp4a` + `WMMA`, `22.07 GiB` Peak @ `256k`) & `GGUF` Engine**: Cuts `256k` TTFT in native `llama.cpp` from `88.68 ± 0.09 s` down to **`66.98 ± 0.00 s` (`4k`, `1.32×`)** and **`63.07 ± 0.03 s` (`1k`, `1.41×`)** while lifting `256k` Decode TPS to **`64.51–65.33 tok/s` (`+4.3%..+5.6%`)** (and `1.40×–1.42×` `256k` TTFT / `+8.9%` Decode TPS on in-repo `GGUF CUDAGraph`).
-- **Zero-Shot `INT4` Parity with `BF16 Full Attention` (`4,096` Default Budget) & `[Experimental]` `+12.5%` Background Summary v2**: Achieves **`99.62 ± 0.38%` (`NVFP4` + Default `INT4`, `100.0%` NIAH across `16k–128k`)** and **`99.4 ± 0.6%` (`GGUF Q4_K_M`)** on `16k–128k` `RULER`, overlapping `BF16 Full Attention` within `±1–1.5σ` across `MLCR 94.4k`, `MMMU Pro`, and `ScreenSpot-Pro`. Opt-in `[Experimental]` Background Summary v2 (`MUSE_SPARSE_BACKGROUND_SUMMARY=1`, additive `+12.5%` `MUSE_SPARSE_BG_BUDGET_RATIO=0.125`) cuts `n = 233` paired softcapped KL (`-4.93%` @ `4k`, Wilcoxon `p = 1.87e-3`, zero needle dilution) and lifts extreme `1k` `RULER` from `91.92%` to **`95.77%` (`+3.85 pp`)**.
+- **Zero-Shot `INT4` Parity with `BF16 Full Attention` (`4,096` Default Budget) & `[Experimental]` `+12.5%` Background Summary**: Achieves **`99.62 ± 0.38%` (`NVFP4` + Default `INT4`, `100.0%` NIAH across `16k–128k`)** and **`99.4 ± 0.6%` (`GGUF Q4_K_M`)** on `16k–128k` `RULER`, overlapping `BF16 Full Attention` within `±1–1.5σ` across `MLCR 94.4k`, `MMMU Pro`, and `ScreenSpot-Pro`. Opt-in `[Experimental]` Background Summary (`MUSE_SPARSE_BACKGROUND_SUMMARY=1`, additive `+12.5%` `MUSE_SPARSE_BG_BUDGET_RATIO=0.125`) cuts `n = 233` paired softcapped KL (`-4.93%` @ `4k`, Wilcoxon `p = 1.87e-3`, zero needle dilution) and lifts extreme `1k` `RULER` from `91.92%` to **`95.77%` (`+3.85 pp`)**.
 - **Universal `INT4 (GGML Q4_0, 72 B/vec)` Index Cache**: Requires only **`58.5 MiB` @ `128k`** (`117.0 MiB` @ `256k`) across all 13 Global NoPE layers across SM75–SM120 GPUs and `llama.cpp`, while keeping main attention KV in unmodified `BF16`.
 
 Full code, Docker serving config, `GGUF v3` tools, and benchmark reports: [{github_repo_url}]({github_repo_url}). Released under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LICENSE`).
