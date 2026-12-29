@@ -32,7 +32,10 @@
     "use_rope": false,
     "norm_unit_offset": true,
     "fusion_mode": "online_lse",
-    "default_summary_kv_mode": "nvfp4",
+    "default_summary_kv_mode": "q4_0",
+    "default_background_summary": false,
+    "experimental_bg_version": "v2",
+    "experimental_bg_budget_ratio": 0.125,
     "base_weights_frozen": true,
     "lora_required": false
   },
