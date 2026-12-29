@@ -237,10 +237,8 @@ activations/
 data/raw/
 results/caches/
 
-# Allow bundled compact NoPE-Indexer safetensors & manifest under weights/ (and archived exploratory weights)
+# Allow tracked NoPE-Indexer JSON manifests under weights/ (binary weights live on HuggingFace Hub and remain ignored)
 !weights/
-!weights/*.safetensors
 !weights/*.json
 !archive/legacy_explorations/weights/
-!archive/legacy_explorations/weights/*.safetensors
 !archive/legacy_explorations/weights/*.json

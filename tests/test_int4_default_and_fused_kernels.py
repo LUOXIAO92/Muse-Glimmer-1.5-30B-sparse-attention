@@ -8,10 +8,17 @@ from pathlib import Path
 import sys
 import unittest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for _p in (str(SRC_DIR), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from _indexer_fixture import (  # noqa: E402
+    get_synthetic_bf16_indexer_safetensors,
+    get_synthetic_fp8_indexer_safetensors,
+)
 
 from safetensors import safe_open  # noqa: E402
 import torch  # noqa: E402
@@ -52,12 +59,15 @@ class TestInt4DefaultAndFusedKernels(unittest.TestCase):
     """Verifies INT4 (`q4_0`) + Experimental BG OFF defaults and zero-sync fused Triton operators."""
 
     def test_01_int4_default_bg_off_and_safetensors_header_guard(self) -> None:
-        # Confirm bundled safetensors still carries legacy metadata (`enable_cmp="1"`, `summary_kv_mode="nvfp4"`)
-        # and prove `SparseServingConfig.from_env({})` & `load_nope_indexer_checkpoint` do NOT let it override defaults!
-        with safe_open(str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS), framework="pt", device="cpu") as sf:
-            raw_meta = sf.metadata() or {}
-        self.assertEqual(raw_meta.get("enable_cmp"), "1")
-        self.assertEqual(raw_meta.get("summary_kv_mode"), "nvfp4")
+        # Confirm both BF16 & FP8 safetensors headers carry training metadata (`enable_cmp="1"`, `summary_kv_mode="nvfp4"`)
+        # and prove `SparseServingConfig.from_env(...)` & `load_nope_indexer_checkpoint` do NOT let it override defaults!
+        fp8_st = get_synthetic_fp8_indexer_safetensors()
+        bf16_st = get_synthetic_bf16_indexer_safetensors()
+        for st_p in (bf16_st, fp8_st):
+            with safe_open(str(st_p), framework="pt", device="cpu") as sf:
+                raw_meta = sf.metadata() or {}
+            self.assertEqual(raw_meta.get("enable_cmp"), "1")
+            self.assertEqual(raw_meta.get("summary_kv_mode"), "nvfp4")
 
         cfg_dataclass = SparseServingConfig()
         self.assertEqual(cfg_dataclass.index_cache_mode, "q4_0")
@@ -67,6 +77,13 @@ class TestInt4DefaultAndFusedKernels(unittest.TestCase):
         self.assertEqual(cfg_env.index_cache_mode, "q4_0")
         self.assertFalse(cfg_env.background_summary)
         self.assertEqual(cfg_env.budget_cap, 4096)
+
+        cfg_env_bf16 = SparseServingConfig.from_env(
+            {"MUSE_SPARSE_INDEXER_WEIGHTS_PATH": str(bf16_st)}
+        )
+        self.assertEqual(cfg_env_bf16.index_cache_mode, "q4_0")
+        self.assertFalse(cfg_env_bf16.background_summary)
+        self.assertEqual(cfg_env_bf16.weights_path, bf16_st)
 
         # Explicit overrides remain selectable:
         for alias, canon in (("int4", "q4_0"), ("fp4", "nvfp4"), ("fp8", "fp8_e4m3"), ("bf16", "bfloat16")):
@@ -100,16 +117,17 @@ class TestInt4DefaultAndFusedKernels(unittest.TestCase):
         self.assertEqual(est_def["bytes_per_vector"], 72)
         self.assertEqual(bytes_per_summary_vector("int4", dim=128), 72)
 
-        loaded_cores, _ = load_nope_indexer_checkpoint(
-            DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
-            device="cpu",
-        )
-        c3: NoPEIndexerCore = loaded_cores["3"]  # type: ignore[assignment]
-        self.assertFalse(c3.config.enable_cmp)
-        self.assertEqual(c3.config.summary_kv_mode, "q4_0")
-        # Experimental BG ON remains toggleable on the same loaded checkpoint:
-        c3.set_enable_cmp(True)
-        self.assertTrue(c3.config.enable_cmp)
+        for st_p in (bf16_st, fp8_st):
+            loaded_cores, _ = load_nope_indexer_checkpoint(
+                st_p,
+                device="cpu",
+            )
+            c3: NoPEIndexerCore = loaded_cores["3"]  # type: ignore[assignment]
+            self.assertFalse(c3.config.enable_cmp)
+            self.assertEqual(c3.config.summary_kv_mode, "q4_0")
+            # Experimental BG ON remains toggleable on the same loaded checkpoint:
+            c3.set_enable_cmp(True)
+            self.assertTrue(c3.config.enable_cmp)
 
         # Runtime GGUF helper signature defaults:
         sig_attach = inspect.signature(attach_nope_indexer_to_model)

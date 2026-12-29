@@ -36,6 +36,7 @@ from .env import (
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     ensure_runtime_path,
+    resolve_default_nope_indexer_weights_path,
 )
 
 ensure_runtime_path()
@@ -1611,8 +1612,29 @@ def attach_phase3_indexer_to_model(
         if prefill_backend is None
         else str(prefill_backend)
     )
+    ckpt_p = Path(checkpoint_path).expanduser()
+    if ckpt_p.is_file():
+        resolved_ckpt = ckpt_p
+    elif Path(checkpoint_path) == DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS:
+        resolved_ckpt = resolve_default_nope_indexer_weights_path(
+            require_safetensors=True
+        )
+    else:
+        from ..export.merge_bf16_and_gguf import (
+            _parse_hf_hub_spec,
+            resolve_indexer_source,
+        )
+
+        raw_ckpt = str(checkpoint_path).strip()
+        if ckpt_p.is_dir() or _parse_hf_hub_spec(raw_ckpt) is not None:
+            resolved_ckpt = resolve_indexer_source(
+                raw_ckpt, require_safetensors=True
+            ).resolved_path
+        else:
+            resolved_ckpt = ckpt_p
+
     cores, payload = load_hnsar_v3_checkpoint(
-        checkpoint_path,
+        resolved_ckpt,
         config_overrides={
             "budget_cap": int(budget_cap),
             "enable_cmp": eff_cmp,

@@ -3,6 +3,8 @@
 from ..runtime.env import (
     DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST,
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
+    resolve_default_nope_indexer_weights_path,
 )
 from .background_summary import (
     BackgroundSummaryBranch,
@@ -55,6 +57,7 @@ __all__ = [
     "DEFAULT_BG_BUDGET_RATIO",
     "DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST",
     "DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS",
+    "DEFAULT_NOPE_INDEXER_HF_REPO_ID",
     "DecoupledNoPEPageIndexer",
     "ExperimentalBGv2Config",
     "ExperimentalBGv2Result",
@@ -81,5 +84,6 @@ __all__ = [
     "expected_indexer_params_per_layer",
     "load_nope_indexer_checkpoint",
     "normalize_bg_version",
+    "resolve_default_nope_indexer_weights_path",
     "save_nope_indexer_checkpoint",
 ]

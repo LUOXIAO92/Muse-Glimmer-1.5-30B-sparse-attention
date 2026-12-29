@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && chmod +x /opt/muse-sparse/docker/entrypoint.sh /opt/muse-sparse/scripts/run_vllm_docker.sh
 
 # NoPE-Indexer serving controls (13 Global NoPE layers: 3, 7, 11, ..., 51; 100% frozen backbone):
-# - MUSE_SPARSE_MODE               : nope_indexer (default — auto-loads weights/nope_indexer_fp8.safetensors)
+# - MUSE_SPARSE_MODE               : nope_indexer (default — auto-resolves BF16/FP8 weights from LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
 # - MUSE_SPARSE_BUDGET             : 4096 (default) | 1024 (extreme) | 2048 | 8192 | 16384 | top_2pct | top_1pct
 # - MUSE_SPARSE_BACKGROUND_SUMMARY : 0 (default — OFF; 100% budget to exact 16-token pages) | 1 ([Experimental] ON)
 # - MUSE_SPARSE_BG_VERSION         : v2 (default — additive +r_bg entropy-gated summary when BG ON) | v1 (legacy)

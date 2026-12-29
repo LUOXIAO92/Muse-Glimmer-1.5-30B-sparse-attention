@@ -12,7 +12,7 @@ Copy [`.env.example`](../.env.example) to `.env`, set `MODEL_PATH` to your stric
 | :--- | :--- | :--- |
 | `MODEL_PATH` | *(required)* | Host path to strictly read-only `Muse-Glimmer-1.5-30B-NVFP4` directory (mounted `:ro` at `/models/Muse-Glimmer-1.5-30B-NVFP4`). |
 | `MUSE_SPARSE_ENABLE` | `1` | `1` activates `NoPE-Indexer` across the 13 Global NoPE layers `[3, 7, ..., 51]`; `0` falls back to vanilla dense `vLLM`. |
-| `MUSE_SPARSE_MODE` | `nope_indexer` | Active sparse mode (`nope_indexer`). Automatically loads bundled `weights/nope_indexer_fp8.safetensors` (`68.38 MiB`). |
+| `MUSE_SPARSE_MODE` | `nope_indexer` | Active sparse mode (`nope_indexer`). Automatically resolves `nope_indexer_bf16.safetensors` (`131.72 MiB` lossless `BF16` master; `68.38 MiB` `nope_indexer_fp8.safetensors` fallback) from [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) into `~/.cache/huggingface` (`HF_HOME` persisted across restarts in `docker-compose.yml`). |
 | `MUSE_SPARSE_BUDGET` | `4096` | Active exact token budget per Global NoPE layer: `4096` (recommended default), `1024` (extreme), `2048`, `8192`, `16384`, `top_2pct`, `top_1pct`, or `full`. Prompts with `seq_len <= budget` execute unmodified Full Attention with zero drift (and skip query/head indexer projections during prefill). |
 | `MUSE_SPARSE_INDEX_CACHE` | `int4` | Universal default 4-bit precision of the `4-token` sub-block `NoPE-Indexer` key cache: `int4` (`GGML Q4_0`, `72 B/vec`, `58.5 MiB @ 128k` across all 13 Global layers), `fp4` (`NVFP4 E2M1`, `72 B/vec`), `fp8` (`132 B/vec`), or `bf16` (`256 B/vec`). Main attention KV remains uncompressed `BF16` (`1,664 MiB @ 128k`). |
 | `MUSE_SPARSE_BACKGROUND_SUMMARY` | `0` | **`[Experimental]`** Background Summary toggle (`0` = default **OFF**, devoting `100%` of the active budget to exact `16`-token pages for fastest prefill/decode and zero needle dilution; `1` = opt-in **ON**, enabling additive entropy-gated Background Summary `v2`). |
@@ -21,7 +21,7 @@ Copy [`.env.example`](../.env.example) to `.env`, set `MODEL_PATH` to your stric
 | `MUSE_SPARSE_BG_TAU_SHARP` / `MUSE_SPARSE_BG_MARGIN_SHARP` | `0.25` / `0.15` | Selected-branch peak probability (`p_max`) concentration hard-gate thresholds for `BG v2`: query heads with `p_max >= 0.25` force exact `g_ent = 0.0` (`u_fused == u_slc`, zero needle dilution) and trigger Triton CTA early exit. |
 | `MUSE_SPARSE_BG_VARIANCE_SCALE` / `MUSE_SPARSE_BG_MERGE_BIAS` | `0.35` / `-1.25` | 30B-calibrated upper-tail-truncated anisotropic second-moment variance scale and Online-LSE log-partition merge bias for `Muse-Glimmer-1.5-30B`'s `qk_scale_factor = 3.87` Global NoPE heads. |
 | `MUSE_SPARSE_Q_TILE_SIZE` | `16` | Exact-Q prefill query coalescing tile size (`16` default; causal tile-max strictly *after* single-token dot products). |
-| `MUSE_SPARSE_INDEXER_WEIGHTS_PATH` | *(auto-bundled)* | Optional custom `NoPE-Indexer` source overriding bundled `weights/nope_indexer_fp8.safetensors` (accepts a local `.safetensors` file, a downloaded HuggingFace directory, or a HuggingFace `repo_id` such as `LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`). |
+| `MUSE_SPARSE_INDEXER_WEIGHTS_PATH` | *(auto-HF)* | Optional custom `NoPE-Indexer` source overriding automatic `BF16`-first resolution from `LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer` (accepts a local `.safetensors` file, a downloaded HuggingFace directory, or any HuggingFace `repo_id`). |
 | `MUSE_SPARSE_LOG_EVERY` | `64` | Sparse telemetry logging cadence (steps). |
 | `LANGUAGE_MODEL_ONLY` | `0` | `0` enables full **Vision + Text multimodal serving** (streaming `MXFP8` + `W4A16_NVFP4` vision-tower dequantization to `BF16`); set `1` for text-only serving. |
 | `LIMIT_MM_PER_PROMPT` | `{"image":8,"video":0}` | Per-prompt multimodal item limits passed to `vllm serve --limit-mm-per-prompt` when `LANGUAGE_MODEL_ONLY=0`. |
@@ -67,8 +67,8 @@ The `inject-gguf` subcommand in [`scripts/export_merged_bf16_and_gguf.py`](../sc
 
 `--indexer-path` is explicitly required across `inject-gguf`, `merge-bf16`, `export-standalone-gguf`, and `prepare-hf-release` (no hidden repo default) and resolves any of four sources automatically:
 
-1. **HuggingFace Hub `repo_id` or URL**: `LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer` (also `<org>/<repo>@<rev>`, `<org>/<repo>:nope_indexer_f16.gguf`, `hf://...`, or `https://huggingface.co/...`, downloaded via `huggingface_hub.hf_hub_download`).
-2. **Local `.safetensors` file**: `./nope_indexer_fp8.safetensors`, `weights/nope_indexer_fp8.safetensors`, or `model-sparse-indexer.safetensors`.
+1. **HuggingFace Hub `repo_id` or URL**: `LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer` (prefers `nope_indexer_bf16.safetensors` first, then `nope_indexer_fp8.safetensors`; also accepts `<org>/<repo>@<rev>`, `<org>/<repo>:nope_indexer_f16.gguf`, `hf://...`, or `https://huggingface.co/...`, downloaded via `huggingface_hub.hf_hub_download`).
+2. **Local `.safetensors` file**: `./nope_indexer_bf16.safetensors`, `./nope_indexer_fp8.safetensors`, or `model-sparse-indexer.safetensors`.
 3. **Local standalone companion `.gguf` file**: `./nope_indexer_f16.gguf` or `./nope_indexer_q8_0.gguf` downloaded from HuggingFace (preserving folded `(1 + w)` `F32` norms without double-applying `+ 1.0`).
 4. **Local directory**: any cloned or `hf download --local-dir` folder containing `NoPE-Indexer` `.safetensors` or standalone `.gguf` files.
 
@@ -82,7 +82,7 @@ python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
 # 2. Fuse into a multi-shard split community GGUF using a local .safetensors (auto-discovers shards 1..N):
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path ./nope_indexer_bf16.safetensors \
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf
 
 # 3. Ultra-compact Q8_0 indexer projections (+67.7 MiB instead of +127.4 MiB F16) + Background Summary (+4.3 MiB), even from a standalone .gguf:
@@ -106,13 +106,13 @@ Key `inject-gguf` guarantees:
 
 ### 2.2 Full `BF16` Packaging (`merge-bf16`) & Direct `BF16 -> GGUF v3` Export (`export-gguf`)
 
-When starting from an unquantized HuggingFace `BF16` checkpoint directory instead of an existing community GGUF, untouched base shards (including the `1.8B ViT-G/14` vision encoder) are zero-copy hardlinked from the strictly read-only source directory while the 13-layer `NoPE-Indexer` tensors are unpacked from `weights/nope_indexer_fp8.safetensors` into `model-sparse-indexer.safetensors` and registered in `model.safetensors.index.json` and `config.json["sparse_indexer_config"]`:
+When starting from an unquantized HuggingFace `BF16` checkpoint directory instead of an existing community GGUF, untouched base shards (including the `1.8B ViT-G/14` vision encoder) are zero-copy hardlinked from the strictly read-only source directory while the 13-layer `NoPE-Indexer` tensors are resolved (`BF16`-first from `LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer` or a local `.safetensors`) into `model-sparse-indexer.safetensors` and registered in `model.safetensors.index.json` and `config.json["sparse_indexer_config"]`:
 
 ```bash
 # 1. Package frozen BF16 HF directory + 13-layer NoPE-Indexer companion shard (strictly read-only base):
 python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
   --base-model-dir /models/Muse-Glimmer-1.5-30B \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-dir ./exports/muse-glimmer-1.5-30b-nope-indexer-bf16
 
 # 2. Export full standards-compliant GGUF v3 binary from a packaged BF16 HF directory:
@@ -125,7 +125,7 @@ python3 scripts/export_merged_bf16_and_gguf.py export-gguf \
 
 # 3. Export compact standalone NoPE-Indexer companion GGUF v3 (65 core tensors across 13 Global layers):
 python3 scripts/export_merged_bf16_and_gguf.py export-standalone-gguf \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./exports/muse-glimmer-1.5-30b-nope-indexer-only-f16.gguf \
   --indexer-type f16 \
   --top-k 4096
@@ -144,12 +144,12 @@ To stage a self-contained, ready-to-upload HuggingFace repository directory (wit
 
 ```bash
 python3 scripts/export_merged_bf16_and_gguf.py prepare-hf-release \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path ./nope_indexer_bf16.safetensors \
   --output-dir ./exports/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --hf-repo-id LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer
 ```
 
-This writes `nope_indexer_fp8.safetensors`, standalone `nope_indexer_f16.gguf` and `nope_indexer_q8_0.gguf` (both including Background Summary tensors so `BG ON` and `BG OFF` work from a single companion file), `nope_indexer_manifest.json` (with SHA-256 checksums for all three weight files), `LICENSE` (`MITNC-1.0`), `assets/nope_indexer_quantized_hero.png`, `assets/nope_indexer_e2e_speed_and_breakdown.png`, and a concise HuggingFace `README.md` Model Card ready for `hf upload`.
+This writes `nope_indexer_bf16.safetensors` (`131.72 MiB` lossless `BF16` master when built from a `BF16` source), `nope_indexer_fp8.safetensors` (`68.38 MiB` `FP8`-packed), `BF16`-derived standalone `nope_indexer_f16.gguf` and `nope_indexer_q8_0.gguf` (both including Background Summary tensors so `BG ON` and `BG OFF` work from a single companion file), `nope_indexer_manifest.json` (with SHA-256 checksums for all weight files, matching tracked [`weights/nope_indexer_manifest.json`](../weights/nope_indexer_manifest.json)), `LICENSE` (`MITNC-1.0`), `assets/nope_indexer_quantized_hero.png`, `assets/nope_indexer_e2e_speed_and_breakdown.png`, and a concise HuggingFace `README.md` Model Card ready for `hf upload`.
 
 ---
 

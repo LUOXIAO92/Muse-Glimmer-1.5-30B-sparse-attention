@@ -39,11 +39,13 @@ from typing import Any, Mapping, Sequence
 from ..runtime.env import (
     DEFAULT_BF16_CHECKPOINT,
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     DEFAULT_NVFP4_CHECKPOINT,
     DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
     ensure_runtime_path,
+    resolve_default_nope_indexer_weights_path,
 )
 
 ensure_runtime_path()
@@ -2245,7 +2247,10 @@ def _build_cli() -> argparse.ArgumentParser:
     p_bb.add_argument("--nvfp4-model-dir", type=str, default=DEFAULT_NVFP4_CHECKPOINT)
     p_bb.add_argument("--bf16-model-dir", type=str, default=DEFAULT_BF16_CHECKPOINT)
     p_bb.add_argument(
-        "--indexer-path", type=str, default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+        "--indexer-path",
+        type=str,
+        default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
+        help=f"NoPE-Indexer .safetensors or HF repo_id (default auto-resolves {DEFAULT_NOPE_INDEXER_HF_REPO_ID}).",
     )
     p_bb.add_argument(
         "--work-dir",
@@ -2298,11 +2303,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
     if args.command == "run-backbone":
+        resolved_idx = (
+            str(resolve_default_nope_indexer_weights_path(require_safetensors=True))
+            if (
+                not Path(args.indexer_path).is_file()
+                and Path(args.indexer_path) == DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
+            )
+            else args.indexer_path
+        )
         run_backbone_round(
             backbone=args.backbone,
             nvfp4_model_dir=args.nvfp4_model_dir,
             bf16_model_dir=args.bf16_model_dir,
-            indexer_path=args.indexer_path,
+            indexer_path=resolved_idx,
             work_dir=args.work_dir,
             prefill_chunk_size=int(args.prefill_chunk_size),
             attn_implementation=args.attn_impl,

@@ -6,7 +6,7 @@
 
 **`NoPE-Indexer`** 是面向 Meta **`Muse-Glimmer-1.5-30B`** 的即插即用稀疏注意力引擎，集成了零宿主同步融合 Triton Prefill/Decode 算子（`vLLM 0.36.0` 与 `GGUF Q4_K_M`）、原生 C++/CUDA `llama.cpp` 后端（`Q4_0 __dp4a` + FP16 `WMMA` TensorCore）、一键多模态 Docker 服务以及零反量化 `GGUF v3` 流式注入与导出工具。它仅对 **13 个全局 NoPE 层**执行稀疏页检索，同时保持 **`30.5B` 语言骨干**（含全部 39 个局部滑动窗口层 `SWA-2048`，固定 `78 MiB` KV）与 **`1.8B ViT-G/14` 视觉编码器 100% 冻结**（无需 LoRA；当 `seq_len <= budget` 时直通原版注意力，零短文本漂移），通过单一 **`68.38 MiB` `FP8` 权重**与全局默认 **`INT4`（`GGML Q4_0`，`72 B/vec`）`4-Bit Index Cache`**，即可在单张 32 GB GPU 上以 **零微调**（`0` 步再训练）直接迁移至 **4-bit `NVFP4` 与 `GGUF Q4_K_M`**。
 
-- **HuggingFace 权重仓库（`safetensors` 与独立伴随 `GGUF v3`）**：[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
+- **HuggingFace 权重仓库（`BF16` 无损主权重、`FP8` 与独立伴随 `GGUF v3`）**：[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)（含 `131.72 MiB` `nope_indexer_bf16.safetensors`、`68.38 MiB` `nope_indexer_fp8.safetensors`、`nope_indexer_f16.gguf` 与 `nope_indexer_q8_0.gguf`；运行时默认按 `BF16` 优先自动拉取并缓存）
 - **完整 `1k–256k` 端到端速度、原生 `llama.cpp`、`n=233` 配对 `bg_ratio` 扫描与量化基准报告（含 `±1σ` 标准误）**：[`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md)（原始数据：[`results/int4_operator_fusion_and_bg_ratio_benchmarks.json`](results/int4_operator_fusion_and_bg_ratio_benchmarks.json)、[`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json)、[`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json)）
 - **完整部署配置、`BF16 / GGUF v3` 导出与原生 C++/CUDA `llama.cpp` 指南**：[`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) 与 [`llama_cpp/README.md`](llama_cpp/README.md)
 
@@ -21,7 +21,7 @@
   - [4.1 解耦纯 NoPE 4×4 → P=16 页面索引器](#41-解耦纯-nope-44--p16-页面索引器)
   - [4.2 Experimental 自适应背景摘要 v2 与零重复计数 Online-LSE 融合](#42-experimental-自适应背景摘要-v2-与零重复计数-online-lse-融合)
   - [4.3 学术文献与理论溯源](#43-学术文献与理论溯源)
-- [5. 仓库结构与内置权重](#5-仓库结构与内置权重)
+- [5. 仓库结构与 HuggingFace 权重](#5-仓库结构与-huggingface-权重)
 - [6. 许可证](#6-许可证)
 
 ---
@@ -34,7 +34,7 @@
 
 > **等比例线性横轴视觉对比图**（`0→256k` / `0→128k`）：[`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](assets/nope_indexer_e2e_speed_linear_x_comparison.png) —— 按真实 Token 比例绘制全线性 X & Y 速度与层拆解曲线（`≥64k` 占据完整窗口 `75%` 跨度，直观对比 `O(N)` 射线与 `O(N²)` 抛物线）。
 
-- **全局默认 `INT4` `4-Bit Index Cache`（`72 B/vec`）与严格生产默认配置**：全部三套运行时（`vLLM 0.36.0 NVFP4`、原生 C++/CUDA `llama.cpp Q4_K_M` 与仓库内置 `GGUF Q4_K_M`）加载**完全相同的 `68.38 MiB` `FP8` `NoPE-Indexer` 权重**（[`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors)，`0` 步再训练）、**完全相同的未压缩 `BF16` / `F16` 主注意力 KV Cache**（13 个全局层在 `128k` 共 `1,664 MiB`、`256k` 共 `3,328 MiB`，外加 39 个局部 `SWA-2048` 层固定 **`78 MiB`**）以及**全局默认 `INT4`（`GGML Q4_0`，`72 B/vec`）`4-Bit Index Cache`**（`128k` 仅占 **`58.5 MiB`**，`256k` 仅 `117.0 MiB`，比 `BF16` 缩小 `3.56×`；默认 `MUSE_SPARSE_INDEX_CACHE=int4`、`MUSE_SPARSE_BACKGROUND_SUMMARY=0` 关闭）。所有速度与层拆解面板均采用**严格线性 Y 轴**并标注 **`±1σ`** 标准误（SE）误差棒。
+- **全局默认 `INT4` `4-Bit Index Cache`（`72 B/vec`）与严格生产默认配置**：全部三套运行时（`vLLM 0.36.0 NVFP4`、原生 C++/CUDA `llama.cpp Q4_K_M` 与仓库内置 `GGUF Q4_K_M`）加载托管于 [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) 的**完全相同的 13 层 `NoPE-Indexer` 权重**（无损 `131.72 MiB` `nope_indexer_bf16.safetensors` 主权重与紧凑 `68.38 MiB` `nope_indexer_fp8.safetensors`，SHA-256 清单见 [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json)，`0` 步再训练）、**完全相同的未压缩 `BF16` / `F16` 主注意力 KV Cache**（13 个全局层在 `128k` 共 `1,664 MiB`、`256k` 共 `3,328 MiB`，外加 39 个局部 `SWA-2048` 层固定 **`78 MiB`**）以及**全局默认 `INT4`（`GGML Q4_0`，`72 B/vec`）`4-Bit Index Cache`**（`128k` 仅占 **`58.5 MiB`**，`256k` 仅 `117.0 MiB`，比 `BF16` 缩小 `3.56×`；默认 `MUSE_SPARSE_INDEX_CACHE=int4`、`MUSE_SPARSE_BACKGROUND_SUMMARY=0` 关闭）。所有速度与层拆解面板均采用**严格线性 Y 轴**并标注 **`±1σ`** 标准误（SE）误差棒。
 - **全线性 `1k → 256k` 端到端 `TTFT` 与预填充吞吐（单卡 32 GB RTX 5090，严格串行零争用）**：
   - **生产级 `vLLM 0.36.0` + 零同步融合 Triton**（`NVFP4` + 默认 `INT4`、`0%` 前缀缓存）：原版 Full Attention（`MUSE_SPARSE_ENABLE=0`）预填充吞吐暴跌 **`-64.9%`**（`11,003 → 3,863 tok/s`），`256k` 首字延迟高达 **`67.9 ± 0.08 s`**。零同步融合 `NoPE-Indexer` 消除了 `98%+` 的短上下文固定开销（`1k`：`0.0939 s` vs `0.0941 s` 原版，`-0.21%`；`4k`：`0.3730 s` vs `0.3723 s`，`+0.19%`），并在 `256k` 稳守 **`9,136–10,197 tok/s`** 线性平台，将 `256k` TTFT 压至 **`26.6 ± 0.05 s`**（`4k` 默认 `INT4, BG OFF`，`2.55×`，节省 `41.3 秒`）、**`25.7 ± 0.06 s`**（`1k` 极限 `INT4, BG OFF`，`2.64×`，节省 `42.1 秒`）与 **`28.7 ± 0.00 s`**（`4k` `[Experimental]` `BG v2 +12.5%`，`2.36×`）。
   - **原生 C++/CUDA `llama.cpp`**（`Q4_K_M`，`17.37 GiB` GGUF，`Q4_0 __dp4a` + FP16 `WMMA` TensorCore，`256k` 峰值显存 `22.07 GiB`）：原版 Full Attention（`LLAMA_NOPE_INDEXER_TOPK=0`）预填充从 `4,904` 降至 `2,956 tok/s`，`256k` TTFT 达 **`88.7 ± 0.09 s`**；原生 C++/CUDA `NoPE-Indexer` 在 `32k–64k` 完成反超并在 `256k` 保持 `3,914–4,156 tok/s`，将 `256k` TTFT 压至 **`67.0 ± 0.00 s`**（`4k` 默认 `INT4`，`1.32×`，节省 `21.7 秒`）与 **`63.1 ± 0.03 s`**（`1k` 极限 `INT4`，`1.41×`，节省 `25.6 秒`）。
@@ -77,16 +77,16 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 由于 `NoPE-Indexer` 保持 `30.5B` 语言骨干 **100% 冻结**，无需下载 `61 GB` `BF16` 原始权重，也绝无需回退 `BF16` 重新量化，即可通过 [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) 的 `inject-gguf` 子命令，将 13 层索引器直接流式融合进任意社区预量化单文件 `.gguf` 或多卷分片 `*-00001-of-0000N.gguf`（如 `GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`、`MXFP4`）。全部基础量化张量 **100% 按位无损直通拷贝**（主机内存开销 `< 128 MiB`，完整保留官方 `0..39` 与社区自定义 `ggml_type` 量化块、`imatrix` / 分词器元数据并自动识别 `general.architecture`；默认 `f16` 仅增 `+127.4 MiB`，`--indexer-type q8_0` 仅增 `+67.7 MiB`，可选 `--include-background-summary` 仅增 `+4.3 MiB`）。通过必填参数 `--indexer-path` 显式指定 HuggingFace `repo_id`（自动下载）、本地 `.safetensors`、独立伴随 `.gguf`（如 `./nope_indexer_f16.gguf`）或已下载的 HuggingFace 目录：
 
 ```bash
-# 1. 直接从 HuggingFace 自动拉取索引器并无损注入单文件社区量化 GGUF（也可传本地 ./nope_indexer_fp8.safetensors 或 ./nope_indexer_f16.gguf）：
+# 1. 直接从 HuggingFace 自动拉取索引器（BF16 优先）并无损注入单文件社区量化 GGUF（也可传本地 ./nope_indexer_bf16.safetensors 或 ./nope_indexer_f16.gguf）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
   --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
-# 2. 使用本地权重注入多分片社区量化 GGUF（自动发现 1..N 分片；可选 Q8_0 索引器）：
+# 2. 使用已下载的本地 BF16 权重注入多分片社区量化 GGUF（自动发现 1..N 分片；可选 Q8_0 索引器）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path ./nope_indexer_bf16.safetensors \
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
   --indexer-type q8_0
 
@@ -103,7 +103,7 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
 # 1. 零拷贝打包冻结 BF16 基础分片 + NoPE-Indexer 伴随分片：
 python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
   --base-model-dir /models/Muse-Glimmer-1.5-30B \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-dir ./exports/muse-glimmer-1.5-30b-nope-indexer-bf16
 
 # 2. 流式导出完整 GGUF v3 二进制（或设 --out-type f16 后交由 llama-quantize 量化为 Q4_K_M）：
@@ -222,9 +222,9 @@ $$
 
 ---
 
-## 5. 仓库结构与内置权重
+## 5. 仓库结构与 HuggingFace 权重
 
-- [`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors) 与 [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json)：内置 `68.38 MiB` `FP8` 打包 13 层 `NoPE-Indexer` 权重与 SHA-256 清单。
+- [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) 与 [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json)：HuggingFace 官方发布权重（含无损 `131.72 MiB` `nope_indexer_bf16.safetensors` 主权重、紧凑 `68.38 MiB` `nope_indexer_fp8.safetensors` 以及由 `BF16` 直接导出的 `nope_indexer_f16.gguf` / `nope_indexer_q8_0.gguf`，运行时按 `BF16` 优先自动下载至 `~/.cache/huggingface`；Git 仓库零二进制模型权重）与受版本控制的 SHA-256 校验清单。
 - `src/muse_sparse/`：`NoPE-Indexer` 核心包（`attention/nope_indexer.py`、`attention/experimental_bg_summary_v2.py`、`attention/background_summary.py`、`kv_cache/summary_quantization.py`、`runtime/nvfp4_model.py`、`runtime/q4_gguf_model.py`、`serving/vllm_plugin.py`、`serving/triton_nope_decode.py`、`export/merge_bf16_and_gguf.py`、`eval/paired_bg_ratio_eval.py`、`eval/nope_indexer_quantized_suite.py`）。
 - `llama_cpp/`：原生 C++/CUDA `llama.cpp` `NoPE-Indexer` 后端（`Q4_0 __dp4a` + FP16 `WMMA` TensorCore）、补丁、一键 CUDA 构建脚本与使用文档（[`llama_cpp/README.md`](llama_cpp/README.md)）。
 - `scripts/` 与 `docker/`：图表绘制脚本（[`scripts/generate_nope_indexer_charts.py`](scripts/generate_nope_indexer_charts.py)）、`BF16 / GGUF v3` 导出 CLI（[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py)）、`llama.cpp` 与配对 `bg_ratio` 评测脚本（[`scripts/benchmark_llama_cpp_e2e.py`](scripts/benchmark_llama_cpp_e2e.py)、[`scripts/run_int4_quality_and_paired_bg_sweep.py`](scripts/run_int4_quality_and_paired_bg_sweep.py)）、Docker 启动脚本（[`scripts/run_vllm_docker.sh`](scripts/run_vllm_docker.sh)）与 OpenAI API 验活脚本（[`scripts/verify_openai_api.py`](scripts/verify_openai_api.py)）。

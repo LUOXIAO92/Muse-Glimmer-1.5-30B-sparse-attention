@@ -2,14 +2,14 @@
 
 This directory preserves earlier sparse-attention prototypes, routers, LoRA adapters, benchmark reports, plots, scripts, notebooks, and legacy unit tests explored during the development of **`NoPE-Indexer`** for Meta's **`Muse-Glimmer-1.5-30B`**.
 
-All active production code, serving plugins, quantized benchmarks, and bundled weights in the root repository now focus exclusively on **`NoPE-Indexer`** ([`weights/nope_indexer_fp8.safetensors`](../weights/nope_indexer_fp8.safetensors)). Everything in [`legacy_explorations/`](legacy_explorations/) is preserved strictly as a scientific negative-result and historical reference — no active module under `src/muse_sparse/` imports from `archive/`.
+All active production code, serving plugins, quantized benchmarks, and HuggingFace-hosted weights in the root repository now focus exclusively on **`NoPE-Indexer`** ([`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer), SHA-256 manifest tracked in [`weights/nope_indexer_manifest.json`](../weights/nope_indexer_manifest.json)). Everything in [`legacy_explorations/`](legacy_explorations/) is preserved strictly as a scientific negative-result and historical reference — no active module under `src/muse_sparse/` imports from `archive/`.
 
 ---
 
 ## Directory Map (`archive/legacy_explorations/`)
 
 - **`src/`**: Earlier exploratory implementations including training-free and head-calibrated `Quest + XAttention` (`baseline_quest_xattention.py`), 64-token block-router `H-NSAR` (`hnsar_attention.py`, `triton_sparse_decode.py`, `triton_sparse_prefill.py`), BF16 Global-NoPE `QK` LoRA joint training (`bf16_lora_model.py`, `train_bf16_lora_hnsar_joint.py`), Stage-1/2/3 `H-NSAR` alignment trainers (`train_stage12_hnsar.py`, `train_stage3_e2e_gkd.py`), and early profiling/evaluation suites (`profile_global_nope.py`, `long_context_suite.py`, `benchmark_pareto_suite.py`, `phase2b_ruler_and_modelcard_eval.py`, `phase3_eval_suite.py`, `vllm_replay_plugin.py`).
-- **`weights/`**: Superseded router and LoRA checkpoints (`hnsar_stage3_routers_bf16.safetensors`, `hnsar_phase2b_pure_qk_r32_routers_bf16.safetensors`, `global_nope_lora_phase2b_pure_qk_r32_bf16.safetensors`, and their manifests).
+- **`weights/`**: Historical JSON manifests (`router_manifest.json`, `phase2b_joint_manifest.json`) documenting superseded router and LoRA checkpoints (all binary `.safetensors` weights have been removed from Git so zero binary model weights remain tracked in the repository).
 - **`configs/`**: Head-calibration weights (`calibrated_qhead_weights.json`) and initial literature survey matrices (`selected_architecture_spec.json`, `t2a_method_matrix.json`, `t2b_learned_and_runtime_matrix.json`).
 - **`reports/` & `results/`**: Historical stage reports (`t1`–`t10`, `head_to_head_benchmarks`, `phase2*`, `phase3_*`) and their raw JSON outputs.
 - **`assets/` & `scripts/` & `notebooks/`**: Superseded multi-method comparison charts, plotting scripts, and Colab provisioning notebooks.

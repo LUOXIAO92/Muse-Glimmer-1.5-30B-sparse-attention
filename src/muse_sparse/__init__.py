@@ -5,11 +5,13 @@ from .runtime.env import (
     DEFAULT_BF16_MODEL_PATH,
     DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST,
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     DEFAULT_NVFP4_CHECKPOINT,
     DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     ensure_runtime_path,
+    resolve_default_nope_indexer_weights_path,
 )
 
 ensure_runtime_path()
@@ -57,6 +59,7 @@ __all__ = [
     "DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST",
     "DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS",
     "DEFAULT_FINAL_LOGIT_SOFTCAPPING",
+    "DEFAULT_NOPE_INDEXER_HF_REPO_ID",
     "DEFAULT_NVFP4_CHECKPOINT",
     "DEFAULT_OUTPUT_MULTIPLIER",
     "DEFAULT_SPARSE_CACHE_DIR",
@@ -88,5 +91,6 @@ __all__ = [
     "normalize_index_cache_mode",
     "normalize_kv_mode",
     "release_nope_indexer_caches",
+    "resolve_default_nope_indexer_weights_path",
     "set_nope_indexer_runtime_params",
 ]

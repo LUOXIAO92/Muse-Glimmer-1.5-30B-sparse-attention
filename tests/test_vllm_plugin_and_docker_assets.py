@@ -7,17 +7,23 @@ from pathlib import Path
 import subprocess
 import sys
 import tomllib
+import types
 import unittest
+from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for _p in (str(SRC_DIR), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+from _indexer_fixture import get_synthetic_bf16_indexer_safetensors  # noqa: E402
 import torch  # noqa: E402
 
 from muse_sparse.attention import (  # noqa: E402
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     NoPEIndexerConfig,
     build_13_layer_nope_indexer_cores,
 )
@@ -56,6 +62,26 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
         self.assertFalse(cfg_default.background_summary)
         self.assertEqual(cfg_default.index_cache_mode, "q4_0")
         self.assertEqual(cfg_default.weights_path, DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
+
+        # Verify lazy `resolve_weights_path()` auto-downloads BF16 master from HF Hub on runner init:
+        bf16_st = get_synthetic_bf16_indexer_safetensors()
+        dl_calls: list[tuple[str, str]] = []
+
+        def _fake_hf_dl(repo_id: str, filename: str, **_kw):
+            dl_calls.append((repo_id, filename))
+            return str(bf16_st)
+
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.hf_hub_download = _fake_hf_dl  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+            resolved_p = cfg_default.resolve_weights_path()
+            self.assertEqual(resolved_p, bf16_st)
+            self.assertEqual(
+                dl_calls[-1],
+                (DEFAULT_NOPE_INDEXER_HF_REPO_ID, "nope_indexer_bf16.safetensors"),
+            )
+            lazy_runner = VLLMPagedGlobalSparseRunner(cfg_default, device="cpu")
+            self.assertEqual(len(lazy_runner.indexer_cores), 13)
 
         cfg_extreme = SparseServingConfig.from_env(
             {
@@ -192,6 +218,13 @@ class TestVLLMPluginAndDockerAssets(unittest.TestCase):
             self.assertIn("MUSE_SPARSE_INDEX_CACHE", txt, f"{rel} missing index cache env")
             for legacy_tok in ("hnsar_lora", "quest_calibrated", "quest_free", "calibrated_qhead_weights"):
                 self.assertNotIn(legacy_tok, txt, f"{rel} still contains legacy token {legacy_tok!r}")
+
+        compose_txt = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface",
+            compose_txt,
+            "docker-compose.yml must persist HuggingFace Hub cache across container restarts",
+        )
 
         # Verify shell scripts parse cleanly with `bash -n`:
         for sh_rel in ("docker/entrypoint.sh", "scripts/run_vllm_docker.sh"):

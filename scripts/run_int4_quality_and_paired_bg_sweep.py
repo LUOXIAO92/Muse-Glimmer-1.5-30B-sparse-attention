@@ -40,10 +40,12 @@ if str(SRC_DIR) not in sys.path:
 
 from muse_sparse.runtime.env import (  # noqa: E402
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     DEFAULT_NVFP4_CHECKPOINT,
     DEFAULT_SPARSE_CACHE_DIR,
     assert_not_inside_readonly_models,
     ensure_runtime_path,
+    resolve_default_nope_indexer_weights_path,
 )
 
 ensure_runtime_path()
@@ -734,7 +736,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Run Suite 3 INT4 RULER parity, n>=200 paired bg_budget_ratio sweep, and consolidate Task 49 JSON."
     )
     parser.add_argument("--nvfp4-model-dir", default=DEFAULT_NVFP4_CHECKPOINT)
-    parser.add_argument("--indexer-path", default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS))
+    parser.add_argument(
+        "--indexer-path",
+        default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
+        help=f"NoPE-Indexer .safetensors or HF repo_id (default auto-resolves {DEFAULT_NOPE_INDEXER_HF_REPO_ID}).",
+    )
     parser.add_argument("--cache-root", type=Path, default=DEFAULT_SPARSE_CACHE_DIR)
     parser.add_argument(
         "--suite3-ckpt-dir",
@@ -761,9 +767,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.nvfp4_model_dir, device="cuda", attn_implementation="flash_attention_2"
     )
     tokenizer = load_tokenizer(args.nvfp4_model_dir)
+    resolved_idx_path = (
+        resolve_default_nope_indexer_weights_path(require_safetensors=True)
+        if (
+            not Path(args.indexer_path).is_file()
+            and Path(args.indexer_path) == DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
+        )
+        else args.indexer_path
+    )
     installed, _ = attach_phase3_indexer_to_model(
         model,
-        checkpoint_path=args.indexer_path,
+        checkpoint_path=resolved_idx_path,
         enable_cmp=False,
         bg_version="v2",
         bg_budget_ratio=0.125,

@@ -56,6 +56,7 @@ from ..kv_cache.summary_quantization import (
 )
 from ..runtime.env import (
     DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     GLOBAL_NOPE_LAYER_INDICES,
     _resolve_bundled_asset,
     assert_not_inside_readonly_models,
@@ -1446,7 +1447,9 @@ _HF_REPO_ID_SPEC_RE = re.compile(
 )
 
 _HF_DEFAULT_SAFETENSORS_CANDIDATES: tuple[str, ...] = (
+    "nope_indexer_bf16.safetensors",
     "nope_indexer_fp8.safetensors",
+    "weights/nope_indexer_bf16.safetensors",
     "weights/nope_indexer_fp8.safetensors",
     INDEXER_COMPANION_SHARD_NAME,
 )
@@ -1657,8 +1660,10 @@ def resolve_indexer_source(
     # 3. Existing local directory (e.g. cloned or `hf download --local-dir` HuggingFace folder):
     if candidate_local.is_dir():
         priority_st = (
+            candidate_local / "nope_indexer_bf16.safetensors",
             candidate_local / "nope_indexer_fp8.safetensors",
             candidate_local / INDEXER_COMPANION_SHARD_NAME,
+            candidate_local / "weights" / "nope_indexer_bf16.safetensors",
             candidate_local / "weights" / "nope_indexer_fp8.safetensors",
         )
         for st_cand in priority_st:
@@ -2509,7 +2514,7 @@ def inject_indexer_into_quantized_gguf(
 # Stage 4: Ready-to-Upload HuggingFace Release Bundle (`prepare-hf-release`)
 # ==============================================================================
 
-DEFAULT_HF_RELEASE_REPO_ID: str = "LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer"
+DEFAULT_HF_RELEASE_REPO_ID: str = DEFAULT_NOPE_INDEXER_HF_REPO_ID
 DEFAULT_GITHUB_REPO_URL: str = (
     "https://github.com/LUOXIAO92/Muse-Glimmer-1.5-30B-sparse-attention"
 )
@@ -2534,6 +2539,111 @@ def _is_native_fp8_nope_indexer_safetensors(path: Path) -> bool:
             return has_fp8_scales and all_canonical
     except Exception:  # noqa: BLE001
         return False
+
+
+def _is_native_bf16_nope_indexer_safetensors(path: Path) -> bool:
+    """Return True if ``path`` is already a canonical ``layers.*`` BF16 NoPE-Indexer safetensors."""
+    try:
+        with safe_open(str(path), framework="pt", device="cpu") as sf:
+            keys = list(sf.keys())
+            if not keys:
+                return False
+            if any(k.endswith(".weight_scale") for k in keys):
+                return False
+            if not all(k.startswith("layers.") for k in keys):
+                return False
+            meta = sf.metadata() or {}
+            if meta.get("norm_unit_offset", "1") == "0":
+                return False
+            for k in keys:
+                dt = str(sf.get_slice(k).get_dtype()).upper()
+                is_unit_norm = k.endswith(
+                    (".self_attn.indexer.q_norm.weight", ".self_attn.indexer.k_norm.weight")
+                )
+                if is_unit_norm:
+                    if dt != "F32":
+                        return False
+                elif dt != "BF16":
+                    return False
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _save_canonical_bf16_nope_indexer_safetensors(
+    output_path: Path,
+    *,
+    idx_cfg: Mapping[str, Any],
+    canonical_tensors: Mapping[str, torch.Tensor],
+    norms_are_folded_gguf: bool,
+    raw_meta: Mapping[str, str],
+) -> dict[str, Any]:
+    """Pack canonical ``layers.*`` indexer tensors into ``nope_indexer_bf16.safetensors``."""
+    packed: dict[str, torch.Tensor] = {}
+    has_cmp = False
+    for k, t in sorted(canonical_tensors.items()):
+        is_unit_norm = k.endswith(
+            (".self_attn.indexer.q_norm.weight", ".self_attn.indexer.k_norm.weight")
+        )
+        if ".cmp_branch." in k or ".fusion." in k:
+            has_cmp = True
+
+        if is_unit_norm:
+            t_hf = (
+                (t.float() - 1.0).contiguous()
+                if norms_are_folded_gguf
+                else t.float().contiguous()
+            )
+            packed[k] = t_hf
+        else:
+            packed[k] = t.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+
+    stored_scalars = sum(int(v.numel()) for v in packed.values())
+    header_meta: dict[str, str] = {
+        "schema_version": str(raw_meta.get("schema_version", "3.0")),
+        "format": str(raw_meta.get("format", "muse_sparse_hnsar_v3")),
+        "storage_dtype": "bfloat16",
+        "hidden_size": str(idx_cfg["hidden_size"]),
+        "num_qo_heads": str(raw_meta.get("num_qo_heads", "32")),
+        "num_kv_heads": str(idx_cfg["num_indexer_kv_heads"]),
+        "head_dim": str(raw_meta.get("head_dim", "128")),
+        "num_indexer_q_heads_per_kv": str(idx_cfg["num_indexer_q_heads_per_kv"]),
+        "indexer_head_dim": str(idx_cfg["indexer_head_dim"]),
+        "subblock_size": str(idx_cfg["subblock_size"]),
+        "page_size": str(idx_cfg["page_size"]),
+        "q_tile_size": str(idx_cfg["q_tile_size"]),
+        "use_head_proj": "1" if idx_cfg["use_head_proj"] else "0",
+        "use_rope": "0",
+        "enable_cmp": "1" if has_cmp else "0",
+        "has_cmp_weights": "1" if has_cmp else "0",
+        "fusion_mode": "online_lse",
+        "summary_kv_mode": str(idx_cfg["index_cache_mode"]),
+        "global_layer_indices": json.dumps(
+            [int(x) for x in idx_cfg["global_nope_layers"]]
+        ),
+        "num_parameters": str(stored_scalars),
+    }
+    for opt_k in ("stage", "step"):
+        if opt_k in raw_meta:
+            header_meta[opt_k] = str(raw_meta[opt_k])
+
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    save_safetensors_file(packed, str(tmp_path), metadata=header_meta)
+    with open(tmp_path, "rb") as fs:
+        os.fsync(fs.fileno())
+    os.replace(tmp_path, output_path)
+
+    size_bytes = int(output_path.stat().st_size)
+    return {
+        "file": output_path.name,
+        "size_bytes": size_bytes,
+        "size_mib": round(size_bytes / float(1024**2), 3),
+        "num_tensors": len(packed),
+        "stored_scalars": stored_scalars,
+        "storage_dtype": "bfloat16",
+        "sha256": _compute_file_sha256(output_path),
+        "metadata": header_meta,
+    }
 
 
 def _save_canonical_fp8_nope_indexer_safetensors(
@@ -2624,8 +2734,16 @@ def _render_hf_release_model_card(
     f16_gguf_mib: float,
     q8_0_gguf_mib: float,
     default_top_k: int,
+    bf16_mib: float | None = None,
 ) -> str:
     """Render a clean, concise HuggingFace ``README.md`` Model Card (Usage + Benchmark Charts)."""
+    bf16_bullet = (
+        f"- `nope_indexer_bf16.safetensors` (`{bf16_mib:.2f} MiB`): Lossless uncompressed `BF16` master "
+        "13-layer `NoPE-Indexer` + optional `[Experimental]` Background Summary weights (`FP32` RMSNorms; "
+        "preferred automatically by `vLLM`, `inject-gguf`, and `merge-bf16`).\n"
+        if bf16_mib is not None
+        else ""
+    )
     return f"""---
 license: other
 license_name: mitnc-1.0
@@ -2647,7 +2765,7 @@ Drop-in 13-layer **`NoPE-Indexer`** sparse-attention weights for Meta's **`Muse-
 
 ### Included Files
 
-- `nope_indexer_fp8.safetensors` (`{fp8_mib:.2f} MiB`): Canonical `FP8`-packed 13-layer `NoPE-Indexer` + optional `[Experimental]` Background Summary weights (`vLLM`, `inject-gguf`, and `merge-bf16`).
+{bf16_bullet}- `nope_indexer_fp8.safetensors` (`{fp8_mib:.2f} MiB`): Canonical `FP8`-packed 13-layer `NoPE-Indexer` + optional `[Experimental]` Background Summary weights (`vLLM`, `inject-gguf`, and `merge-bf16`).
 - `nope_indexer_f16.gguf` (`{f16_gguf_mib:.2f} MiB`): Standalone `F16` (`F32` norms) companion `GGUF v3` file (includes optional Background Summary tensors; also accepted directly as `--indexer-path`).
 - `nope_indexer_q8_0.gguf` (`{q8_0_gguf_mib:.2f} MiB`): Ultra-compact standalone `Q8_0` (`F32` norms) companion `GGUF v3` file (includes optional Background Summary tensors).
 - `nope_indexer_manifest.json`: Architecture metadata and SHA-256 checksums for all weight files.
@@ -2749,7 +2867,8 @@ def prepare_hf_release_bundle(
 ) -> dict[str, Any]:
     """Assemble a self-contained, ready-to-upload HuggingFace repository directory.
 
-    Emits ``nope_indexer_fp8.safetensors``, ``nope_indexer_f16.gguf``, ``nope_indexer_q8_0.gguf``,
+    Emits ``nope_indexer_bf16.safetensors`` (when built from a lossless non-FP8 ``.safetensors`` master),
+    ``nope_indexer_fp8.safetensors``, ``nope_indexer_f16.gguf``, ``nope_indexer_q8_0.gguf``,
     ``nope_indexer_manifest.json``, ``LICENSE``, ``assets/*.png``, and a concise HuggingFace
     ``README.md`` Model Card (usage commands + benchmark/speed charts).
     """
@@ -2762,17 +2881,58 @@ def prepare_hf_release_bundle(
     repo_clean = str(hf_repo_id).strip() or DEFAULT_HF_RELEASE_REPO_ID
     gh_clean = str(github_repo_url).strip() or DEFAULT_GITHUB_REPO_URL
 
-    # 1. Write or byte-exact copy `nope_indexer_fp8.safetensors`:
+    # 1. Load canonical tensors once and emit `nope_indexer_bf16.safetensors` (when source is lossless non-FP8)
+    #    plus `nope_indexer_fp8.safetensors`:
     out_fp8_st = out_dir / "nope_indexer_fp8.safetensors"
     idx_cfg, canonical_tensors, norms_folded_gguf, raw_meta, _ = (
         _load_canonical_nope_indexer_tensors(
             resolved_src, include_background_summary=True
         )
     )
-    if (
+    is_native_fp8_src = (
         resolved_src.source_kind == "safetensors"
         and _is_native_fp8_nope_indexer_safetensors(resolved_src.resolved_path)
-    ):
+    )
+    has_bf16_master = (
+        resolved_src.source_kind == "safetensors" and not is_native_fp8_src
+    )
+    bf16_art_info: dict[str, Any] | None = None
+    out_bf16_st = out_dir / "nope_indexer_bf16.safetensors"
+
+    if has_bf16_master:
+        if _is_native_bf16_nope_indexer_safetensors(resolved_src.resolved_path):
+            if resolved_src.resolved_path.resolve() != out_bf16_st.resolve():
+                shutil.copy2(resolved_src.resolved_path, out_bf16_st)
+            with safe_open(str(out_bf16_st), framework="pt", device="cpu") as sf:
+                bf_keys = list(sf.keys())
+                bf_meta = dict(sf.metadata() or {})
+                bf_scalars = 0
+                for bk in bf_keys:
+                    n_el = 1
+                    for dim_v in sf.get_slice(bk).get_shape():
+                        n_el *= int(dim_v)
+                    bf_scalars += n_el
+            bf16_size = int(out_bf16_st.stat().st_size)
+            bf16_art_info = {
+                "file": out_bf16_st.name,
+                "size_bytes": bf16_size,
+                "size_mib": round(bf16_size / float(1024**2), 3),
+                "num_tensors": len(bf_keys),
+                "stored_scalars": bf_scalars,
+                "storage_dtype": "bfloat16",
+                "sha256": _compute_file_sha256(out_bf16_st),
+                "metadata": bf_meta,
+            }
+        else:
+            bf16_art_info = _save_canonical_bf16_nope_indexer_safetensors(
+                out_bf16_st,
+                idx_cfg=idx_cfg,
+                canonical_tensors=canonical_tensors,
+                norms_are_folded_gguf=norms_folded_gguf,
+                raw_meta=raw_meta,
+            )
+
+    if is_native_fp8_src:
         if resolved_src.resolved_path.resolve() != out_fp8_st.resolve():
             shutil.copy2(resolved_src.resolved_path, out_fp8_st)
         with safe_open(str(out_fp8_st), framework="pt", device="cpu") as sf:
@@ -2804,10 +2964,12 @@ def prepare_hf_release_bundle(
             raw_meta=raw_meta,
         )
 
-    # 2. Export standalone companion GGUFs (`f16` and `q8_0`, both including Background Summary):
+    # 2. Export standalone companion GGUFs (`f16` and `q8_0`, both including Background Summary)
+    #    directly from `nope_indexer_bf16.safetensors` when available (else `nope_indexer_fp8.safetensors`):
+    gguf_src_st = out_bf16_st if has_bf16_master else out_fp8_st
     out_f16_gguf = out_dir / "nope_indexer_f16.gguf"
     f16_stats = export_standalone_indexer_gguf(
-        indexer_path=out_fp8_st,
+        indexer_path=gguf_src_st,
         output_gguf_path=out_f16_gguf,
         arch=arch,
         indexer_type="f16",
@@ -2817,7 +2979,7 @@ def prepare_hf_release_bundle(
 
     out_q8_gguf = out_dir / "nope_indexer_q8_0.gguf"
     q8_stats = export_standalone_indexer_gguf(
-        indexer_path=out_fp8_st,
+        indexer_path=gguf_src_st,
         output_gguf_path=out_q8_gguf,
         arch=arch,
         indexer_type="q8_0",
@@ -2841,7 +3003,7 @@ def prepare_hf_release_bundle(
         shutil.copy2(chart_src, dst_chart)
         copied_charts.append(rel_chart)
 
-    # 4. Write `nope_indexer_manifest.json` with exact SHA-256 & byte sizes of all 3 weight artifacts:
+    # 4. Write `nope_indexer_manifest.json` with exact SHA-256 & byte sizes of all emitted weight artifacts:
     if DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST.is_file():
         manifest_obj: dict[str, Any] = json.loads(
             DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST.read_text(encoding="utf-8")
@@ -2851,6 +3013,12 @@ def prepare_hf_release_bundle(
         )
         base_fp8_entry.update(fp8_art_info)
         fp8_art_info = base_fp8_entry
+        if bf16_art_info is not None:
+            base_bf16_entry = dict(
+                (manifest_obj.get("artifacts") or {}).get("nope_indexer_bf16") or {}
+            )
+            base_bf16_entry.update(bf16_art_info)
+            bf16_art_info = base_bf16_entry
     else:
         manifest_obj = {
             "schema_version": "3.0",
@@ -2874,29 +3042,34 @@ def prepare_hf_release_bundle(
             },
         }
 
-    manifest_obj["artifacts"] = {
-        "nope_indexer_fp8": fp8_art_info,
-        "nope_indexer_f16_gguf": {
-            "file": out_f16_gguf.name,
-            "size_bytes": int(f16_stats["size_bytes"]),
-            "size_mib": float(f16_stats["size_mib"]),
-            "num_tensors": int(f16_stats["tensor_count"]),
-            "gguf_version": int(f16_stats["gguf_version"]),
-            "indexer_type": "f16",
-            "include_background_summary": bool(f16_stats["include_background_summary"]),
-            "sha256": str(f16_stats["sha256"]),
-        },
-        "nope_indexer_q8_0_gguf": {
-            "file": out_q8_gguf.name,
-            "size_bytes": int(q8_stats["size_bytes"]),
-            "size_mib": float(q8_stats["size_mib"]),
-            "num_tensors": int(q8_stats["tensor_count"]),
-            "gguf_version": int(q8_stats["gguf_version"]),
-            "indexer_type": "q8_0",
-            "include_background_summary": bool(q8_stats["include_background_summary"]),
-            "sha256": str(q8_stats["sha256"]),
-        },
+    manifest_obj["hf_repo_id"] = repo_clean
+    artifacts_dict: dict[str, Any] = {}
+    if bf16_art_info is not None:
+        artifacts_dict["nope_indexer_bf16"] = bf16_art_info
+    artifacts_dict["nope_indexer_fp8"] = fp8_art_info
+    artifacts_dict["nope_indexer_f16_gguf"] = {
+        "file": out_f16_gguf.name,
+        "size_bytes": int(f16_stats["size_bytes"]),
+        "size_mib": float(f16_stats["size_mib"]),
+        "num_tensors": int(f16_stats["tensor_count"]),
+        "gguf_version": int(f16_stats["gguf_version"]),
+        "indexer_type": "f16",
+        "derived_from": gguf_src_st.name,
+        "include_background_summary": bool(f16_stats["include_background_summary"]),
+        "sha256": str(f16_stats["sha256"]),
     }
+    artifacts_dict["nope_indexer_q8_0_gguf"] = {
+        "file": out_q8_gguf.name,
+        "size_bytes": int(q8_stats["size_bytes"]),
+        "size_mib": float(q8_stats["size_mib"]),
+        "num_tensors": int(q8_stats["tensor_count"]),
+        "gguf_version": int(q8_stats["gguf_version"]),
+        "indexer_type": "q8_0",
+        "derived_from": gguf_src_st.name,
+        "include_background_summary": bool(q8_stats["include_background_summary"]),
+        "sha256": str(q8_stats["sha256"]),
+    }
+    manifest_obj["artifacts"] = artifacts_dict
     manifest_out = out_dir / "nope_indexer_manifest.json"
     manifest_out.write_text(
         json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8"
@@ -2910,6 +3083,9 @@ def prepare_hf_release_bundle(
         f16_gguf_mib=float(f16_stats["size_mib"]),
         q8_0_gguf_mib=float(q8_stats["size_mib"]),
         default_top_k=int(default_top_k),
+        bf16_mib=(
+            float(bf16_art_info["size_mib"]) if bf16_art_info is not None else None
+        ),
     )
     readme_out = out_dir / "README.md"
     readme_out.write_text(card_md, encoding="utf-8")

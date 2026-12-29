@@ -794,6 +794,27 @@ class TestMultilingualReadmes(unittest.TestCase):
             f"reports/nope_indexer_benchmarks_and_prefill.md missing companion link to {COMPANION_LINEAR_X_CHART}",
         )
 
+        # Also verify every relative link across llama_cpp/README.md, archive/README.md, and reports/*.md resolves:
+        extra_active_docs = [
+            REPO_ROOT / "llama_cpp" / "README.md",
+            REPO_ROOT / "archive" / "README.md",
+            *sorted((REPO_ROOT / "reports").glob("*.md")),
+        ]
+        for doc_path in extra_active_docs:
+            doc_txt = doc_path.read_text(encoding="utf-8")
+            for raw_target in MARKDOWN_LINK_RX.findall(doc_txt):
+                target = raw_target.strip()
+                if target.startswith(("#", "http://", "https://", "mailto:")):
+                    continue
+                rel_file = target.split("#", 1)[0]
+                if not rel_file:
+                    continue
+                resolved = (doc_path.parent / rel_file).resolve()
+                self.assertTrue(
+                    resolved.exists(),
+                    f"Broken relative link in {doc_path.relative_to(REPO_ROOT)}: {target}",
+                )
+
     def test_04_required_nope_indexer_fairness_serving_export_and_license_tokens(self) -> None:
         required_tokens = (
             "NoPE-Indexer",
@@ -803,7 +824,9 @@ class TestMultilingualReadmes(unittest.TestCase):
             "https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer",
             "--indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer",
             "(LICENSE)",
-            "weights/nope_indexer_fp8.safetensors",
+            "nope_indexer_bf16.safetensors",
+            "nope_indexer_fp8.safetensors",
+            "131.72 MiB",
             "weights/nope_indexer_manifest.json",
             "reports/nope_indexer_benchmarks_and_prefill.md",
             "reports/configuration_and_gguf_export.md",

@@ -6,7 +6,7 @@
 
 **`NoPE-Indexer`** is a drop-in sparse-attention module, zero-sync fused Triton prefill/decode runtime (`vLLM 0.36.0` + `GGUF Q4_K_M`), native C++/CUDA `llama.cpp` backend (`Q4_0 __dp4a` + FP16 `WMMA` TensorCores), one-click multimodal Docker server, and zero-dequantization `GGUF v3` injector/exporter for Meta's **`Muse-Glimmer-1.5-30B`**. It routes only the **13 Global NoPE layers** while keeping **100% of the `30.5B` language backbone (`39` local `SWA-2048` layers, `78 MiB` fixed KV) and `1.8B ViT-G/14` vision encoder strictly frozen** (zero LoRA, zero short-context drift whenever `seq_len <= budget`), transferring zero-shot (`0` retraining steps) from a single **`68.38 MiB` `FP8` checkpoint** directly onto **4-bit `NVFP4` and `GGUF Q4_K_M`** with a universal default **`INT4` (`GGML Q4_0`, `72 B/vec`) `4-Bit Index Cache`** on one 32 GB GPU.
 
-- **HuggingFace Weights (`safetensors` & Companion `GGUF v3`)**: [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
+- **HuggingFace Weights (`BF16` Master, `FP8`, & Companion `GGUF v3`)**: [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) (`nope_indexer_bf16.safetensors` `131.72 MiB`, `nope_indexer_fp8.safetensors` `68.38 MiB`, `nope_indexer_f16.gguf`, `nope_indexer_q8_0.gguf`; auto-resolved `BF16`-first on first run)
 - **Full End-to-End Speed (`1k–256k`), Native `llama.cpp`, `n=233` Paired `bg_ratio` Sweep, & Quantized Benchmarks (`±1σ` SE)**: [`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md) ([`results/int4_operator_fusion_and_bg_ratio_benchmarks.json`](results/int4_operator_fusion_and_bg_ratio_benchmarks.json), [`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json), [`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json))
 - **Serving Configuration, `BF16 / GGUF v3` Export, & Native C++/CUDA `llama.cpp` Guide**: [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) and [`llama_cpp/README.md`](llama_cpp/README.md)
 
@@ -21,7 +21,7 @@
   - [4.1 Decoupled Pure-NoPE 4×4 → P=16 Page Indexer](#41-decoupled-pure-nope-44--p16-page-indexer)
   - [4.2 Experimental Background Summary v2 & Zero-Double-Counting Online-LSE Merge](#42-experimental-background-summary-v2--zero-double-counting-online-lse-merge)
   - [4.3 Literature & Theoretical Provenance](#43-literature--theoretical-provenance)
-- [5. Repository Layout & Bundled Weights](#5-repository-layout--bundled-weights)
+- [5. Repository Layout & HuggingFace Weights](#5-repository-layout--huggingface-weights)
 - [6. License](#6-license)
 
 ---
@@ -34,7 +34,7 @@
 
 > **Proportional Linear-X (`0→256k` / `0→128k`) Visual Comparison**: [`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](assets/nope_indexer_e2e_speed_linear_x_comparison.png) — companion all-linear X & Y view showing `≥64k` spans `75%` of the `0–256k` token axis (`O(N)` rays vs. `O(N²)` parabolas).
 
-- **Universal Default `INT4` `4-Bit Index Cache` (`72 B/vec`) & Strict Production Defaults**: All three runtimes (`vLLM 0.36.0 NVFP4`, native C++/CUDA `llama.cpp Q4_K_M`, and in-repo `GGUF Q4_K_M`) load the **identical `68.38 MiB` `FP8` `NoPE-Indexer` checkpoint** ([`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors), `0` retraining steps), **identical uncompressed `BF16` / `F16` Main Attention KV Caches** (`1,664 MiB` @ `128k`, `3,328 MiB` @ `256k` across 13 Global layers, plus **`78 MiB`** bounded `SWA-2048` across 39 local layers), and **identical default `INT4` (`GGML Q4_0`, `72 B/vec`) `4-Bit Index Cache`** (**`58.5 MiB`** @ `128k`, `117.0 MiB` @ `256k`, `3.56×` smaller than `BF16`; `MUSE_SPARSE_INDEX_CACHE=int4`, `MUSE_SPARSE_BACKGROUND_SUMMARY=0` default `OFF`). Every speed and layer-breakdown panel uses a **strictly linear Y-axis** with **`±1σ`** standard error (SE) bars.
+- **Universal Default `INT4` `4-Bit Index Cache` (`72 B/vec`) & Strict Production Defaults**: All three runtimes (`vLLM 0.36.0 NVFP4`, native C++/CUDA `llama.cpp Q4_K_M`, and in-repo `GGUF Q4_K_M`) load the **identical 13-layer `NoPE-Indexer` weights** hosted on [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) (lossless `131.72 MiB` `nope_indexer_bf16.safetensors` master & compact `68.38 MiB` `nope_indexer_fp8.safetensors`, SHA-256 manifest in [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json), `0` retraining steps), **identical uncompressed `BF16` / `F16` Main Attention KV Caches** (`1,664 MiB` @ `128k`, `3,328 MiB` @ `256k` across 13 Global layers, plus **`78 MiB`** bounded `SWA-2048` across 39 local layers), and **identical default `INT4` (`GGML Q4_0`, `72 B/vec`) `4-Bit Index Cache`** (**`58.5 MiB`** @ `128k`, `117.0 MiB` @ `256k`, `3.56×` smaller than `BF16`; `MUSE_SPARSE_INDEX_CACHE=int4`, `MUSE_SPARSE_BACKGROUND_SUMMARY=0` default `OFF`). Every speed and layer-breakdown panel uses a **strictly linear Y-axis** with **`±1σ`** standard error (SE) bars.
 - **All-Linear `1k → 256k` End-to-End `TTFT` & `Prefilling Throughput` (Single 32 GB RTX 5090, Sequential Zero-Contention)**:
   - **Production `vLLM 0.36.0` + Fused Zero-Sync Triton (`NVFP4` + Default `INT4`, `0%` prefix cache)**: `Full Attention` (`MUSE_SPARSE_ENABLE=0`) collapses **`-64.9%`** (`11,003 → 3,863 tok/s`), pushing `256k` TTFT to **`67.9 ± 0.08 s`**. Fused zero-sync `NoPE-Indexer` eliminates `98%+` of short-context prefill tax (`1k`: `0.0939 s` vs. `0.0941 s` Full, `-0.21%`; `4k`: `0.3730 s` vs. `0.3723 s`, `+0.19%`) and holds a flat **`9,136–10,197 tok/s`** plateau to `256k`, cutting `256k` TTFT to **`26.6 ± 0.05 s` (`4k` Default `INT4, BG OFF`, `2.55×`, saving `41.3 s`)**, **`25.7 ± 0.06 s` (`1k` Extreme `INT4, BG OFF`, `2.64×`, saving `42.1 s`)**, and **`28.7 ± 0.00 s` (`4k` `[Experimental]` `BG v2 +12.5%`, `2.36×`)**.
   - **Native C++/CUDA `llama.cpp` (`Q4_K_M`, `17.37 GiB` GGUF, `Q4_0 __dp4a` + FP16 `WMMA` TensorCores, Peak `22.07 GiB` @ `256k`)**: `Full Attention` (`LLAMA_NOPE_INDEXER_TOPK=0`) drops from `4,904` to `2,956 tok/s`, reaching **`88.7 ± 0.09 s`** TTFT at `256k`. Native C++/CUDA `NoPE-Indexer` crosses over by `32k–64k` and holds `3,914–4,156 tok/s` at `256k`, cutting `256k` TTFT to **`67.0 ± 0.00 s` (`4k` Default `INT4`, `1.32×`, saving `21.7 s`)** and **`63.1 ± 0.03 s` (`1k` Extreme `INT4`, `1.41×`, saving `25.6 s`)**.
@@ -77,16 +77,16 @@ Full serving & environment variable reference: [`reports/configuration_and_gguf_
 Because `NoPE-Indexer` keeps **100% of the `30.5B` language backbone strictly frozen**, you do **not** need the `61 GB` `BF16` checkpoint—and never need to dequantize or re-quantize—to pair `NoPE-Indexer` with community quantizations (`GSQ-RCO-IQ3_S`, Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`, `Q4_K_M`, `MXFP4`, single `.gguf` or multi-shard split `*-00001-of-0000N.gguf`). The `inject-gguf` subcommand in [`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) streams every base quantized tensor **100% bit-for-bit identically** (`< 128 MiB` host RAM, preserving all official `0..39` and custom `ggml_type` blocks, `imatrix` / tokenizer metadata, and auto-detected `general.architecture`) while appending the 13-layer `NoPE-Indexer` tensors (`+127.4 MiB` in default `f16`, `+67.7 MiB` with `--indexer-type q8_0`, plus optional `+4.3 MiB` `--include-background-summary`). Pass `--indexer-path` explicitly as a HuggingFace `repo_id` (auto-download), local `.safetensors`, standalone companion `.gguf` (`./nope_indexer_f16.gguf`), or downloaded HuggingFace folder:
 
 ```bash
-# 1. Fuse directly from HuggingFace Hub (or pass --indexer-path ./nope_indexer_fp8.safetensors / ./nope_indexer_f16.gguf):
+# 1. Fuse directly from HuggingFace Hub (BF16-first; or pass --indexer-path ./nope_indexer_bf16.safetensors / ./nope_indexer_f16.gguf):
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
   --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
-# 2. Fuse into a multi-shard split community GGUF using local weights (auto-discovers shards 1..N; Q8_0):
+# 2. Fuse into a multi-shard split community GGUF using locally downloaded BF16 weights (auto-discovers shards 1..N; Q8_0):
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path ./nope_indexer_bf16.safetensors \
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
   --indexer-type q8_0
 
@@ -103,7 +103,7 @@ When starting from a HuggingFace `BF16` directory, zero-copy link the strictly r
 # 1. Zero-copy package frozen BF16 base shards + NoPE-Indexer companion shard:
 python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
   --base-model-dir /models/Muse-Glimmer-1.5-30B \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-dir ./exports/muse-glimmer-1.5-30b-nope-indexer-bf16
 
 # 2. Export streaming GGUF v3 binary (or export --out-type f16 and run llama-quantize to Q4_K_M):
@@ -222,9 +222,9 @@ Setting `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (default) or `MUSE_SPARSE_BG_BUDGET_R
 
 ---
 
-## 5. Repository Layout & Bundled Weights
+## 5. Repository Layout & HuggingFace Weights
 
-- [`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors) & [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json): Bundled `68.38 MiB` `FP8`-packed 13-layer `NoPE-Indexer` weights & SHA-256 manifest.
+- [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) & [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json): Official HuggingFace release weights (lossless `131.72 MiB` `nope_indexer_bf16.safetensors` master, compact `68.38 MiB` `nope_indexer_fp8.safetensors`, and `BF16`-derived `nope_indexer_f16.gguf` / `nope_indexer_q8_0.gguf`, auto-resolved `BF16`-first into `~/.cache/huggingface`; zero binary weights tracked in Git) & tracked SHA-256 manifest.
 - `src/muse_sparse/`: Core `NoPE-Indexer` package (`attention/nope_indexer.py`, `attention/experimental_bg_summary_v2.py`, `attention/background_summary.py`, `kv_cache/summary_quantization.py`, `runtime/nvfp4_model.py`, `runtime/q4_gguf_model.py`, `serving/vllm_plugin.py`, `serving/triton_nope_decode.py`, `export/merge_bf16_and_gguf.py`, `eval/paired_bg_ratio_eval.py`, `eval/nope_indexer_quantized_suite.py`).
 - `llama_cpp/`: Native C++/CUDA `llama.cpp` `NoPE-Indexer` backend (`Q4_0 __dp4a` + FP16 `WMMA` TensorCores), patch, one-command CUDA builder, and usage guide ([`llama_cpp/README.md`](llama_cpp/README.md)).
 - `scripts/` & `docker/`: Chart renderer ([`scripts/generate_nope_indexer_charts.py`](scripts/generate_nope_indexer_charts.py)), `BF16 / GGUF v3` exporter ([`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py)), `llama.cpp` & paired `bg_ratio` benchmark scripts ([`scripts/benchmark_llama_cpp_e2e.py`](scripts/benchmark_llama_cpp_e2e.py), [`scripts/run_int4_quality_and_paired_bg_sweep.py`](scripts/run_int4_quality_and_paired_bg_sweep.py)), Docker launcher ([`scripts/run_vllm_docker.sh`](scripts/run_vllm_docker.sh)), and OpenAI API verifier ([`scripts/verify_openai_api.py`](scripts/verify_openai_api.py)).

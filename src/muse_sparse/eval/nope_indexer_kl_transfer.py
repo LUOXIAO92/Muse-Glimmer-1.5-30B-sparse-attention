@@ -39,11 +39,13 @@ from typing import Any, Mapping, Sequence
 from ..runtime.env import (
     DEFAULT_BF16_CHECKPOINT,
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     DEFAULT_NVFP4_CHECKPOINT,
     DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
     ensure_runtime_path,
+    resolve_default_nope_indexer_weights_path,
 )
 
 ensure_runtime_path()
@@ -1310,7 +1312,7 @@ def assemble_consolidated_results(
                 if b in bf16_ruler_vars[ref_k][h]
             }
 
-    idx_path = Path(DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS)
+    idx_path = Path(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS)
     idx_bytes = int(idx_path.stat().st_size) if idx_path.is_file() else 71705024
     idx_sha256 = (
         hashlib.sha256(idx_path.read_bytes()).hexdigest()
@@ -1474,7 +1476,10 @@ def _build_cli() -> argparse.ArgumentParser:
     p_nv.add_argument("--nvfp4-model-dir", type=str, default=DEFAULT_NVFP4_CHECKPOINT)
     p_nv.add_argument("--bf16-model-dir", type=str, default=DEFAULT_BF16_CHECKPOINT)
     p_nv.add_argument(
-        "--indexer-path", type=str, default=str(DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS)
+        "--indexer-path",
+        type=str,
+        default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
+        help=f"NoPE-Indexer .safetensors or HF repo_id (default auto-resolves {DEFAULT_NOPE_INDEXER_HF_REPO_ID}).",
     )
     p_nv.add_argument("--replay-32k-shard", type=str, required=True)
     p_nv.add_argument(
@@ -1488,7 +1493,10 @@ def _build_cli() -> argparse.ArgumentParser:
     p_q4 = sub.add_parser("run-gguf-q4")
     p_q4.add_argument("--bf16-model-dir", type=str, default=DEFAULT_BF16_CHECKPOINT)
     p_q4.add_argument(
-        "--indexer-path", type=str, default=str(DEFAULT_BUNDLED_PHASE3_INDEXER_SAFETENSORS)
+        "--indexer-path",
+        type=str,
+        default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
+        help=f"NoPE-Indexer .safetensors or HF repo_id (default auto-resolves {DEFAULT_NOPE_INDEXER_HF_REPO_ID}).",
     )
     p_q4.add_argument("--replay-32k-shard", type=str, required=True)
     p_q4.add_argument(
@@ -1529,6 +1537,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             attn_implementation=args.attn_impl,
         )
         return 0
+    if args.command in ("run-nvfp4", "run-gguf-q4") and (
+        not Path(args.indexer_path).is_file()
+        and Path(args.indexer_path) == DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
+    ):
+        args.indexer_path = str(
+            resolve_default_nope_indexer_weights_path(require_safetensors=True)
+        )
     if args.command == "run-nvfp4":
         run_nvfp4_suite(
             nvfp4_checkpoint_dir=args.nvfp4_model_dir,

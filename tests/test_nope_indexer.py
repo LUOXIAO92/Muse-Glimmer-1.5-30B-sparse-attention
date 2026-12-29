@@ -8,10 +8,17 @@ import sys
 import tempfile
 import unittest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for _p in (str(SRC_DIR), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from _indexer_fixture import (  # noqa: E402
+    get_synthetic_bf16_indexer_safetensors,
+    get_synthetic_fp8_indexer_safetensors,
+)
 
 from safetensors.torch import save_file as save_safetensors_file  # noqa: E402
 import torch  # noqa: E402
@@ -268,17 +275,23 @@ class TestNoPEIndexerCoreAndExport(unittest.TestCase):
         self.assertEqual(res["max_abs_diff"], 0.0)
         self.assertTrue(res["exact_bit_match"])
 
-        self.assertTrue(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS.is_file())
-        cores, payload = load_nope_indexer_checkpoint(
-            DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
-            config_overrides={"prefill_backend": "reference", "budget_cap": 4096},
-            device="cpu",
-        )
-        self.assertEqual(
-            tuple(int(k) for k in sorted(cores.keys(), key=int)),
-            GLOBAL_NOPE_LAYER_INDICES,
-        )
-        self.assertEqual(payload["metadata"]["storage_dtype"], "float8_e4m3fn")
+        for fixture_fn, expected_dtype, expected_tensors in (
+            (get_synthetic_bf16_indexer_safetensors, "bfloat16", 195),
+            (get_synthetic_fp8_indexer_safetensors, "float8_e4m3fn", 221),
+        ):
+            st_path = fixture_fn()
+            self.assertTrue(st_path.is_file())
+            cores, payload = load_nope_indexer_checkpoint(
+                st_path,
+                config_overrides={"prefill_backend": "reference", "budget_cap": 4096},
+                device="cpu",
+            )
+            self.assertEqual(
+                tuple(int(k) for k in sorted(cores.keys(), key=int)),
+                GLOBAL_NOPE_LAYER_INDICES,
+            )
+            self.assertEqual(payload["metadata"]["storage_dtype"], expected_dtype)
+            self.assertEqual(payload["num_tensors"], expected_tensors)
 
     def test_08_forward_decode_paged_4bit_bg_on_and_off_parity(self) -> None:
         """Verify NoPEIndexerCore.forward_decode_paged across nvfp4/q4_0/bf16 and BG ON/OFF."""

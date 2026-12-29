@@ -44,10 +44,10 @@ from muse_sparse.runtime.env import (  # noqa: E402
 )
 
 _INDEXER_PATH_HELP = (
-    "Explicit NoPE-Indexer weight source (required): local .safetensors "
-    "(e.g. weights/nope_indexer_fp8.safetensors), standalone companion .gguf "
-    "(e.g. ./nope_indexer_f16.gguf), local HuggingFace directory, or HuggingFace repo_id "
-    f"(e.g. {DEFAULT_HF_RELEASE_REPO_ID})."
+    "Explicit NoPE-Indexer weight source (required): HuggingFace repo_id "
+    f"(e.g. {DEFAULT_HF_RELEASE_REPO_ID}, auto-resolving nope_indexer_bf16.safetensors first), "
+    "local .safetensors (e.g. ./nope_indexer_bf16.safetensors or ./nope_indexer_fp8.safetensors), "
+    "standalone companion .gguf (e.g. ./nope_indexer_f16.gguf), or local HuggingFace directory."
 )
 
 

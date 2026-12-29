@@ -36,6 +36,9 @@ _CONTAINER_SPARSE_HOME: Path = Path(
 )
 
 
+DEFAULT_NOPE_INDEXER_HF_REPO_ID: str = "LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer"
+
+
 def _resolve_bundled_asset(rel_path: str) -> Path:
     for base in (_PACKAGE_REPO_ROOT, _CONTAINER_SPARSE_HOME):
         cand = base / rel_path
@@ -44,12 +47,45 @@ def _resolve_bundled_asset(rel_path: str) -> Path:
     return Path(rel_path)
 
 
-DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS: Path = _resolve_bundled_asset(
-    "weights/nope_indexer_fp8.safetensors"
+def _resolve_default_local_nope_indexer_safetensors() -> Path:
+    bf16_cand = _resolve_bundled_asset("weights/nope_indexer_bf16.safetensors")
+    if bf16_cand.is_file():
+        return bf16_cand
+    return _resolve_bundled_asset("weights/nope_indexer_fp8.safetensors")
+
+
+DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS: Path = (
+    _resolve_default_local_nope_indexer_safetensors()
 )
 DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST: Path = _resolve_bundled_asset(
     "weights/nope_indexer_manifest.json"
 )
+
+
+def resolve_default_nope_indexer_weights_path(
+    *,
+    require_safetensors: bool = True,
+) -> Path:
+    """Resolve local ``weights/nope_indexer_{bf16,fp8}.safetensors`` if present, else auto-download from HF Hub."""
+    container_home = Path(
+        os.environ.get("MUSE_SPARSE_HOME", str(_CONTAINER_SPARSE_HOME))
+    )
+    search_roots = (_PACKAGE_REPO_ROOT, container_home, Path.cwd())
+    for rel_path in (
+        "weights/nope_indexer_bf16.safetensors",
+        "weights/nope_indexer_fp8.safetensors",
+    ):
+        for base in search_roots:
+            cand = base / rel_path
+            if cand.is_file():
+                return cand
+
+    from ..export.merge_bf16_and_gguf import resolve_indexer_source
+
+    return resolve_indexer_source(
+        DEFAULT_NOPE_INDEXER_HF_REPO_ID,
+        require_safetensors=require_safetensors,
+    ).resolved_path
 
 GLOBAL_NOPE_LAYER_INDICES: tuple[int, ...] = (
     3,

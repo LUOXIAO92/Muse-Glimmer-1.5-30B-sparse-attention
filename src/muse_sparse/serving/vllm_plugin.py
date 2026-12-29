@@ -29,8 +29,10 @@ from typing import Any, Literal
 
 from ..runtime.env import (
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     GLOBAL_NOPE_LAYER_INDICES,
     ensure_runtime_path,
+    resolve_default_nope_indexer_weights_path,
 )
 
 ensure_runtime_path()
@@ -463,6 +465,27 @@ class SparseServingConfig:
             q_tile_size=q_tile_size,
             weights_path=weights_path,
             log_every=log_every,
+        )
+
+    def resolve_weights_path(self) -> Path:
+        """Resolve active ``NoPE-Indexer`` `.safetensors` path lazily (local file or HF Hub auto-download)."""
+        if self.weights_path.is_file():
+            return self.weights_path
+        if self.weights_path == DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS:
+            return resolve_default_nope_indexer_weights_path(require_safetensors=True)
+        from ..export.merge_bf16_and_gguf import (
+            _parse_hf_hub_spec,
+            resolve_indexer_source,
+        )
+
+        raw = str(self.weights_path).strip()
+        if self.weights_path.is_dir() or _parse_hf_hub_spec(raw) is not None:
+            return resolve_indexer_source(
+                raw, require_safetensors=True
+            ).resolved_path
+        raise FileNotFoundError(
+            f"NoPE-Indexer checkpoint not found at {self.weights_path}. "
+            f"Set MUSE_SPARSE_INDEXER_WEIGHTS_PATH or allow access to {DEFAULT_NOPE_INDEXER_HF_REPO_ID}."
         )
 
     def effective_budget_for_len(self, seq_len: int) -> int:
@@ -1020,19 +1043,7 @@ class VLLMPagedGlobalSparseRunner:
                 else:
                     core_m.config.enable_cmp = False
         else:
-            resolved_w_path = self.config.weights_path
-            if not resolved_w_path.is_file():
-                from ..export.merge_bf16_and_gguf import resolve_indexer_source
-
-                try:
-                    resolved_w_path = resolve_indexer_source(
-                        resolved_w_path, require_safetensors=True
-                    ).resolved_path
-                except FileNotFoundError as exc:
-                    raise FileNotFoundError(
-                        f"NoPE-Indexer checkpoint not found at {self.config.weights_path}. "
-                        "Set MUSE_SPARSE_INDEXER_WEIGHTS_PATH or ensure weights/nope_indexer_fp8.safetensors exists."
-                    ) from exc
+            resolved_w_path = self.config.resolve_weights_path()
             has_bg = _checkpoint_has_background_summary(resolved_w_path)
             can_enable_bg = bool(
                 self.config.background_summary
@@ -2818,6 +2829,12 @@ def register_vllm_sparse_plugin() -> bool:
     _patch_muse_glimmer_attention(mg_mod)
 
     _PLUGIN_REGISTERED = True
+    weights_display = (
+        str(_ACTIVE_CONFIG.weights_path)
+        if _ACTIVE_CONFIG.weights_path.is_file()
+        or _ACTIVE_CONFIG.weights_path != DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
+        else f"hf://{DEFAULT_NOPE_INDEXER_HF_REPO_ID} (auto)"
+    )
     logger.warning(
         "[muse_sparse] Registered Global NoPE NoPE-Indexer plugin (13 layers=%s, "
         "mode=%s, budget=%s, background_summary=%s, index_cache=%s, weights=%s).",
@@ -2826,6 +2843,6 @@ def register_vllm_sparse_plugin() -> bool:
         _ACTIVE_CONFIG.budget_label,
         _ACTIVE_CONFIG.background_summary,
         _ACTIVE_CONFIG.index_cache_mode,
-        _ACTIVE_CONFIG.weights_path,
+        weights_display,
     )
     return True

@@ -22,7 +22,7 @@ Environment overrides:
   MODEL_PATH                      Host path to read-only Muse-Glimmer-1.5-30B-NVFP4 directory
   PORT                            Host/container HTTP port (default: 8000)
   MUSE_SPARSE_ENABLE              1 (NoPE-Indexer active) | 0 (dense vLLM baseline)
-  MUSE_SPARSE_MODE                nope_indexer (default, auto-loads weights/nope_indexer_fp8.safetensors)
+  MUSE_SPARSE_MODE                nope_indexer (default, auto-resolves LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
   MUSE_SPARSE_BUDGET              4096 (default) | 1024 (extreme) | 2048 | 8192 | 16384 | top_2pct | top_1pct
   MUSE_SPARSE_BACKGROUND_SUMMARY  0 (default, OFF) | 1 ([Experimental] Background Summary ON)
   MUSE_SPARSE_BG_VERSION          v2 (default, additive +r_bg entropy-gated summary) | v1 (legacy)

@@ -45,12 +45,14 @@ from typing import Any, Mapping, Sequence
 from ..runtime.env import (
     DEFAULT_BF16_CHECKPOINT,
     DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     DEFAULT_NVFP4_CHECKPOINT,
     DEFAULT_SPARSE_CACHE_DIR,
     GLOBAL_NOPE_LAYER_INDICES,
     SLIDING_ROPE_LAYER_INDICES,
     assert_not_inside_readonly_models,
     ensure_runtime_path,
+    resolve_default_nope_indexer_weights_path,
 )
 
 ensure_runtime_path()
@@ -1562,7 +1564,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--indexer-path",
         default=str(DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS),
-        help="Path to bundled weights/nope_indexer_fp8.safetensors.",
+        help=(
+            "Path or HuggingFace repo_id for NoPE-Indexer weights "
+            f"(auto-resolves {DEFAULT_NOPE_INDEXER_HF_REPO_ID} when unset)."
+        ),
     )
     parser.add_argument(
         "--checkpoint-dir",
@@ -1599,6 +1604,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     ckpt_dir = assert_not_inside_readonly_models(Path(args.checkpoint_dir))
+    if args.suite in ("all", "nvfp4", "gguf", "gguf_cudagraph") and (
+        not Path(args.indexer_path).is_file()
+        and Path(args.indexer_path) == DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
+    ):
+        args.indexer_path = str(
+            resolve_default_nope_indexer_weights_path(require_safetensors=True)
+        )
 
     if args.suite in ("all", "vllm"):
         run_suite_a_vllm_sweep(

@@ -53,12 +53,12 @@ bash llama_cpp/apply_and_build_cuda.sh --check
 bash llama_cpp/apply_and_build_cuda.sh --cuda-arch 120 -j 16
 ```
 
-### B. Inject Bundled `NoPE-Indexer` into Any Quantized `Muse-Glimmer-1.5-30B` GGUF
+### B. Inject HuggingFace `NoPE-Indexer` into Any Quantized `Muse-Glimmer-1.5-30B` GGUF
 
 ```bash
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf /path/to/Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./shared_cache/muse-glimmer-1.5-30b-q4_k_m-nope-indexer.gguf \
   --indexer-type f16 \
   --top-k 4096

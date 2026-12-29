@@ -1,7 +1,8 @@
 {
   "schema_version": "3.0",
   "variant": "nope_indexer_4x4_p16_hq2_d128_frozen96",
-  "description": "Bundled NoPE-Indexer (Decoupled Pure-NoPE 4x4-Token -> P=16 Page Indexer + optional Adaptive Online-LSE Background Summary) across the 13 Global NoPE layers [3, 7, ..., 51]. Leaves 100% of the 30.5B text backbone and 1.8B ViT-G/14 vision encoder strictly frozen (zero LoRA required). Supports same-checkpoint Background Summary ON/OFF toggling and 4-Bit FP4 / INT4, FP8, or BF16 Index Caches.",
+  "hf_repo_id": "LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer",
+  "description": "NoPE-Indexer (Decoupled Pure-NoPE 4x4-Token -> P=16 Page Indexer + optional Adaptive Online-LSE Background Summary) across the 13 Global NoPE layers [3, 7, ..., 51], hosted on HuggingFace (LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer). Leaves 100% of the 30.5B text backbone and 1.8B ViT-G/14 vision encoder strictly frozen (zero LoRA required). Supports same-checkpoint Background Summary ON/OFF toggling and 4-Bit FP4 / INT4, FP8, or BF16 Index Caches.",
   "global_layer_indices": [
     3,
     7,
@@ -79,6 +80,39 @@
     "stage2_peak_layer_cos_sim": 0.9992
   },
   "artifacts": {
+    "nope_indexer_bf16": {
+      "file": "nope_indexer_bf16.safetensors",
+      "size_bytes": 138115864,
+      "size_mib": 131.718,
+      "num_tensors": 195,
+      "stored_scalars": 69043520,
+      "storage_dtype": "bfloat16",
+      "sha256": "9619bee9dffbd84426fcaaddbc76f53caee63064e761d0b51a2157878c6e2222",
+      "metadata": {
+        "schema_version": "3.0",
+        "format": "muse_sparse_hnsar_v3",
+        "stage": "stage2_cmp_aligned",
+        "step": "18",
+        "storage_dtype": "bfloat16",
+        "global_layer_indices": "[3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]",
+        "hidden_size": "6656",
+        "num_qo_heads": "32",
+        "num_kv_heads": "2",
+        "head_dim": "128",
+        "num_indexer_q_heads_per_kv": "2",
+        "indexer_head_dim": "128",
+        "subblock_size": "4",
+        "page_size": "16",
+        "q_tile_size": "16",
+        "use_head_proj": "1",
+        "use_rope": "0",
+        "enable_cmp": "1",
+        "has_cmp_weights": "1",
+        "fusion_mode": "online_lse",
+        "summary_kv_mode": "nvfp4",
+        "num_parameters": "69043520"
+      }
+    },
     "nope_indexer_fp8": {
       "file": "nope_indexer_fp8.safetensors",
       "size_bytes": 71705024,
@@ -107,6 +141,28 @@
         "fusion_mode": "online_lse",
         "summary_kv_mode": "nvfp4"
       }
+    },
+    "nope_indexer_f16_gguf": {
+      "file": "nope_indexer_f16.gguf",
+      "size_bytes": 138110752,
+      "size_mib": 131.713,
+      "num_tensors": 195,
+      "gguf_version": 3,
+      "indexer_type": "f16",
+      "derived_from": "nope_indexer_bf16.safetensors",
+      "include_background_summary": true,
+      "sha256": "9ab1691d83242d025253217823cfac3fc8c7057695d0f3c6ac082fdbadbf77f8"
+    },
+    "nope_indexer_q8_0_gguf": {
+      "file": "nope_indexer_q8_0.gguf",
+      "size_bytes": 73386560,
+      "size_mib": 69.987,
+      "num_tensors": 195,
+      "gguf_version": 3,
+      "indexer_type": "q8_0",
+      "derived_from": "nope_indexer_bf16.safetensors",
+      "include_background_summary": true,
+      "sha256": "f87ad63ddf5efc450b6712035305cc7d57f91a2861b4ab08e30eb70c4337c4fe"
     }
   }
 }

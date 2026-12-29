@@ -29,7 +29,7 @@ from safetensors import safe_open  # noqa: E402
 
 from muse_sparse.runtime.env import (  # noqa: E402
     DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST,
-    DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS,
+    DEFAULT_NOPE_INDEXER_HF_REPO_ID,
     GLOBAL_NOPE_LAYER_INDICES,
 )
 
@@ -191,10 +191,19 @@ class TestPublicReleaseHygiene(unittest.TestCase):
                                 violations.append(f"{py_path.relative_to(REPO_ROOT)}:{node.lineno} -> {alias.name}")
         self.assertEqual(violations, [], f"Active files import from archive/: {violations}")
 
-        # Verify active weights/, results/, and assets/ contain only NoPE-Indexer deliverables:
+        # Verify active weights/, results/, and assets/ contain only tracked non-binary deliverables:
         self.assertEqual(
             sorted(p.name for p in (REPO_ROOT / "weights").iterdir()),
-            ["nope_indexer_fp8.safetensors", "nope_indexer_manifest.json"],
+            ["nope_indexer_manifest.json"],
+        )
+        self.assertEqual(
+            sorted(
+                p.name
+                for p in (
+                    REPO_ROOT / "archive" / "legacy_explorations" / "weights"
+                ).iterdir()
+            ),
+            ["phase2b_joint_manifest.json", "router_manifest.json"],
         )
         self.assertEqual(
             sorted(p.name for p in (REPO_ROOT / "results").iterdir()),
@@ -268,40 +277,97 @@ class TestPublicReleaseHygiene(unittest.TestCase):
         self.assertEqual(res["cache_dir"], "shared_cache")
         self.assertEqual(res["expanded"], "shared_cache/replay_cache")
 
-    def test_06_bundled_nope_indexer_safetensors_manifest_and_gitignore_whitelist(self) -> None:
-        st_path = DEFAULT_BUNDLED_NOPE_INDEXER_SAFETENSORS
-        manifest_path = DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST
-        self.assertTrue(st_path.is_file(), f"Missing bundled safetensors: {st_path}")
-        self.assertTrue(manifest_path.is_file(), f"Missing manifest: {manifest_path}")
+    def test_06_zero_binary_weights_in_git_and_hf_manifest_integrity(self) -> None:
+        # 1. Zero binary model weight files tracked anywhere in Git (including weights/ & archive/):
+        binary_patterns = ("*.safetensors", "*.gguf", "*.pt", "*.pth", "*.bin", "*.npz")
+        tracked_binaries = [
+            ln.strip()
+            for ln in subprocess.check_output(
+                ["git", "ls-files", "--", *binary_patterns],
+                cwd=str(REPO_ROOT),
+                text=True,
+            ).splitlines()
+            if ln.strip()
+        ]
+        self.assertEqual(
+            tracked_binaries,
+            [],
+            f"Binary model weights must NOT be tracked in Git: {tracked_binaries}",
+        )
 
-        for rel in (
+        # Also ensure no untracked non-ignored binary weights sit in the workspace:
+        binary_exts = {".safetensors", ".gguf", ".pt", ".pth", ".bin", ".npz"}
+        workspace_binaries = [
+            rel for rel in _all_tracked_and_staged_files() if Path(rel).suffix.lower() in binary_exts
+        ]
+        self.assertEqual(workspace_binaries, [], f"Unignored binary weights in repo: {workspace_binaries}")
+
+        # 2. Verify `.gitignore` strictly ignores binary weights everywhere while keeping JSON manifests tracked:
+        for ignored_rel in (
             "weights/nope_indexer_fp8.safetensors",
-            "weights/nope_indexer_manifest.json",
+            "weights/nope_indexer_bf16.safetensors",
+            "weights/nope_indexer_f16.gguf",
+            "archive/legacy_explorations/weights/hnsar_stage3_routers_bf16.safetensors",
         ):
-            proc = subprocess.run(
-                ["git", "check-ignore", "-q", rel],
+            proc_ig = subprocess.run(
+                ["git", "check-ignore", "-q", ignored_rel],
+                cwd=str(REPO_ROOT),
+                check=False,
+            )
+            self.assertEqual(
+                proc_ig.returncode,
+                0,
+                f"Binary weight path {ignored_rel} MUST be ignored by .gitignore!",
+            )
+
+        for tracked_json_rel in (
+            "weights/nope_indexer_manifest.json",
+            "archive/legacy_explorations/weights/router_manifest.json",
+            "archive/legacy_explorations/weights/phase2b_joint_manifest.json",
+        ):
+            proc_tr = subprocess.run(
+                ["git", "check-ignore", "-q", tracked_json_rel],
                 cwd=str(REPO_ROOT),
                 check=False,
             )
             self.assertNotEqual(
-                proc.returncode,
+                proc_tr.returncode,
                 0,
-                f"Bundled file {rel} must NOT be ignored by .gitignore!",
+                f"Tracked manifest {tracked_json_rel} must NOT be ignored by .gitignore!",
             )
 
+        # 3. Validate `weights/nope_indexer_manifest.json` HuggingFace repo_id and all 4 release artifacts:
+        manifest_path = DEFAULT_BUNDLED_NOPE_INDEXER_MANIFEST
+        self.assertTrue(manifest_path.is_file(), f"Missing manifest: {manifest_path}")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        art = manifest["artifacts"]["nope_indexer_fp8"]
-        self.assertEqual(art["file"], "nope_indexer_fp8.safetensors")
-        self.assertEqual(st_path.stat().st_size, int(art["size_bytes"]))
-        actual_sha256 = hashlib.sha256(st_path.read_bytes()).hexdigest()
-        self.assertEqual(actual_sha256, art["sha256"])
+        self.assertEqual(manifest.get("hf_repo_id"), DEFAULT_NOPE_INDEXER_HF_REPO_ID)
         self.assertEqual(
             tuple(int(x) for x in manifest["global_layer_indices"]),
             GLOBAL_NOPE_LAYER_INDICES,
         )
 
-        with safe_open(str(st_path), framework="pt", device="cpu") as sf:
-            self.assertEqual(len(list(sf.keys())), int(art["num_tensors"]))
+        expected_artifacts = {
+            "nope_indexer_bf16": ("nope_indexer_bf16.safetensors", 195),
+            "nope_indexer_fp8": ("nope_indexer_fp8.safetensors", 221),
+            "nope_indexer_f16_gguf": ("nope_indexer_f16.gguf", 195),
+            "nope_indexer_q8_0_gguf": ("nope_indexer_q8_0.gguf", 195),
+        }
+        artifacts = manifest.get("artifacts")
+        self.assertIsInstance(artifacts, dict)
+        assert isinstance(artifacts, dict)
+        self.assertEqual(set(artifacts.keys()), set(expected_artifacts.keys()))
+        sha256_rx = re.compile(r"^[0-9a-f]{64}$")
+        for art_key, (expected_filename, expected_tensors) in expected_artifacts.items():
+            art = artifacts[art_key]
+            self.assertEqual(art.get("file"), expected_filename)
+            self.assertGreater(int(art.get("size_bytes", 0)), 0)
+            self.assertGreater(float(art.get("size_mib", 0.0)), 0.0)
+            self.assertEqual(int(art.get("num_tensors", 0)), expected_tensors)
+            self.assertRegex(
+                str(art.get("sha256", "")),
+                sha256_rx,
+                f"Invalid SHA-256 checksum for {art_key}",
+            )
 
 
 if __name__ == "__main__":

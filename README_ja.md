@@ -6,7 +6,7 @@
 
 **`NoPE-Indexer`** は、Meta の **`Muse-Glimmer-1.5-30B`** 向けに設計されたドロップイン・スパースアテンション機構、ホスト同期ゼロの融合 Triton Prefill/Decode ランタイム（`vLLM 0.36.0` および `GGUF Q4_K_M`）、ネイティブ C++/CUDA `llama.cpp` バックエンド（`Q4_0 __dp4a` + FP16 `WMMA` TensorCore）、ワンクリック・マルチモーダル Docker サーバー、および逆量子化ゼロの `GGUF v3` インジェクター／エクスポーターです。**13 のグローバル NoPE 層**のみをルーティングし、**`30.5B` 言語バックボーン**（39 のローカル `SWA-2048` 層・固定 `78 MiB` KV を含む）と **`1.8B ViT-G/14` ビジョンエンコーダを 100% 凍結**したまま（LoRA 不要、`seq_len <= budget` では元のアテンションをそのまま実行し短文ドリフトゼロ）、単一の **`68.38 MiB` `FP8` チェックポイント**と共通デフォルト **`INT4`（`GGML Q4_0`、`72 B/vec`）`4-Bit Index Cache`** により、単一 32 GB GPU 上の **4-bit `NVFP4` および `GGUF Q4_K_M`** へゼロショット（再学習 `0` ステップ）転移します。
 
-- **HuggingFace 公開ウェイト（`safetensors` および単独コンパニオン `GGUF v3`）**：[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
+- **HuggingFace 公開ウェイト（`BF16` 無損失マスター・`FP8`・単独コンパニオン `GGUF v3`）**：[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)（`131.72 MiB` `nope_indexer_bf16.safetensors`、`68.38 MiB` `nope_indexer_fp8.safetensors`、`nope_indexer_f16.gguf`、`nope_indexer_q8_0.gguf`；初回実行時に `BF16` 優先で自動解決・キャッシュ）
 - **エンドツーエンド速度（`1k–256k`）・ネイティブ `llama.cpp`・`n=233` 対比較 `bg_ratio` スイープ・4-Bit 量子化ベンチマーク詳細レポート（`±1σ` SE 付き）**：[`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md)（生データ：[`results/int4_operator_fusion_and_bg_ratio_benchmarks.json`](results/int4_operator_fusion_and_bg_ratio_benchmarks.json)、[`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json)、[`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json)）
 - **サービング設定・`BF16 / GGUF v3` エクスポート・ネイティブ C++/CUDA `llama.cpp` 完全ガイド**：[`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) および [`llama_cpp/README.md`](llama_cpp/README.md)
 
@@ -21,7 +21,7 @@
   - [4.1 分離型純粋 NoPE 4×4 → P=16 ページインデクサー](#41-分離型純粋-nope-44--p16-ページインデクサー)
   - [4.2 Experimental 適応型 Background Summary v2 と二重計上ゼロ Online-LSE 統合](#42-experimental-適応型-background-summary-v2-と二重計上ゼロ-online-lse-統合)
   - [4.3 学術文献と理論的系譜](#43-学術文献と理論的系譜)
-- [5. リポジトリ構成と同梱ウェイト](#5-リポジトリ構成と同梱ウェイト)
+- [5. リポジトリ構成と HuggingFace ウェイト](#5-リポジトリ構成と-huggingface-ウェイト)
 - [6. ライセンス](#6-ライセンス)
 
 ---
@@ -34,7 +34,7 @@
 
 > **等比例線形 X 軸の視覚比較チャート**（`0→256k` / `0→128k`）：[`assets/nope_indexer_e2e_speed_linear_x_comparison.png`](assets/nope_indexer_e2e_speed_linear_x_comparison.png) —— 真のトークン比例 X 軸および線形 Y 軸（`≥64k` が `0–256k` 全体の `75%` を占め、`O(N)` 直線と `O(N²)` 放物線の差を可視化）による比較図。
 
-- **共通デフォルト `INT4` `4-Bit Index Cache`（`72 B/vec`）と本番デフォルト設定**：3 つのランタイムすべて（`vLLM 0.36.0 NVFP4`、ネイティブ C++/CUDA `llama.cpp Q4_K_M`、リポジトリ内蔵 `GGUF Q4_K_M`）が、**完全に同一の `68.38 MiB` `FP8` `NoPE-Indexer` 重み**（[`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors)、再学習 `0` ステップ）、**完全に同一の非圧縮 `BF16` / `F16` メイン KV キャッシュ**（13 グローバル層で `128k` 時 `1,664 MiB`・`256k` 時 `3,328 MiB`、および 39 ローカル `SWA-2048` 層の固定 **`78 MiB`**）、さらに **共通デフォルト `INT4`（`GGML Q4_0`、`72 B/vec`）`4-Bit Index Cache`**（`128k` でわずか **`58.5 MiB`**、`256k` で `117.0 MiB`、`BF16` 比 `3.56×` 削減；デフォルト `MUSE_SPARSE_INDEX_CACHE=int4`、`MUSE_SPARSE_BACKGROUND_SUMMARY=0` `OFF`）を共有しています。すべての速度・層内訳パネルは**厳密な線形 Y 軸**と **`±1σ`** 標準誤差（SE）バーを採用しています。
+- **共通デフォルト `INT4` `4-Bit Index Cache`（`72 B/vec`）と本番デフォルト設定**：3 つのランタイムすべて（`vLLM 0.36.0 NVFP4`、ネイティブ C++/CUDA `llama.cpp Q4_K_M`、リポジトリ内蔵 `GGUF Q4_K_M`）が、[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) で公開されている**完全に同一の 13 層 `NoPE-Indexer` 重み**（無損失 `131.72 MiB` `nope_indexer_bf16.safetensors` マスターおよび軽量 `68.38 MiB` `nope_indexer_fp8.safetensors`、SHA-256 マニフェストは [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json)、再学習 `0` ステップ）、**完全に同一の非圧縮 `BF16` / `F16` メイン KV キャッシュ**（13 グローバル層で `128k` 時 `1,664 MiB`・`256k` 時 `3,328 MiB`、および 39 ローカル `SWA-2048` 層の固定 **`78 MiB`**）、さらに **共通デフォルト `INT4`（`GGML Q4_0`、`72 B/vec`）`4-Bit Index Cache`**（`128k` でわずか **`58.5 MiB`**、`256k` で `117.0 MiB`、`BF16` 比 `3.56×` 削減；デフォルト `MUSE_SPARSE_INDEX_CACHE=int4`、`MUSE_SPARSE_BACKGROUND_SUMMARY=0` `OFF`）を共有しています。すべての速度・層内訳パネルは**厳密な線形 Y 軸**と **`±1σ`** 標準誤差（SE）バーを採用しています。
 - **全線形 `1k → 256k` エンドツーエンド `TTFT` とプリフィル速度（単一 32 GB RTX 5090、逐次ゼロ競合計測）**：
   - **本番 `vLLM 0.36.0` + ゼロ同期融合 Triton**（`NVFP4` + 標準 `INT4`、プレフィックスキャッシュ `0%`）：Full Attention（`MUSE_SPARSE_ENABLE=0`）のプリフィル速度は **`-64.9%`** 急落し（`11,003 → 3,863 tok/s`）、`256k` TTFT は **`67.9 ± 0.08 s`** に達します。ゼロ同期融合 `NoPE-Indexer` は短文プリフィル固定税の `98%+` を解消し（`1k`：`0.0939 s` vs `0.0941 s` Full、`-0.21%`；`4k`：`0.3730 s` vs `0.3723 s`、`+0.19%`）、`256k` でも **`9,136–10,197 tok/s`** の水平プラトーを維持して `256k` TTFT を **`26.6 ± 0.05 s`**（`4k` 標準 `INT4, BG OFF`、`2.55×`、`41.3 秒` 削減）・**`25.7 ± 0.06 s`**（`1k` 極限 `INT4, BG OFF`、`2.64×`、`42.1 秒` 削減）・**`28.7 ± 0.00 s`**（`4k` `[Experimental]` `BG v2 +12.5%`、`2.36×`）へ短縮します。
   - **ネイティブ C++/CUDA `llama.cpp`**（`Q4_K_M`、`17.37 GiB` GGUF、`Q4_0 __dp4a` + FP16 `WMMA` TensorCore、`256k` ピーク VRAM `22.07 GiB`）：Full Attention（`LLAMA_NOPE_INDEXER_TOPK=0`）は `4,904` から `2,956 tok/s` へ低下し、`256k` TTFT は **`88.7 ± 0.09 s`** となります。ネイティブ C++/CUDA `NoPE-Indexer` は `32k–64k` で逆転して `256k` でも `3,914–4,156 tok/s` を維持し、`256k` TTFT を **`67.0 ± 0.00 s`**（`4k` 標準 `INT4`、`1.32×`、`21.7 秒` 削減）および **`63.1 ± 0.03 s`**（`1k` 極限 `INT4`、`1.41×`、`25.6 秒` 削減）へ短縮します。
@@ -77,16 +77,16 @@ Docker 環境変数の完全リファレンス：[`reports/configuration_and_ggu
 `NoPE-Indexer` は `30.5B` 言語バックボーンを **100% 凍結**するため、`61 GB` の `BF16` チェックポイントを用意したり `BF16` に戻して再量子化したりすることなく、[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py) の `inject-gguf` サブコマンドで任意のコミュニティ量子化済み単一 `.gguf` または分割 `*-00001-of-0000N.gguf`（`GSQ-RCO-IQ3_S`、Unsloth Dynamic `UD-Q4_K_XL` / `IQ4_XS`、`Q4_K_M`、`MXFP4` など）へ 13 層インデクサーを直接融合できます。すべてのベース量子化テンソルは **100% ビット完全一致でストリーミング転写**され（ホスト RAM `< 128 MiB`、公式 `0..39` およびカスタム `ggml_type` ブロック・`imatrix`／トークナイザメタデータを完全保持し `general.architecture` を自動検出；標準 `f16` で `+127.4 MiB`、`--indexer-type q8_0` で `+67.7 MiB`、任意の `--include-background-summary` で `+4.3 MiB`）、必須引数 `--indexer-path` には HuggingFace `repo_id`（自動取得）、ローカル `.safetensors`、単独コンパニオン `.gguf`（`./nope_indexer_f16.gguf`）、またはダウンロード済み HuggingFace フォルダを明示指定します：
 
 ```bash
-# 1. HuggingFace Hub から自動取得して単一コミュニティ量子化 GGUF へ直接融合（ローカル ./nope_indexer_fp8.safetensors や ./nope_indexer_f16.gguf も指定可能）：
+# 1. HuggingFace Hub から自動取得（BF16 優先）して単一コミュニティ量子化 GGUF へ直接融合（ローカル ./nope_indexer_bf16.safetensors や ./nope_indexer_f16.gguf も指定可能）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
   --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-gguf ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
-# 2. ローカル重みを用いてマルチシャード分割コミュニティ GGUF へ融合（1..N シャード自動検出、任意の Q8_0）：
+# 2. ローカルにダウンロード済みの BF16 重みを用いてマルチシャード分割コミュニティ GGUF へ融合（1..N シャード自動検出、任意の Q8_0）：
 python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \
   --input-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path ./nope_indexer_bf16.safetensors \
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \
   --indexer-type q8_0
 
@@ -103,7 +103,7 @@ HuggingFace `BF16` ディレクトリから構築する場合は、読み取り�
 # 1. 凍結 BF16 ベースシャード + NoPE-Indexer コンパニオンシャードのゼロコピー構築：
 python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
   --base-model-dir /models/Muse-Glimmer-1.5-30B \
-  --indexer-path weights/nope_indexer_fp8.safetensors \
+  --indexer-path LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer \
   --output-dir ./exports/muse-glimmer-1.5-30b-nope-indexer-bf16
 
 # 2. 完全 GGUF v3 バイナリのストリーミング出力（または --out-type f16 出力後に llama-quantize で Q4_K_M 化）：
@@ -222,9 +222,9 @@ $$
 
 ---
 
-## 5. リポジトリ構成と同梱ウェイト
+## 5. リポジトリ構成と HuggingFace ウェイト
 
-- [`weights/nope_indexer_fp8.safetensors`](weights/nope_indexer_fp8.safetensors) および [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json)：同梱の `68.38 MiB` `FP8` パック済み 13 層 `NoPE-Indexer` ウェイトと SHA-256 マニフェスト。
+- [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) および [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json)：HuggingFace 公式公開ウェイト（無損失 `131.72 MiB` `nope_indexer_bf16.safetensors` マスター、軽量 `68.38 MiB` `nope_indexer_fp8.safetensors`、および `BF16` から直接生成された `nope_indexer_f16.gguf` / `nope_indexer_q8_0.gguf`；実行時に `BF16` 優先で `~/.cache/huggingface` へ自動取得・Git リポジトリ内バイナリ重みゼロ）と SHA-256 マニフェスト。
 - `src/muse_sparse/`：コア `NoPE-Indexer` パッケージ（`attention/nope_indexer.py`, `attention/experimental_bg_summary_v2.py`, `attention/background_summary.py`, `kv_cache/summary_quantization.py`, `runtime/nvfp4_model.py`, `runtime/q4_gguf_model.py`, `serving/vllm_plugin.py`, `serving/triton_nope_decode.py`, `export/merge_bf16_and_gguf.py`, `eval/paired_bg_ratio_eval.py`, `eval/nope_indexer_quantized_suite.py`）。
 - `llama_cpp/`：ネイティブ C++/CUDA `llama.cpp` `NoPE-Indexer` バックエンド（`Q4_0 __dp4a` + FP16 `WMMA` TensorCore）、パッチ、ワンコマンド CUDA ビルドスクリプト、利用ガイド（[`llama_cpp/README.md`](llama_cpp/README.md)）。
 - `scripts/` および `docker/`：チャート生成（[`scripts/generate_nope_indexer_charts.py`](scripts/generate_nope_indexer_charts.py)）、`BF16 / GGUF v3` エクスポート（[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py)）、`llama.cpp` および対比較 `bg_ratio` 評価スクリプト（[`scripts/benchmark_llama_cpp_e2e.py`](scripts/benchmark_llama_cpp_e2e.py), [`scripts/run_int4_quality_and_paired_bg_sweep.py`](scripts/run_int4_quality_and_paired_bg_sweep.py)）、Docker ランチャー（[`scripts/run_vllm_docker.sh`](scripts/run_vllm_docker.sh)）、OpenAI API 検証（[`scripts/verify_openai_api.py`](scripts/verify_openai_api.py)）。
