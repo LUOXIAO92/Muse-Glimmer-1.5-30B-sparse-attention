@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B Sparse Attention (`NoPE-Indexer`)
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE) [![Hugging Face: NoPE-Indexer](https://img.shields.io/badge/Hugging%20Face-NoPE--Indexer-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
 
 **English** | **[简体中文](README_zh.md)** | **[日本語](README_ja.md)**
 
@@ -17,7 +17,7 @@
 
 - [1. Benchmarks & End-to-End Speed (1k–256k)](#1-benchmarks--end-to-end-speed-1k256k)
 - [2. Quickstart: One-Click Multimodal vLLM Docker Serving](#2-quickstart-one-click-multimodal-vllm-docker-serving)
-- [3. Community Quantized GGUF Fusion, GGUF v3 Export & Native C++/CUDA llama.cpp](#3-community-quantized-gguf-fusion-gguf-v3-export--native-ccuda-llamacpp)
+- [3. Community Quantized GGUF Fusion, GGUF Export & Native C++/CUDA llama.cpp](#3-community-quantized-gguf-fusion-gguf-export--native-ccuda-llamacpp)
 - [4. Technical Reference: Architecture, Background Summary Math & Paper Provenance](#4-technical-reference-architecture-background-summary-math--paper-provenance)
   - [4.1 Decoupled Pure-NoPE 4×4 → P=16 Page Indexer](#41-decoupled-pure-nope-44--p16-page-indexer)
   - [4.2 Experimental Background Summary & Zero-Double-Counting Online-LSE Merge](#42-experimental-background-summary--zero-double-counting-online-lse-merge)
@@ -66,7 +66,7 @@ Full environment variable reference: [`reports/configuration_and_gguf_export.md`
 
 ---
 
-## 3. Community Quantized GGUF Fusion, GGUF v3 Export & Native C++/CUDA llama.cpp
+## 3. Community Quantized GGUF Fusion, GGUF Export & Native C++/CUDA llama.cpp
 
 ### Option A: One-Command Fusion into Any Community Quantized GGUF (`inject-gguf`, Recommended)
 
@@ -91,9 +91,9 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
   --gguf-path ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 ```
 
-### Option B: Frozen BF16 Packaging & Direct GGUF v3 Export (`merge-bf16` / `export-gguf`)
+### Option B: Frozen BF16 Packaging & Direct GGUF Export (`merge-bf16` / `export-gguf`)
 
-If starting from a HuggingFace BF16 checkpoint directory, zero-copy link the base shards alongside the `NoPE-Indexer` companion shard and export a GGUF v3 file directly (details in [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)):
+If starting from a HuggingFace BF16 checkpoint directory, zero-copy link the base shards alongside the `NoPE-Indexer` companion shard and export a GGUF file directly (details in [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)):
 
 ```bash
 python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
@@ -275,7 +275,7 @@ $$
 ## 5. Repository Layout & HuggingFace Weights
 
 - [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) & [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json): Official release weights (`nope_indexer_bf16.safetensors` 131.72 MiB lossless master, `nope_indexer_fp8.safetensors` 68.38 MiB, `nope_indexer_f16.gguf`, `nope_indexer_q8_0.gguf`; zero binary weights stored in Git) and SHA-256 manifest.
-- `src/muse_sparse/`: Core `NoPE-Indexer` modules, `vLLM` plugin, Triton kernels, GGUF v3 injector/exporter, and evaluation suites.
+- `src/muse_sparse/`: Core `NoPE-Indexer` modules, `vLLM` plugin, Triton kernels, GGUF injector/exporter, and evaluation suites.
 - `llama_cpp/`: Patched native C++/CUDA `llama.cpp` backend, one-command builder, and guide ([`llama_cpp/README.md`](llama_cpp/README.md)).
 - `scripts/` & `docker/`: GGUF exporter ([`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py)), chart generator ([`scripts/generate_nope_indexer_charts.py`](scripts/generate_nope_indexer_charts.py)), Docker launcher ([`scripts/run_vllm_docker.sh`](scripts/run_vllm_docker.sh)), and OpenAI endpoint verifier ([`scripts/verify_openai_api.py`](scripts/verify_openai_api.py)).
 - `reports/` & `results/`: Detailed benchmark & design reports ([`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md), [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)) and raw JSON outputs.

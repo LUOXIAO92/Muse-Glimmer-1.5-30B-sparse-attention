@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B 稀疏注意力（`NoPE-Indexer`）
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE) [![Hugging Face: NoPE-Indexer](https://img.shields.io/badge/Hugging%20Face-NoPE--Indexer-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
 
 **[English](README.md)** | **简体中文** | **[日本語](README_ja.md)**
 
@@ -17,7 +17,7 @@
 
 - [1. 基准测试与端到端速度（1k–256k）](#1-基准测试与端到端速度1k256k)
 - [2. 快速上手：一键多模态 vLLM Docker 部署](#2-快速上手一键多模态-vllm-docker-部署)
-- [3. 一键社区量化 GGUF 融合、GGUF v3 导出与原生 C++/CUDA llama.cpp](#3-一键社区量化-gguf-融合gguf-v3-导出与原生-ccuda-llamacpp)
+- [3. 一键社区量化 GGUF 融合、GGUF 导出与原生 C++/CUDA llama.cpp](#3-一键社区量化-gguf-融合gguf-导出与原生-ccuda-llamacpp)
 - [4. 技术参考：架构原理、背景摘要数学推导与文献溯源](#4-技术参考架构原理背景摘要数学推导与文献溯源)
   - [4.1 解耦纯 NoPE 4×4 → P=16 页面索引器](#41-解耦纯-nope-44--p16-页面索引器)
   - [4.2 Experimental 自适应背景摘要与零重复计数 Online-LSE 融合](#42-experimental-自适应背景摘要与零重复计数-online-lse-融合)
@@ -66,7 +66,7 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 
 ---
 
-## 3. 一键社区量化 GGUF 融合、GGUF v3 导出与原生 C++/CUDA llama.cpp
+## 3. 一键社区量化 GGUF 融合、GGUF 导出与原生 C++/CUDA llama.cpp
 
 ### 方式 A：一条命令融合任意社区预量化 GGUF（`inject-gguf`，推荐）
 
@@ -91,9 +91,9 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
   --gguf-path ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 ```
 
-### 方式 B：冻结 BF16 打包与 GGUF v3 直接导出（`merge-bf16` / `export-gguf`）
+### 方式 B：冻结 BF16 打包与 GGUF 直接导出（`merge-bf16` / `export-gguf`）
 
-若本地已有 HuggingFace BF16 原版目录，可零拷贝关联原分片与 `NoPE-Indexer` 伴随分片并直接流式导出 GGUF v3（详见 [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)）：
+若本地已有 HuggingFace BF16 原版目录，可零拷贝关联原分片与 `NoPE-Indexer` 伴随分片并直接流式导出 GGUF（详见 [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)）：
 
 ```bash
 python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
@@ -275,7 +275,7 @@ $$
 ## 5. 仓库结构与 HuggingFace 权重
 
 - [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) 与 [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json)：官方发布权重（`nope_indexer_bf16.safetensors` 131.72 MiB 无损主权重、`nope_indexer_fp8.safetensors` 68.38 MiB、`nope_indexer_f16.gguf`、`nope_indexer_q8_0.gguf`；Git 仓库不含任何二进制权重）与 SHA-256 清单。
-- `src/muse_sparse/`：`NoPE-Indexer` 核心模块、`vLLM` 插件、融合 Triton 算子、GGUF v3 注入/导出工具及评测套件。
+- `src/muse_sparse/`：`NoPE-Indexer` 核心模块、`vLLM` 插件、融合 Triton 算子、GGUF 注入/导出工具及评测套件。
 - `llama_cpp/`：原生 C++/CUDA `llama.cpp` 补丁、一键编译脚本与使用说明（[`llama_cpp/README.md`](llama_cpp/README.md)）。
 - `scripts/` 与 `docker/`：GGUF 导出脚本（[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py)）、图表生成脚本（[`scripts/generate_nope_indexer_charts.py`](scripts/generate_nope_indexer_charts.py)）、Docker 启动脚本（[`scripts/run_vllm_docker.sh`](scripts/run_vllm_docker.sh)）与 OpenAI 接口自检工具（[`scripts/verify_openai_api.py`](scripts/verify_openai_api.py)）。
 - `reports/` 与 `results/`：完整评测与设计报告（[`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md)、[`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)）及原始 JSON 数据。

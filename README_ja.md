@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B スパースアテンション（`NoPE-Indexer`）
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE) [![Hugging Face: NoPE-Indexer](https://img.shields.io/badge/Hugging%20Face-NoPE--Indexer-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)
 
 **[English](README.md)** | **[简体中文](README_zh.md)** | **日本語**
 
@@ -17,7 +17,7 @@
 
 - [1. ベンチマークとエンドツーエンド速度（1k–256k）](#1-ベンチマークとエンドツーエンド速度1k256k)
 - [2. クイックスタート：ワンクリック・マルチモーダル vLLM Docker サービング](#2-クイックスタートワンクリックマルチモーダル-vllm-docker-サービング)
-- [3. コミュニティ量子化 GGUF 融合・GGUF v3 エクスポート・ネイティブ C++/CUDA llama.cpp](#3-コミュニティ量子化-gguf-融合gguf-v3-エクスポートネイティブ-ccuda-llamacpp)
+- [3. コミュニティ量子化 GGUF 融合・GGUF エクスポート・ネイティブ C++/CUDA llama.cpp](#3-コミュニティ量子化-gguf-融合gguf-エクスポートネイティブ-ccuda-llamacpp)
 - [4. 技術リファレンス：アーキテクチャ・適応型背景要約の数理と文献系譜](#4-技術リファレンスアーキテクチャ適応型背景要約の数理と文献系譜)
   - [4.1 分離型純粋 NoPE 4×4 → P=16 ページインデクサー](#41-分離型純粋-nope-44--p16-ページインデクサー)
   - [4.2 Experimental 適応型背景要約と二重計上ゼロ Online-LSE 統合](#42-experimental-適応型背景要約と二重計上ゼロ-online-lse-統合)
@@ -66,7 +66,7 @@ python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-t
 
 ---
 
-## 3. コミュニティ量子化 GGUF 融合・GGUF v3 エクスポート・ネイティブ C++/CUDA llama.cpp
+## 3. コミュニティ量子化 GGUF 融合・GGUF エクスポート・ネイティブ C++/CUDA llama.cpp
 
 ### 方法 A：任意のコミュニティ量子化 GGUF へのワンコマンド融合（`inject-gguf`、推奨）
 
@@ -91,9 +91,9 @@ python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \
   --gguf-path ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 ```
 
-### 方法 B：凍結 BF16 パッケージ化と GGUF v3 直接エクスポート（`merge-bf16` / `export-gguf`）
+### 方法 B：凍結 BF16 パッケージ化と GGUF 直接エクスポート（`merge-bf16` / `export-gguf`）
 
-HuggingFace BF16 ディレクトリが手元にある場合は、ベースシャードをゼロコピーでリンクして GGUF v3 を直接ストリーミング出力できます（詳細は [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)）：
+HuggingFace BF16 ディレクトリが手元にある場合は、ベースシャードをゼロコピーでリンクして GGUF を直接ストリーミング出力できます（詳細は [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)）：
 
 ```bash
 python3 scripts/export_merged_bf16_and_gguf.py merge-bf16 \
@@ -275,7 +275,7 @@ $$
 ## 5. リポジトリ構成と HuggingFace ウェイト
 
 - [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) および [`weights/nope_indexer_manifest.json`](weights/nope_indexer_manifest.json)：公式公開ウェイト（無損失マスター `nope_indexer_bf16.safetensors` 131.72 MiB、`nope_indexer_fp8.safetensors` 68.38 MiB、`nope_indexer_f16.gguf`、`nope_indexer_q8_0.gguf`；Git リポジトリ内バイナリ重みゼロ）と SHA-256 マニフェスト。
-- `src/muse_sparse/`：コア `NoPE-Indexer` モジュール、`vLLM` プラグイン、Triton カーネル、GGUF v3 融合・出力ツール、評価スイート。
+- `src/muse_sparse/`：コア `NoPE-Indexer` モジュール、`vLLM` プラグイン、Triton カーネル、GGUF 融合・出力ツール、評価スイート。
 - `llama_cpp/`：ネイティブ C++/CUDA `llama.cpp` パッチ、ワンコマンドビルドスクリプト、ガイド（[`llama_cpp/README.md`](llama_cpp/README.md)）。
 - `scripts/` および `docker/`：GGUF エクスポーター（[`scripts/export_merged_bf16_and_gguf.py`](scripts/export_merged_bf16_and_gguf.py)）、チャート生成（[`scripts/generate_nope_indexer_charts.py`](scripts/generate_nope_indexer_charts.py)）、Docker 起動（[`scripts/run_vllm_docker.sh`](scripts/run_vllm_docker.sh)）、OpenAI API 検証（[`scripts/verify_openai_api.py`](scripts/verify_openai_api.py)）。
 - `reports/` および `results/`：詳細ベンチマーク・設計レポート（[`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md), [`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md)）と生 JSON データ。

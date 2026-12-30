@@ -21,6 +21,11 @@ LICENSE_BADGE = (
     "[![License: MITNC-1.0]"
     "(https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)"
 )
+HF_WEIGHTS_BADGE = (
+    "[![Hugging Face: NoPE-Indexer]"
+    "(https://img.shields.io/badge/Hugging%20Face-NoPE--Indexer-FFD21E?logo=huggingface&logoColor=000)]"
+    "(https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)"
+)
 
 README_SWITCHERS: dict[str, str] = {
     "README.md": "**English** | **[简体中文](README_zh.md)** | **[日本語](README_ja.md)**",
@@ -631,8 +636,18 @@ class TestMultilingualReadmes(unittest.TestCase):
     def test_02_top_language_switcher_immediately_below_mitnc_badge(self) -> None:
         for filename, expected_switcher in README_SWITCHERS.items():
             lines = self._read_readme(filename).splitlines()
-            self.assertIn(LICENSE_BADGE, lines[:6], f"Missing MITNC-1.0 badge near top of {filename}")
-            badge_idx = lines.index(LICENSE_BADGE)
+            badge_idx = next(
+                (i for i, ln in enumerate(lines[:6]) if LICENSE_BADGE in ln),
+                -1,
+            )
+            self.assertGreaterEqual(
+                badge_idx, 0, f"Missing MITNC-1.0 badge near top of {filename}"
+            )
+            self.assertIn(
+                HF_WEIGHTS_BADGE,
+                lines[badge_idx],
+                f"Missing HuggingFace badge next to MITNC-1.0 badge in {filename}",
+            )
             non_empty_after_badge = [
                 ln.strip() for ln in lines[badge_idx + 1 : badge_idx + 5] if ln.strip()
             ]
