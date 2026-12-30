@@ -2762,7 +2762,7 @@ tags:
 
 Plug-and-play **`NoPE-Indexer`** sparse-attention weights for Meta's **`Muse-Glimmer-1.5-30B`**, enabling fast **256k long-context** inference on a single 32 GB GPU in `vLLM` and `llama.cpp`. Simply attach this lightweight indexer weight to enable sparse attention without fine-tuning the base model or loading LoRA — run Meta's `NVFP4` checkpoint via Docker or fuse these weights into any community-quantized `.gguf` in one command.
 
-- **Extra Resource Overhead**: The default INT4 Index Cache adds only **3.4%** extra KV cache (**58.5 MiB** at 128k / **117.0 MiB** at 256k vs. 1.70 / 3.33 GiB main KV), and the indexer weights add **0.4%–0.7%** to a 4-bit 30B model.
+- **Extra Resource Overhead**: The default INT4 Index Cache adds only **3.4%** relative to main BF16 KV (**58.5 MiB** at 128k / **117.0 MiB** at 256k vs. 1.70 / 3.33 GiB main BF16 KV; ~6.8% vs. FP8/Q8_0 KV), and the indexer weights add **0.4%–0.7%** to a 4-bit 30B model.
 
 ### Included Files
 

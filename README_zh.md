@@ -6,7 +6,7 @@
 
 **`NoPE-Indexer`** 是专为 Meta **`Muse-Glimmer-1.5-30B`** 打造的即插即用稀疏注意力插件，让单张 32 GB 显卡也能在 `vLLM` 与 `llama.cpp` 上流畅跑满 **256k 超长上下文**。只需加入一个轻量级索引权重即可实现稀疏注意力，无需对原模型微调或加载 LoRA——既可通过 Docker 一键部署官方 `NVFP4` 模型，也可一条命令融合进任意社区量化 `.gguf`。
 
-- **额外资源开销**：默认 INT4 键值索引缓存仅额外占用约 **3.4%** 的 KV Cache（128k 仅 **58.5 MiB**、256k 仅 **117.0 MiB**，对比主 KV 1.70 / 3.33 GiB），索引器权重仅占 4-bit 主模型的 **0.4%–0.7%**（FP8 68.38 MiB / BF16 131.72 MiB）
+- **额外资源开销**：默认 INT4 键值索引缓存仅相当于主 BF16 KV 的约 **3.4%**（128k 仅 **58.5 MiB**、256k 仅 **117.0 MiB**，对比 1.70 / 3.33 GiB 主 BF16 KV；若主 KV 用 FP8/Q8_0 则约 6.8%），索引器权重仅占 4-bit 主模型的 **0.4%–0.7%**（FP8 68.38 MiB / BF16 131.72 MiB）
 - **HuggingFace 权重**：[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)（含 `nope_indexer_bf16.safetensors` 131.72 MiB 无损主权重、`nope_indexer_fp8.safetensors` 68.38 MiB 及独立伴随 GGUF；首次运行自动下载）
 - **完整评测与消融报告**：[`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md)（原始数据：[`results/int4_operator_fusion_and_bg_ratio_benchmarks.json`](results/int4_operator_fusion_and_bg_ratio_benchmarks.json)、[`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json)、[`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json)）
 - **部署配置与 `llama.cpp` 指南**：[`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) 与 [`llama_cpp/README.md`](llama_cpp/README.md)
