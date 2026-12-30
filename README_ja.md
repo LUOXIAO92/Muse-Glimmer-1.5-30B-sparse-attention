@@ -4,8 +4,9 @@
 
 **[English](README.md)** | **[简体中文](README_zh.md)** | **日本語**
 
-**`NoPE-Indexer`** は、Meta の **`Muse-Glimmer-1.5-30B`** を単一 32 GB GPU 上で **256k 超長文脈**まで高速推論できるようにするプラグアンドプレイ型スパースアテンションプラグイン（`vLLM` および `llama.cpp` 対応）です。30.5B 言語モデルと 1.8B ビジョンエンコーダは **100% 凍結**のまま（LoRA 不要・追加学習ゼロ・デフォルト 4k 予算以下では元の出力と完全一致）——公式 `NVFP4` モデルを Docker で即起動することも、任意のコミュニティ量子化 `.gguf` にワンコマンドで融合することもできます。
+**`NoPE-Indexer`** は、Meta の **`Muse-Glimmer-1.5-30B`** を単一 32 GB GPU 上で **256k 超長文脈**まで高速推論できるようにするプラグアンドプレイ型スパースアテンションプラグイン（`vLLM` および `llama.cpp` 対応）です。軽量なインデクサー重みを追加するだけでスパースアテンションを実現でき、モデルのファインチューニングや LoRA の読み込みは不要です——公式 `NVFP4` モデルを Docker で即起動することも、任意のコミュニティ量子化 `.gguf` にワンコマンドで融合することもできます。
 
+- **追加リソース消費**：デフォルト INT4 インデックスキャッシュによる追加 KV 消費はわずか約 **3.4%**（128k で **58.5 MiB**・256k で **117.0 MiB**、メイン KV 1.70 / 3.33 GiB 比）、インデクサー重みも 4-bit モデルの **0.4%–0.7%**（FP8 68.38 MiB / BF16 131.72 MiB）
 - **HuggingFace 公開ウェイト**：[`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer)（無損失マスター `nope_indexer_bf16.safetensors` 131.72 MiB、`nope_indexer_fp8.safetensors` 68.38 MiB、およびコンパニオン GGUF；初回実行時に自動取得）
 - **詳細ベンチマーク＆アブレーションレポート**：[`reports/nope_indexer_benchmarks_and_prefill.md`](reports/nope_indexer_benchmarks_and_prefill.md)（生データ：[`results/int4_operator_fusion_and_bg_ratio_benchmarks.json`](results/int4_operator_fusion_and_bg_ratio_benchmarks.json)、[`results/nope_indexer_e2e_speed_and_swa_breakdown.json`](results/nope_indexer_e2e_speed_and_swa_breakdown.json)、[`results/nope_indexer_quantized_benchmarks.json`](results/nope_indexer_quantized_benchmarks.json)）
 - **設定・エクスポート＆ `llama.cpp` ガイド**：[`reports/configuration_and_gguf_export.md`](reports/configuration_and_gguf_export.md) および [`llama_cpp/README.md`](llama_cpp/README.md)
