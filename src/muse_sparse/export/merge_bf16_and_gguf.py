@@ -2739,8 +2739,7 @@ def _render_hf_release_model_card(
     """Render a clean, concise HuggingFace ``README.md`` Model Card (Usage + Benchmark Charts)."""
     bf16_bullet = (
         f"- `nope_indexer_bf16.safetensors` (`{bf16_mib:.2f} MiB`): Lossless uncompressed `BF16` master "
-        "13-layer `NoPE-Indexer` + optional `[Experimental]` Background Summary weights (`FP32` RMSNorms; "
-        "preferred automatically by `vLLM`, `inject-gguf`, and `merge-bf16`).\n"
+        "weights (`FP32` RMSNorms; preferred automatically by `vLLM`, `inject-gguf`, and `merge-bf16`).\n"
         if bf16_mib is not None
         else ""
     )
@@ -2761,24 +2760,24 @@ tags:
 
 # Muse-Glimmer-1.5-30B — `NoPE-Indexer` Sparse Attention Weights
 
-Drop-in 13-layer **`NoPE-Indexer`** sparse-attention weights for Meta's **`Muse-Glimmer-1.5-30B`**. Routes only the **13 Global NoPE layers** (`[3, 7, ..., 51]`) using a universal **`INT4 (GGML Q4_0, 72 B/vec)`** Index Cache while keeping **100% of the `30.5B` language backbone (`39` local `SWA-2048` layers) and `1.8B ViT-G/14` vision encoder strictly frozen** (zero LoRA, zero short-context drift whenever `seq_len <= budget`), transferring zero-shot (`0` retraining steps) onto **4-bit `NVFP4` (`vLLM 0.36.0`)** and **community quantized `GGUF v3` (`llama.cpp` C++/CUDA & Python+Triton)** models on a single 32 GB GPU.
+Plug-and-play **`NoPE-Indexer`** sparse-attention weights for Meta's **`Muse-Glimmer-1.5-30B`**, enabling fast **256k long-context** inference on a single 32 GB GPU in `vLLM` and `llama.cpp`. The 30.5B language model and 1.8B vision encoder stay **100% frozen** (no LoRA, no fine-tuning, and identical outputs up to the default 4k budget) — run Meta's `NVFP4` checkpoint via Docker or fuse these weights into any community-quantized `.gguf` in one command.
 
 ### Included Files
 
-{bf16_bullet}- `nope_indexer_fp8.safetensors` (`{fp8_mib:.2f} MiB`): Canonical `FP8`-packed 13-layer `NoPE-Indexer` + optional `[Experimental]` Background Summary weights (`vLLM`, `inject-gguf`, and `merge-bf16`).
-- `nope_indexer_f16.gguf` (`{f16_gguf_mib:.2f} MiB`): Standalone `F16` (`F32` norms) companion `GGUF v3` file (includes optional Background Summary tensors; also accepted directly as `--indexer-path`).
-- `nope_indexer_q8_0.gguf` (`{q8_0_gguf_mib:.2f} MiB`): Ultra-compact standalone `Q8_0` (`F32` norms) companion `GGUF v3` file (includes optional Background Summary tensors).
+{bf16_bullet}- `nope_indexer_fp8.safetensors` (`{fp8_mib:.2f} MiB`): Compact `FP8`-packed 13-layer `NoPE-Indexer` weights (`vLLM`, `inject-gguf`, and `merge-bf16`).
+- `nope_indexer_f16.gguf` (`{f16_gguf_mib:.2f} MiB`): Standalone `F16` (`F32` norms) companion `GGUF v3` file (also accepted directly as `--indexer-path`).
+- `nope_indexer_q8_0.gguf` (`{q8_0_gguf_mib:.2f} MiB`): Compact standalone `Q8_0` (`F32` norms) companion `GGUF v3` file.
 - `nope_indexer_manifest.json`: Architecture metadata and SHA-256 checksums for all weight files.
 
 ---
 
 ## 1. Quick Usage
 
-Clone the runtime, Docker serving, native `llama.cpp` CUDA patch bundle, and `GGUF v3` fusion repository from [{github_repo_url}]({github_repo_url}).
+Clone the runtime, Docker config, `llama.cpp` CUDA patch, and GGUF fusion tools from [{github_repo_url}]({github_repo_url}).
 
-### 1.1 One-Click Community Quantized GGUF Fusion (`inject-gguf`) & Native C++/CUDA `llama.cpp` Serving
+### 1.1 One-Command Community Quantized GGUF Fusion (`inject-gguf`) & Native `llama.cpp`
 
-Stream-fuse `NoPE-Indexer` directly into any pre-quantized single-file `.gguf` or multi-shard split `*-00001-of-0000N.gguf` (`GSQ-RCO-IQ3_S`, Unsloth `UD-Q4_K_XL` / `IQ4_XS`, `Q4_K_M`, `MXFP4`) with **100% bit-exact base tensor preservation** (`< 128 MiB` host RAM), then serve directly via our native C++/CUDA `llama.cpp` patch (`Q4_0 __dp4a` + `WMMA` TensorCores):
+Fuse `NoPE-Indexer` directly into any pre-quantized `.gguf` (single file or multi-shard `*-00001-of-0000N.gguf`, including `GSQ-RCO-IQ3_S`, Unsloth `UD-Q4_K_XL` / `IQ4_XS`, `Q4_K_M`, `MXFP4`) without the 61 GB BF16 model or any re-quantization (`< 128 MiB` RAM, bit-for-bit base tensor copy):
 
 ```bash
 # Option 1: Auto-download directly from HuggingFace via --indexer-path <repo_id>
@@ -2794,34 +2793,33 @@ python3 scripts/export_merged_bf16_and_gguf.py inject-gguf \\
   --output-gguf ./Muse-Glimmer-1.5-30B-UD-Q4_K_XL-NoPE-Indexer.gguf \\
   --indexer-type q8_0 --top-k {default_top_k} --include-background-summary
 
-# Verify backbone quantization histogram + injected NoPE-Indexer tensors & metadata
+# Verify quantization histogram and injected NoPE-Indexer tensors
 python3 scripts/export_merged_bf16_and_gguf.py verify-gguf \\
   --gguf-path ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf
 
-# Build & serve natively in C++/CUDA llama.cpp (INT4 Q4_0 __dp4a + WMMA TensorCores):
-bash llama_cpp/apply_and_build_cuda.sh --cuda-arch native -j 16
-LLAMA_NOPE_INDEXER_TOPK={default_top_k} \\
-  ./shared_cache/llama_cpp_nope_indexer/build/bin/llama-server \\
+# Build & serve 256k context in patched CUDA llama.cpp (67.0 s TTFT vs. 88.7 s Full, 22.07 GiB peak VRAM):
+bash llama_cpp/apply_and_build_cuda.sh --dir ./build_llama_cpp
+LLAMA_NOPE_INDEXER_TOPK={default_top_k} ./build_llama_cpp/build/bin/llama-server \\
   -m ./Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-NoPE-Indexer.gguf \\
-  -ngl 999 -c 131072 -fa on --port 8080
+  -ngl 999 -fa on -c 262144 -ub 2048 -b 2048
 ```
 
-### 1.2 One-Click Multimodal `vLLM` Docker Serving (`NVFP4` + Default `INT4` Index Cache)
+### 1.2 One-Click Multimodal `vLLM` Docker Serving (`NVFP4`)
 
 ```bash
 cp .env.example .env
-# Default: MUSE_SPARSE_BUDGET=4096, MUSE_SPARSE_INDEX_CACHE=int4 (Q4_0), MUSE_SPARSE_BACKGROUND_SUMMARY=0 (OFF)
+# Default: 4k budget, INT4 index cache, Vision + Text enabled
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 docker compose up -d
 
-# Extreme 1k budget (128x active-KV compression @ 128k):
+# Extreme 1k budget (25.7 s 256k TTFT):
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 MUSE_SPARSE_BUDGET=1024 docker compose up -d
 
-# [Experimental] Opt-in +12.5% additive entropy-gated Background Summary:
+# [Experimental] Opt-in +12.5% extra Background Summary slots:
 MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \\
   MUSE_SPARSE_BACKGROUND_SUMMARY=1 MUSE_SPARSE_BG_BUDGET_RATIO=0.125 \\
   docker compose up -d
 
-# Verify OpenAI-compatible /v1/chat/completions, long-context needle, and Vision + Text:
+# Verify OpenAI-compatible API, long-context needle, and Vision + Text:
 python3 scripts/verify_openai_api.py --base-url http://localhost:8000 --needle-test --multimodal-test
 ```
 
@@ -2847,12 +2845,11 @@ python3 scripts/export_merged_bf16_and_gguf.py export-gguf \\
 
 ![All-Linear 1k-256k End-to-End Speed & 39-SWA Breakdown](assets/nope_indexer_e2e_speed_and_breakdown.png)
 
-- **`1k–256k` `vLLM 0.36.0 + FULL CUDAGraph` (`NVFP4` + Default `INT4 Q4_0`, Single 32 GB GPU)**: Zero short-context prefill tax at `1k–4k` (`< 0.2%`, overtaking Full Attention from `8k` onward), cutting `256k` TTFT from `67.86 ± 0.08 s` down to **`26.60 ± 0.05 s` (`4k` default, `2.55×`)**, **`25.71 ± 0.06 s` (`1k` extreme, `2.64×`)**, and **`28.70 ± 0.00 s` (`4k [Experimental] BG +12.5%`, `2.36×`)**, while lifting `256k` Decode TPS by **`+13.9%..+15.3%`** (`56.56 -> 64.45–65.19 tok/s`, and `260.6 vs 225.0 tok/s` `+15.8%` at `64k c=4`).
-- **`1k–256k` Native C++/CUDA `llama.cpp` (`Q4_K_M` + `INT4 Q4_0 __dp4a` + `WMMA`, `22.07 GiB` Peak @ `256k`) & `GGUF` Engine**: Cuts `256k` TTFT in native `llama.cpp` from `88.68 ± 0.09 s` down to **`66.98 ± 0.00 s` (`4k`, `1.32×`)** and **`63.07 ± 0.03 s` (`1k`, `1.41×`)** while lifting `256k` Decode TPS to **`64.51–65.33 tok/s` (`+4.3%..+5.6%`)** (and `1.40×–1.42×` `256k` TTFT / `+8.9%` Decode TPS on in-repo `GGUF CUDAGraph`).
-- **Zero-Shot `INT4` Parity with `BF16 Full Attention` (`4,096` Default Budget, Untruncated) & `[Experimental]` `+12.5%` Background Summary**: Pairing lossless `nope_indexer_bf16.safetensors` with the default `INT4 Q4_0` Index Cache achieves **`100.0% / 100.0% / 100.0% / 99.23 ± 0.77%` (`NVFP4` `4k` `BG OFF`, `100.0%` NIAH across `16k–128k`; `100.0%` across all 4 horizons with `[Experimental] +12.5%`)** and **`100.0% / 100.0% / 100.0% / 100.0%` (`GGUF Q4_K_M` `4k` `BG OFF`)** across `16k / 32k / 64k / 128k` `RULER`, overlapping `BF16 Full Attention` within `±1σ` across untruncated `MLCR 94.4k` (`75.0%` & `78.6%` vs `78.6%`), `MMMU Pro` (`73.3%` & `81.7%` vs `76.7%`), and `ScreenSpot-Pro` (`66.7%` & `68.8%` vs `62.5%`). Opt-in `[Experimental]` Background Summary (`MUSE_SPARSE_BACKGROUND_SUMMARY=1`, additive `+12.5%` `MUSE_SPARSE_BG_BUDGET_RATIO=0.125`) cuts `n = 233` paired softcapped KL (`-4.93%` @ `4k`, Wilcoxon `p = 1.87e-3`, zero needle dilution) and lifts `GGUF Q4_K_M` extreme `1k` `RULER 128k` from `91.54%` to **`97.69%` (`+6.15 pp`)** (`NVFP4` `1k` `RULER 128k`: **`100.0%`** `BG OFF` / **`98.46%`** `[Experimental] +12.5%`).
-- **Universal `INT4 (GGML Q4_0, 72 B/vec)` Index Cache**: Requires only **`58.5 MiB` @ `128k`** (`117.0 MiB` @ `256k`) across all 13 Global NoPE layers across SM75–SM120 GPUs and `llama.cpp`, while keeping main attention KV in unmodified `BF16`.
+- **256k Prefill Speed (1× 32 GB RTX 5090, ±1σ)**: Cuts 256k TTFT from **67.9 s → 26.6 s (2.55× faster)** on `vLLM` (`NVFP4`, **25.7 s / 2.64×** at 1k extreme budget) and from **88.7 s → 67.0 s (1.32× faster)** on native C++/CUDA `llama.cpp` (`GGUF Q4_K_M`, **63.1 s / 1.41×** at 1k, 22.07 GiB peak VRAM), with zero short-context slowdown.
+- **Long-Context Decode Speed**: Lifts 256k single-stream decode by **+13.9%** (**56.6 → 64.5 tok/s**, **+15.3%** at 1k) and 64k 4×-concurrent throughput by **+15.8%** (**225.0 → 260.6 tok/s**) on `vLLM`, and by **+4.3% to +5.6%** (**61.9 → 64.5–65.3 tok/s**) at 256k in native `llama.cpp`.
+- **Untruncated Quality Matching `BF16 Full Attention`**: At the default 4,096 (`4k`) budget (INT4 4-Bit Index Cache requiring just **58.5 MiB** at 128k alongside unmodified BF16 main KV), both `NVFP4` and `GGUF Q4_K_M` match **BF16 Full Attention** within ±1σ across `RULER` 16k / 32k / 64k / 128k (**100% / 100% / 100% / 99.2%** on `NVFP4`, **100% across all four lengths** on `GGUF Q4_K_M`, 100% needle retrieval everywhere), `MLCR` 94.4k (**75.0%** & **78.6%** vs. **78.6%**), `MMMU Pro` (**73.3%** & **81.7%** vs. **76.7%**), and `ScreenSpot-Pro` (**66.7%** & **68.8%** vs. **62.5%**). Opt-in `[Experimental]` `+12.5%` Background Summary further lifts extreme 1k `GGUF Q4_K_M` `RULER 128k` from 91.5% to **97.7%**.
 
-Full code, Docker serving config, `GGUF v3` tools, and benchmark reports: [{github_repo_url}]({github_repo_url}). Released under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LICENSE`).
+Full code, Docker config, `GGUF v3` tools, and benchmark reports: [{github_repo_url}]({github_repo_url}). Released under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LICENSE`).
 """
 
 

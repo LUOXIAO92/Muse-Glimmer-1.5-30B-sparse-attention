@@ -863,9 +863,7 @@ class TestMultilingualReadmes(unittest.TestCase):
             "GGUF Q4_K_M",
             "BF16 Full Attention",
             "4-Bit Index Cache",
-            "72 B/vec",
             "58.5 MiB",
-            "1,664 MiB",
             "78 MiB",
             "68.38 MiB",
             "±1σ",
@@ -874,15 +872,8 @@ class TestMultilingualReadmes(unittest.TestCase):
             "26.6",
             "88.7",
             "67.0",
-            "107.3",
-            "76.7",
             "SWA-2048",
             "39.2%",
-            "0.0556",
-            "0.1724",
-            "3.10×",
-            "W4A16 + Q6_K",
-            "W4A4",
             "MUSE_SPARSE_MODE=nope_indexer",
             "MUSE_SPARSE_BUDGET=4096",
             "MUSE_SPARSE_BACKGROUND_SUMMARY",
@@ -904,11 +895,22 @@ class TestMultilingualReadmes(unittest.TestCase):
         bench_report = (REPO_ROOT / "reports" / "nope_indexer_benchmarks_and_prefill.md").read_text(
             encoding="utf-8"
         )
-        for arxiv_url in REQUIRED_ARXIV_PROVENANCE_URLS:
+        report_ablation_tokens = (
+            "72 B/vec",
+            "1,664 MiB",
+            "107.277",
+            "76.741",
+            "0.0556",
+            "0.1724",
+            "3.10×",
+            "W4A16 + Q6_K",
+            "W4A4",
+        )
+        for token in (*report_ablation_tokens, *REQUIRED_ARXIV_PROVENANCE_URLS):
             self.assertIn(
-                arxiv_url,
+                token,
                 bench_report,
-                f"reports/nope_indexer_benchmarks_and_prefill.md missing provenance URL: {arxiv_url!r}",
+                f"reports/nope_indexer_benchmarks_and_prefill.md missing required token/URL: {token!r}",
             )
 
     def test_05_zero_markdown_tables_across_all_readmes(self) -> None:
