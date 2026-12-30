@@ -966,7 +966,7 @@ def run_ruler_4k_benchmark(
                         reasoning_effort="low",
                         direct_to_user=use_direct,
                     )
-                    max_toks = 96 if use_direct else 384
+                    max_toks = 96 if use_direct else 8192
                     raw_txt, n_gen, lat_ms, swa_tok, swa_mib = generate_bounded_swa_greedy(
                         model=model,
                         tokenizer=tokenizer,
@@ -1162,7 +1162,7 @@ def _generate_from_shared_prefix_bounded_swa(
     prefix_len: int,
     suffix_ids: Sequence[int],
     *,
-    max_new_tokens: int = 1024,
+    max_new_tokens: int = 8192,
     prefill_chunk_size: int = 4096,
 ) -> tuple[str, int, float]:
     """Exact bit-for-bit rollback to `prefix_len`, suffix prefill, and greedy decode."""
@@ -1258,7 +1258,7 @@ def run_quantized_modelcard_suite(
         {"tag": "1k_bg_on", "kind": "nope_indexer", "budget": 1024, "background_summary": True},
         {"tag": "1k_bg_off", "kind": "nope_indexer", "budget": 1024, "background_summary": False},
     )
-    mmmu_4_modes = tuple(m for m in all_5_modes if m["tag"] != "4k_bg_off")
+    mmmu_5_modes = all_5_modes
 
     dev = model.device
     torch.cuda.reset_peak_memory_stats(dev)
@@ -1304,7 +1304,7 @@ def run_quantized_modelcard_suite(
                     image_features=item["image_features"],
                     image_token_id=image_token_id,
                     video_token_id=video_token_id,
-                    max_new_tokens=512,
+                    max_new_tokens=4096,
                     prefill_chunk_size=int(prefill_chunk_size),
                 )
                 summary["max_swa_cached_tokens_observed"] = max(
@@ -1363,7 +1363,7 @@ def run_quantized_modelcard_suite(
         _atomic_write_json(summary_path, summary)
         print(f"[ModelCard DONE][ScreenSpot][{backbone_tag}][{mtag}] {ss_out['modes'][mtag]}", flush=True)
 
-    # --- 2. MMMU Pro (n=60, all 30/30 subjects, 4 modes) ---
+    # --- 2. MMMU Pro (n=60, all 30/30 subjects, 5 modes) ---
     mmmu_ids = list(mm_manifest["mmmu_pro_item_ids"])
     mmmu_dir = feat_root / "mmmu_pro"
     mmmu_out = summary["benchmarks"].setdefault(
@@ -1375,7 +1375,7 @@ def run_quantized_modelcard_suite(
             "modes": {},
         },
     )
-    for ms in mmmu_4_modes:
+    for ms in mmmu_5_modes:
         mtag = str(ms["tag"])
         b_cap = ms["budget"]
         jpath = jsonl_dir / f"mmmu_pro_{backbone_tag}_{mtag}.jsonl"
@@ -1403,7 +1403,7 @@ def run_quantized_modelcard_suite(
                     image_features=item["image_features"],
                     image_token_id=image_token_id,
                     video_token_id=video_token_id,
-                    max_new_tokens=1536,
+                    max_new_tokens=8192,
                     prefill_chunk_size=int(prefill_chunk_size),
                 )
                 summary["max_swa_cached_tokens_observed"] = max(
@@ -1531,7 +1531,7 @@ def run_quantized_modelcard_suite(
                             swa_snap,
                             len(prefix_ids),
                             suf_ids,
-                            max_new_tokens=1024,
+                            max_new_tokens=8192,
                             prefill_chunk_size=4096,
                         )
                         parsed = parse_muse_glimmer_raw_text(raw_txt)

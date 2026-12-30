@@ -551,7 +551,7 @@ def run_int4_ruler_16k_128k_greedy(
                     reasoning_effort="low",
                     direct_to_user=use_direct,
                 )
-                max_toks = 96 if use_direct else 384
+                max_toks = 96 if use_direct else 8192
                 raw_txt, n_gen, lat_ms, max_swa, swa_mib = generate_bounded_swa_greedy(
                     model,
                     tokenizer,

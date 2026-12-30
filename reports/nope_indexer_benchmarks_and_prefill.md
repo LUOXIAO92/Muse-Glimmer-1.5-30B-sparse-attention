@@ -19,7 +19,7 @@
 
 To isolate genuine backbone quantization and attention-routing effects from cache or checkpoint asymmetries, **all engines were evaluated under strictly controlled conditions**:
 
-- **Identical `NoPE-Indexer` Checkpoint (`0` Retraining Steps)**: Both `NVFP4` (`vLLM` & PyTorch/Triton) and `GGUF Q4_K_M` load the exact same **`68.38 MiB`** per-row `FP8`-packed checkpoint (`nope_indexer_fp8.safetensors`, SHA-256 `e7792effd0041e990de420de96ba2e60d091ab90416db7ce114ea9731a001645`, hosted alongside the lossless `131.72 MiB` `nope_indexer_bf16.safetensors` master and `BF16`-derived `F16`/`Q8_0` companion GGUFs on [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer), with SHA-256 manifest tracked in [`weights/nope_indexer_manifest.json`](../weights/nope_indexer_manifest.json); `67,764,480` trainable parameters across the 13 Global NoPE layers `[3, 7, 11, ..., 51]`), unpacked to identical `FP32` compute precision at runtime with **zero retraining steps**.
+- **Identical `NoPE-Indexer` Checkpoint (`0` Retraining Steps) & Untruncated Greedy Decoding**: Both `NVFP4` (`vLLM` & PyTorch/Triton) and `GGUF Q4_K_M` load the exact same 13-layer `NoPE-Indexer` weights hosted on [`LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer`](https://huggingface.co/LUOXIAO92/Muse-Glimmer-1.5-30B-NoPE-Indexer) (lossless **`131.72 MiB`** `nope_indexer_bf16.safetensors` master alongside the compact **`68.38 MiB`** per-row `FP8`-packed `nope_indexer_fp8.safetensors`, SHA-256 `e7792effd0041e990de420de96ba2e60d091ab90416db7ce114ea9731a001645`, and `BF16`-derived `F16`/`Q8_0` companion GGUFs; SHA-256 manifest tracked in [`weights/nope_indexer_manifest.json`](../weights/nope_indexer_manifest.json); `67,764,480` trainable parameters across the 13 Global NoPE layers `[3, 7, 11, ..., 51]`), with **zero retraining steps**. All accuracy suites run deterministic greedy decoding (`temperature = 0`) with generous untruncated generation budgets (`max_new_tokens = 8,192` on `MMMU Pro`, `MLCR 94.4k`, and thinking `RULER` subtasks `vt/cwe/fwe`; `4,096` on `ScreenSpot-Pro`; `96` on direct-retrieval `RULER` subtasks) so zero production `4k` items suffer mid-thought Chain-of-Thought cutoff.
 - **Identical Uncompressed `BF16` Main Attention KV Caches**: Both `NVFP4` and `GGUF Q4_K_M` keep the main attention KV cache uncompressed in `BF16` across all 13 Global NoPE layers (`1,664 MiB` at `128k`; `3,328 MiB` at `256k`) and enforce bounded sliding-window caching across all 39 Local `SWA-2048` layers (`<= 2,047` cached tokens, **`78.0 MiB` fixed** regardless of sequence length).
 - **Universal Default `INT4 (GGML Q4_0, 72 B/vec)` `4-Bit Index Cache` & Default `BG OFF`**: Across `vLLM 0.36.0`, Native C++/CUDA `llama.cpp`, and `GGUF Q4_K_M`, **`INT4`** (`GGML Q4_0`: `4` sub-groups of `32` int4 weights + `FP16` scale = `72 B/vec`, `3.56×` smaller than `256 B/vec` `BF16`, **`58.5 MiB` total at `128k`**, `117.0 MiB` at `256k`) is the universal production default (`MUSE_SPARSE_INDEX_CACHE=int4`, with `fp4`, `fp8`, and `bf16` remaining selectable), and `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) is the production default (`[Experimental] Background Summary` `+12.5%` is opt-in via `MUSE_SPARSE_BACKGROUND_SUMMARY=1`).
 - **100% Frozen `30.5B` Backbone + `1.8B ViT-G/14` Vision Encoder**: Zero base weights are modified and zero LoRA adapters are used. Multimodal features for `MMMU Pro` (`n = 60`) and `ScreenSpot-Pro` (`n = 48`) are extracted once from the official read-only `BF16` `1.8B ViT-G/14` encoder (verified bit-exact `max_abs_diff = 0.0` against live placeholder embedding splicing).
@@ -200,27 +200,39 @@ Executed on a single `32.6 GiB` RTX 5090 (`chunk_size = 8,192`, `BoundedSlidingW
 
 ## 4. Multi-Horizon `RULER` (`16k → 128k`) & `262k`-Token Held-Out `32k` KL
 
-### 4.1 Multi-Horizon 13-Subtask `RULER` (`n = 13` Subtasks/Horizon, `n = 52` 4-Horizon Mean, `±1σ` Subtask SEM)
+### 4.1 Multi-Horizon 13-Subtask `RULER` (`n = 13` Subtasks per Horizon, Untruncated `max_new_tokens = 8,192`, `±1σ` Subtask SEM)
 
-| Backbone & Configuration | Budget (`B`) | `16k` (`n=13`) | `32k` (`n=13`) | `64k` (`n=13`) | `128k` (`n=13`) | 4-Horizon Mean (`n=52`) |
+Reported directly per context horizon (`16k`, `32k`, `64k`, `128k`) without 4-horizon macro-average smoothing so long-context `128k` behavior is never masked by `16k/32k` performance:
+
+| Backbone & Configuration | Budget (`B`) | `16k` (`n=13`) | `32k` (`n=13`) | `64k` (`n=13`) | `128k` (`n=13`) | `128k` NIAH (`n=8`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`BF16 Full Attention` (Ref)** | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | **`100.00 ± 0.00%`** |
-| `NVFP4 Full Attention` | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
-| `NVFP4 + NoPE-Indexer` (`BG ON`, `FP4` Cache) | `8,192` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
-| **`NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `BG OFF` Default)** | **`4,096`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`98.46 ± 1.54%`** | **`99.62 ± 0.38%`** |
-| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `98.46 ± 1.54%` | `99.23 ± 0.77%` | **`99.42 ± 0.43%`** |
-| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `1,024` | `92.31 ± 7.69%` | `97.69 ± 2.31%` | `96.15 ± 3.85%` | **`96.92 ± 3.08%`** | **`95.77 ± 2.30%`** |
-| `NVFP4 + NoPE-Indexer` (`INT4 Q4_0` Cache, `BG OFF` Extreme) | `1,024` | `92.31 ± 7.69%` | `98.46 ± 1.54%` | `88.46 ± 8.31%` | `88.46 ± 8.31%` | `91.92 ± 3.47%` |
-| `NVFP4 + NoPE-Indexer` (`FP4` Cache, Slot-MLP `BG ON`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `96.92 ± 3.08%` | `99.23 ± 0.77%` | `99.04 ± 0.79%` |
-| `NVFP4 + NoPE-Indexer` (`FP4` Cache, `BG OFF`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `98.46 ± 1.54%` | `99.23 ± 0.77%` | `99.42 ± 0.43%` |
-| `NVFP4 + NoPE-Indexer` (`FP4` Cache, Slot-MLP `BG ON`) | `1,024` | `89.23 ± 8.04%` | `98.46 ± 1.54%` | `89.23 ± 8.04%` | `89.23 ± 8.04%` | `91.54 ± 3.45%` |
-| `NVFP4 + NoPE-Indexer` (`FP4` Cache, `BG OFF`) | `1,024` | `92.31 ± 7.69%` | `96.92 ± 3.08%` | `96.15 ± 3.85%` | `89.23 ± 8.04%` | `93.65 ± 2.98%` |
-| `GGUF Q4_K_M Full Attention` | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` |
-| `GGUF Q4_K_M + NoPE-Indexer` (`BG ON`, `INT4` Cache) | `8,192` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | `99.23 ± 0.77%` | `99.62 ± 0.27%` |
-| **`GGUF Q4_K_M + NoPE-Indexer` (`BG ON`, Default)** | **`4,096`** | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `97.69 ± 2.31%` | `96.15 ± 3.85%` | **`98.46 ± 1.11%`** |
-| `GGUF Q4_K_M + NoPE-Indexer` (`BG OFF`, `INT4` Cache) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `97.69 ± 2.31%` | `100.00 ± 0.00%` | `99.42 ± 0.58%` |
-| `GGUF Q4_K_M + NoPE-Indexer` (`BG ON`, Extreme) | `1,024` | `92.31 ± 7.69%` | `97.69 ± 2.31%` | `89.23 ± 8.04%` | `86.92 ± 9.01%` | `91.54 ± 3.56%` |
-| `GGUF Q4_K_M + NoPE-Indexer` (`BG OFF`, Extreme) | `1,024` | `90.77 ± 7.72%` | `97.69 ± 2.31%` | `95.38 ± 4.62%` | `86.92 ± 9.01%` | `92.69 ± 3.19%` |
+| **`BF16 Full Attention` (Ref)** | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | **`100.00 ± 0.00%`** | **`100.0%`** |
+| `NVFP4 Full Attention` | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| **`NVFP4 + NoPE-Indexer` (`BF16` Idx + `INT4 Q4_0` Cache, `BG OFF` Default)** | **`4,096`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`99.23 ± 0.77%`** | **`100.0%`** |
+| `NVFP4 + NoPE-Indexer` (`BF16` Idx + `INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | **`100.00 ± 0.00%`** | **`100.0%`** |
+| `NVFP4 + NoPE-Indexer` (`BF16` Idx + `BF16` Cache, `BG OFF`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| `NVFP4 + NoPE-Indexer` (`BF16` Idx + `INT4 Q4_0` Cache, `BG OFF` Extreme) | `1,024` | `92.31 ± 7.69%` | `99.23 ± 0.77%` | `100.00 ± 0.00%` | **`100.00 ± 0.00%`** | **`100.0%`** |
+| `NVFP4 + NoPE-Indexer` (`BF16` Idx + `INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `1,024` | `92.31 ± 7.69%` | `100.00 ± 0.00%` | `91.54 ± 7.67%` | `98.46 ± 1.54%` | `100.0%` |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `INT4 Q4_0` Cache, `BG OFF`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | `100.0%` |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `1,024` | `92.31 ± 7.69%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | **`100.00 ± 0.00%`** | **`100.0%`** |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `INT4 Q4_0` Cache, `BG OFF` Extreme) | `1,024` | `92.31 ± 7.69%` | `100.00 ± 0.00%` | `92.31 ± 7.69%` | `90.77 ± 7.72%` | `87.5%` |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `FP4` Cache, `BG OFF` / `Slot-MLP BG ON`) | `8,192` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `FP4` Cache, `BG OFF`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | `100.0%` |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `FP4` Cache, `Slot-MLP BG ON`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `FP4` Cache, `BG OFF`) | `1,024` | `92.31 ± 7.69%` | `99.23 ± 0.77%` | `100.00 ± 0.00%` | `90.77 ± 7.72%` | `87.5%` |
+| `NVFP4 + NoPE-Indexer` (`FP8` Idx + `FP4` Cache, `Slot-MLP BG ON`) | `1,024` | `92.31 ± 7.69%` | `100.00 ± 0.00%` | `90.77 ± 7.72%` | `90.00 ± 7.84%` | `87.5%` |
+| `GGUF Q4_K_M Full Attention` | Full | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| **`GGUF Q4_K_M + NoPE-Indexer` (`BF16` Idx + `INT4 Q4_0` Cache, `BG OFF` Default)** | **`4,096`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`100.00 ± 0.00%`** | **`100.0%`** |
+| `GGUF Q4_K_M + NoPE-Indexer` (`BF16` Idx + `INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | `100.00 ± 0.00%` | `100.0%` |
+| `GGUF Q4_K_M + NoPE-Indexer` (`BF16` Idx + `BF16` Cache, `BG OFF`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| `GGUF Q4_K_M + NoPE-Indexer` (`BF16` Idx + `INT4 Q4_0` Cache, `BG OFF` Extreme) | `1,024` | `92.31 ± 7.69%` | `99.23 ± 0.77%` | `99.23 ± 0.77%` | `91.54 ± 7.67%` | `87.5%` |
+| `GGUF Q4_K_M + NoPE-Indexer` (`BF16` Idx + `INT4 Q4_0` Cache, `[Exp] BG +12.5%`) | `1,024` | `92.31 ± 7.69%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | **`97.69 ± 2.31%`** | **`100.0%`** |
+| `GGUF Q4_K_M + NoPE-Indexer` (`FP8` Idx + `INT4` Cache, `BG OFF`) | `8,192` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| `GGUF Q4_K_M + NoPE-Indexer` (`FP8` Idx + `INT4` Cache, `BG OFF`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `100.0%` |
+| `GGUF Q4_K_M + NoPE-Indexer` (`FP8` Idx + `INT4` Cache, `Slot-MLP BG ON`) | `4,096` | `100.00 ± 0.00%` | `100.00 ± 0.00%` | `99.23 ± 0.77%` | `100.00 ± 0.00%` | `100.0%` |
+| `GGUF Q4_K_M + NoPE-Indexer` (`FP8` Idx + `INT4` Cache, `BG OFF` Extreme) | `1,024` | `92.31 ± 7.69%` | `99.23 ± 0.77%` | `99.23 ± 0.77%` | `90.77 ± 7.72%` | `87.5%` |
+| `GGUF Q4_K_M + NoPE-Indexer` (`FP8` Idx + `INT4` Cache, `Slot-MLP BG ON` Extreme) | `1,024` | `92.31 ± 7.69%` | `100.00 ± 0.00%` | `91.54 ± 7.67%` | `91.54 ± 7.67%` | `87.5%` |
 
 ### 4.2 Large-Sample Held-Out `32k` Softcapped Logit KL (`n = 8` Trajectories = `262,144` Positions, `±1σ` Family SEM)
 
@@ -260,35 +272,35 @@ To eliminate between-item variance masking (`±6–9%` unpaired binomial SE on `
 | `1,024` | `0.25` (`+25.0%`) | `64` (`48`) | `+256` | `0.086697` (`-25.8%`) | `-0.030126 ± 0.021010` | `[-0.075932, +0.001178]` | `4.79e-01` / `2.39e-01` | `109 / 124` (`0.359`) | `-0.12557` | `+0.00519` |
 
 **Honest Empirical Synthesis (`BG OFF` Default vs. `[Experimental] Background Summary` `+12.5%`)**:
-1. **`+12.5%` (`MUSE_SPARSE_BG_BUDGET_RATIO=0.125`) Is the Exact Statistical & Granularity Knee When `BG=1`**: At `B = 4,096`, `softcapped_kl` decreases strictly monotonically across `0% → 3.125% → 6.25% → 12.5% → 25%`, reaching **`p = 1.87 × 10^-3`** (`95% CI = [-0.00327, -0.00037]`, `138` wins vs `95` losses) at `+12.5%` (`m = 0`, `B_bg = 64` at `32k`), with **zero sharp-needle KL loss** (`ruler_sharp_needle` `0.00130 → 0.00094`) and **improved greedy `RULER 16k–128k` at `1k` (`91.92% → 95.77%`, `100.00%` NIAH at `32k–128k`)**.
-2. **Why `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) Remains the Strict Production Default**: At `B = 4,096`, `BG OFF` already achieves **`99.62 ± 0.38%`** on `RULER 16k–128k`, runs **`2.10 s` faster at `256k` `vLLM` (`26.60 s` vs `28.69 s`, `0.0%` `1k` prefill tax)**, matches native C++/CUDA `llama.cpp` directly, and avoids smoothing extreme high-entropy random-UUID token continuations (`uuid_multikey_retrieval` ground-truth `token_nll` `18.95 → 19.22 nats`, whereas `ruler_freq_aggregation` NLL improves `0.432 → 0.399..0.376 nats`, `p = 0.0195`). Keeping Background Summary `[Experimental]` (default `OFF`) gives production users maximum speed out-of-the-box while preserving an empirically validated `+12.5%` opt-in for diffuse aggregation and teacher-KL alignment.
+1. **`+12.5%` (`MUSE_SPARSE_BG_BUDGET_RATIO=0.125`) Is the Exact Statistical & Granularity Knee When `BG=1`**: At `B = 4,096`, `softcapped_kl` decreases strictly monotonically across `0% → 3.125% → 6.25% → 12.5% → 25%`, reaching **`p = 1.87 × 10^-3`** (`95% CI = [-0.00327, -0.00037]`, `138` wins vs `95` losses) at `+12.5%` (`m = 0`, `B_bg = 64` at `32k`), with **zero sharp-needle KL loss** (`ruler_sharp_needle` `0.00130 → 0.00094`) and **improved greedy `RULER 128k` at `1k` (`91.54% → 97.69%` on `GGUF Q4_K_M` lossless `BF16` Indexer and `90.77% → 100.00%` on `NVFP4` `FP8` Indexer, `100.00%` NIAH across `32k–128k`)**.
+2. **Why `MUSE_SPARSE_BACKGROUND_SUMMARY=0` (`OFF`) Remains the Strict Production Default**: At `B = 4,096`, lossless `BF16` Indexer + `INT4` Cache `BG OFF` already achieves **`100.00% / 100.00% / 100.00% / 99.23%`** (`NVFP4`) and **`100.00% / 100.00% / 100.00% / 100.00%`** (`GGUF Q4_K_M`) across `16k / 32k / 64k / 128k` `RULER`, runs **`2.10 s` faster at `256k` `vLLM` (`26.60 s` vs `28.69 s`, `0.0%` `1k` prefill tax)**, matches native C++/CUDA `llama.cpp` directly, and avoids smoothing extreme high-entropy random-UUID token continuations (`uuid_multikey_retrieval` ground-truth `token_nll` `18.95 → 19.22 nats`, whereas `ruler_freq_aggregation` NLL improves `0.432 → 0.399..0.376 nats`, `p = 0.0195`). Keeping Background Summary `[Experimental]` (default `OFF`) gives production users maximum speed out-of-the-box while preserving an empirically validated `+12.5%` opt-in for diffuse aggregation and teacher-KL alignment.
 
 ---
 
 ## 5. Official Model Card Benchmarks (`±1σ` Binomial SE & Honest Variance Framing)
 
-Every binary evaluation suite below reports exact item count `n` and binomial standard error $\mathrm{SE} = \sqrt{\hat{p}(1 - \hat{p}) / n}$.
+Every binary evaluation suite below runs untruncated greedy decoding (`max_new_tokens = 8,192` on `MLCR 94.4k` & `MMMU Pro`, `4,096` on `ScreenSpot-Pro`) with frozen Dense `BF16` Teacher judging on `MLCR`, reporting exact item count `n` and binomial standard error $\mathrm{SE} = \sqrt{\hat{p}(1 - \hat{p}) / n}$.
 
 | Backbone & Configuration | `MLCR (AA)` `94.4k` (`n=28`) | `MMMU Pro` (`n=60`) | `ScreenSpot-Pro` (`n=48`) |
 | :--- | :---: | :---: | :---: |
-| **`BF16 Full Attention` (Horizontal Ref)** | **`78.57 ± 7.75%`** | **`61.66 ± 6.28%`** | **`62.50 ± 6.99%`** |
-| `NVFP4 Full Attention` | `71.43 ± 8.54%` | `65.00 ± 6.16%` | `68.75 ± 6.69%` |
-| **`NVFP4 + NoPE-Indexer 4k` (`BG ON`, Default)** | **`75.00 ± 8.18%`** | **`63.33 ± 6.22%`** | **`64.58 ± 6.90%`** |
-| `NVFP4 + NoPE-Indexer 4k` (`BG OFF`) | `71.43 ± 8.54%` | — | `66.67 ± 6.80%` |
-| `NVFP4 + NoPE-Indexer 1k` (`BG ON`, Extreme) | `64.29 ± 9.05%` | `65.00 ± 6.16%` | `60.42 ± 7.06%` |
-| `NVFP4 + NoPE-Indexer 1k` (`BG OFF`, Extreme) | `67.86 ± 8.83%` | `61.67 ± 6.28%` | `64.58 ± 6.90%` |
-| `GGUF Q4_K_M Full Attention` | `71.43 ± 8.54%` | `71.66 ± 5.82%` | `68.75 ± 6.69%` |
-| **`GGUF Q4_K_M + NoPE-Indexer 4k` (`BG ON`, Default)** | **`71.43 ± 8.54%`** | **`71.66 ± 5.82%`** | **`66.67 ± 6.80%`** |
-| `GGUF Q4_K_M + NoPE-Indexer 4k` (`BG OFF`) | `71.43 ± 8.54%` | — | `68.75 ± 6.69%` |
-| `GGUF Q4_K_M + NoPE-Indexer 1k` (`BG ON`, Extreme) | `67.86 ± 8.83%` | `66.67 ± 6.09%` | `60.42 ± 7.06%` |
-| `GGUF Q4_K_M + NoPE-Indexer 1k` (`BG OFF`, Extreme) | `78.57 ± 7.75%` | `65.00 ± 6.16%` | `64.58 ± 6.90%` |
+| **`BF16 Full Attention` (Horizontal Ref)** | **`78.57 ± 7.75%`** | **`76.67 ± 5.46%`** | **`62.50 ± 6.99%`** |
+| `NVFP4 Full Attention` | `75.00 ± 8.18%` | `75.00 ± 5.59%` | `68.75 ± 6.69%` |
+| **`NVFP4 + NoPE-Indexer 4k` (`BG OFF`, Default)** | **`75.00 ± 8.18%`** | **`73.33 ± 5.71%`** | **`66.67 ± 6.80%`** |
+| `NVFP4 + NoPE-Indexer 4k` (`[Exp] BG ON`) | `78.57 ± 7.75%` | `75.00 ± 5.59%` | `64.58 ± 6.90%` |
+| `NVFP4 + NoPE-Indexer 1k` (`BG OFF`, Extreme) | `75.00 ± 8.18%` | `76.67 ± 5.46%` | `64.58 ± 6.90%` |
+| `NVFP4 + NoPE-Indexer 1k` (`[Exp] BG ON`, Extreme) | `67.86 ± 8.83%` | `76.67 ± 5.46%` | `60.42 ± 7.06%` |
+| `GGUF Q4_K_M Full Attention` | `75.00 ± 8.18%` | `78.34 ± 5.32%` | `68.75 ± 6.69%` |
+| **`GGUF Q4_K_M + NoPE-Indexer 4k` (`BG OFF`, Default)** | **`78.57 ± 7.75%`** | **`81.66 ± 5.00%`** | **`68.75 ± 6.69%`** |
+| `GGUF Q4_K_M + NoPE-Indexer 4k` (`[Exp] BG ON`) | `75.00 ± 8.18%` | `80.00 ± 5.16%` | `66.67 ± 6.80%` |
+| `GGUF Q4_K_M + NoPE-Indexer 1k` (`BG OFF`, Extreme) | `75.00 ± 8.18%` | `75.00 ± 5.59%` | `64.58 ± 6.90%` |
+| `GGUF Q4_K_M + NoPE-Indexer 1k` (`[Exp] BG ON`, Extreme) | `71.43 ± 8.54%` | `78.34 ± 5.32%` | `60.42 ± 7.06%` |
 
 ### Statistical Interpretation (Zero Overclaiming)
 
-- **Statistically Indistinguishable Parity with `BF16 Full Attention`**: Across `MLCR 94.4k` (`n = 28`, `1` item = `3.57 pp`, `SE ≈ ±7.8–8.5%`), `MMMU Pro` (`n = 60`, `1` item = `1.67 pp`, `SE ≈ ±5.8–6.3%`), and `ScreenSpot-Pro` (`n = 48`, `1` item = `2.08 pp`, `SE ≈ ±6.7–7.1%`), **every `4k` Default quantized `NoPE-Indexer` score overlaps `BF16 Full Attention` within `±1–1.5σ`**. Apparent positive point deltas (such as `MMMU Pro` `71.66%` vs `61.66%` or `ScreenSpot-Pro` `68.75%` vs `62.50%`) lie well inside finite-sample binomial variance plus deterministic greedy Chain-of-Thought trajectory bifurcation (`1–6` flipped items), and should be read strictly as **statistical parity with `BF16 Full Attention`** — never as 4-bit quantization "exceeding BF16 intelligence".
-- **When to Toggle `Background Summary ON` vs `OFF` at Extreme `1k` (`1,024` Budget)**:
-  - **`Background Summary ON` (`MUSE_SPARSE_BACKGROUND_SUMMARY=1`, Default)**: Cuts `32k` diffuse-document aggregation KL by **`-3.1%`** on `NVFP4` (`0.1214` vs `0.1253`) and **`-8.7%`** on `GGUF Q4_K_M` (`0.0772` vs `0.0846`), and preserves holistic reasoning context on `MMMU Pro @ 1k` (`65.00%` vs `61.67%` on `NVFP4`; `66.67%` vs `65.00%` on `GGUF Q4_K_M`).
-  - **`Background Summary OFF` (`MUSE_SPARSE_BACKGROUND_SUMMARY=0`)**: Allocates `100%` of the `1,024`-token budget to exact `16`-token pages, cutting `256k` `vLLM` TTFT further (`29.94 s` vs `33.13 s`, `2.20×` vs `1.99×`) and lifting `256k` `vLLM` Decode TPS to **`64.81 tok/s` (`+11.1%`)**, while favoring sharp localized retrieval/grounding (`ScreenSpot-Pro @ 1k`: `64.58%` vs `60.42%` on both backbones; `RULER 4-Len @ 1k`: `93.65%` vs `91.54%` on `NVFP4`).
+- **Statistically Indistinguishable Parity with `BF16 Full Attention`**: Eliminating mid-thought generation caps (`1,536 → 8,192` on `MMMU Pro`, `1,024 → 8,192` on `MLCR`, `512 → 4,096` on `ScreenSpot-Pro`) raises `BF16 Full Attention` on `MMMU Pro` to **`76.67 ± 5.46%`** (`standard_10`: `86.67%`, `vision`: `66.67%`), aligning with the published model card baseline. Across `MLCR 94.4k` (`n = 28`, `1` item = `3.57 pp`, `SE ≈ ±7.8–8.2%`), `MMMU Pro` (`n = 60`, `1` item = `1.67 pp`, `SE ≈ ±5.0–5.7%`), and `ScreenSpot-Pro` (`n = 48`, `1` item = `2.08 pp`, `SE ≈ ±6.7–7.0%`), **every `4k` Default (`BG OFF`) quantized `NoPE-Indexer` score overlaps `BF16 Full Attention` within `±1σ`**. Apparent positive point deltas (such as `MMMU Pro` `81.66%` vs `76.67%` or `ScreenSpot-Pro` `68.75%` vs `62.50%`) lie strictly inside finite-sample `±1σ` binomial variance (`3` flipped items out of `48–60`) plus deterministic greedy Chain-of-Thought trajectory bifurcation, and must be read strictly as **statistical parity with `BF16 Full Attention`** — never as 4-bit quantization "exceeding BF16 intelligence".
+- **When to Toggle `[Experimental] Background Summary ON` vs `Default OFF` at Extreme `1k` (`1,024` Budget)**:
+  - **`[Experimental] Background Summary ON` (`MUSE_SPARSE_BACKGROUND_SUMMARY=1`, `+12.5%` Additive)**: Cuts `32k` diffuse-document aggregation KL by **`-3.1%`** on `NVFP4` (`0.1214` vs `0.1253`) and **`-8.7%`** on `GGUF Q4_K_M` (`0.0772` vs `0.0846`), lifts `GGUF Q4_K_M` `RULER 128k @ 1k` from `91.54%` to **`97.69%`** (`+6.15 pp`, `100.0%` NIAH), and preserves holistic reasoning context on `MMMU Pro @ 1k` (`78.34%` vs `75.00%` on `GGUF Q4_K_M`; `76.67%` on `NVFP4`).
+  - **`Background Summary OFF` (`MUSE_SPARSE_BACKGROUND_SUMMARY=0`, Production Default)**: Allocates `100%` of the `1,024`-token budget to exact `16`-token pages, cutting `256k` `vLLM` TTFT further (`25.71 s` vs `27.29 s`, `2.64×` vs `2.49×`) and lifting `256k` `vLLM` Decode TPS to **`65.19 tok/s` (`+15.3%`)**, while achieving **`100.00%`** on `NVFP4` `RULER 128k @ 1k` (lossless `BF16` Indexer + `INT4` Cache) and favoring sharp localized retrieval/grounding (`ScreenSpot-Pro @ 1k`: `64.58%` vs `60.42%` on both backbones; `MLCR 94.4k @ 1k`: `75.00%` on both backbones).
 
 ### 5.1 Mathematical Formulation: `NoPE-Indexer` & `[Experimental] Background Summary`
 

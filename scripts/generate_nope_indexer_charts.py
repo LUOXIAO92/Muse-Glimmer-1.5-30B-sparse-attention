@@ -191,7 +191,7 @@ def render_quantized_hero_chart(
     fig.text(
         0.5,
         0.910,
-        f"Identical {idx_mib:.2f} MiB FP8 NoPE-Indexer (0 Retraining)  •  Default INT4 (Q4_0, 72 B/vec, 58.5 MiB @ 128k) Index Cache + Default BG OFF (Opt-In [Experimental] BG v2 +12.5%)\n"
+        f"Identical 13-Layer NoPE-Indexer (131.72 MiB BF16 / {idx_mib:.2f} MiB FP8, 0 Retraining)  •  Default INT4 (Q4_0, 72 B/vec, 58.5 MiB @ 128k) Index Cache + Default BG OFF (Opt-In [Exp] BG v2 +12.5%)\n"
         f"Uncompressed BF16 Main KV (1,664 MiB @ 128k, 78 MiB Bounded SWA-2048)  •  "
         f"vLLM 0.36.0 NVFP4 ({nv_gib:.2f} GiB), Native C++/CUDA llama.cpp (22.1 GiB @ 256k) & GGUF Q4 ({q4_gib:.2f} GiB, {pk_q4_256:.1f} GiB @ 256k)  •  ±1σ SE",
         ha="center",
@@ -397,37 +397,42 @@ def render_quantized_hero_chart(
     ss_h = e3["screenspot_pro"]["horizontal_summary_score_pct"]
     r_vars = e2["variants"]
     r_bf16 = e2["bf16_reference_variants"]
+    r_lossless = e2["lossless_bf16_indexer_variants"]
 
     r128_bf_m, r128_bf_se = _ruler_cell_mean_sem(r_bf16["full_attention"]["128k"]["full"])
     r128_nvf_m, r128_nvf_se = _ruler_cell_mean_sem(r_vars["nvfp4_full_attention"]["128k"]["full"])
-    r128_nv4_m, r128_nv4_se = _ruler_cell_mean_sem(r_vars["nvfp4_phase3_cmp_on_nvfp4"]["128k"]["4096"])
+    r128_nv4_m, r128_nv4_se = _ruler_cell_mean_sem(
+        r_lossless["nvfp4_bf16idx_int4cache_4k"]["horizons"]["128k"]
+    )
     r128_q4f_m, r128_q4f_se = _ruler_cell_mean_sem(r_vars["gguf_q4_full_attention"]["128k"]["full"])
-    r128_q44_m, r128_q44_se = _ruler_cell_mean_sem(r_vars["gguf_q4_phase3_cmp_on_q4summary"]["128k"]["4096"])
+    r128_q44_m, r128_q44_se = _ruler_cell_mean_sem(
+        r_lossless["gguf_q4_bf16idx_int4cache_4k"]["horizons"]["128k"]
+    )
 
     suites_b = [
         {
             "label": f"MLCR 94.4k\n(n=28, ±{_binom_se_pct(mlcr_h['bf16_full_attention'], 28):.1f}%)",
             "bf16": (mlcr_h["bf16_full_attention"], _binom_se_pct(mlcr_h["bf16_full_attention"], 28)),
             "nv_full": (mlcr_h["nvfp4"]["full"], _binom_se_pct(mlcr_h["nvfp4"]["full"], 28)),
-            "nv_4k": (mlcr_h["nvfp4"]["4k_bg_on"], _binom_se_pct(mlcr_h["nvfp4"]["4k_bg_on"], 28)),
+            "nv_4k": (mlcr_h["nvfp4"]["4k_bg_off"], _binom_se_pct(mlcr_h["nvfp4"]["4k_bg_off"], 28)),
             "q4_full": (mlcr_h["gguf_q4_k_m"]["full"], _binom_se_pct(mlcr_h["gguf_q4_k_m"]["full"], 28)),
-            "q4_4k": (mlcr_h["gguf_q4_k_m"]["4k_bg_on"], _binom_se_pct(mlcr_h["gguf_q4_k_m"]["4k_bg_on"], 28)),
+            "q4_4k": (mlcr_h["gguf_q4_k_m"]["4k_bg_off"], _binom_se_pct(mlcr_h["gguf_q4_k_m"]["4k_bg_off"], 28)),
         },
         {
             "label": f"MMMU Pro\n(n=60, ±{_binom_se_pct(mmmu_h['bf16_full_attention'], 60):.1f}%)",
             "bf16": (mmmu_h["bf16_full_attention"], _binom_se_pct(mmmu_h["bf16_full_attention"], 60)),
             "nv_full": (mmmu_h["nvfp4"]["full"], _binom_se_pct(mmmu_h["nvfp4"]["full"], 60)),
-            "nv_4k": (mmmu_h["nvfp4"]["4k_bg_on"], _binom_se_pct(mmmu_h["nvfp4"]["4k_bg_on"], 60)),
+            "nv_4k": (mmmu_h["nvfp4"]["4k_bg_off"], _binom_se_pct(mmmu_h["nvfp4"]["4k_bg_off"], 60)),
             "q4_full": (mmmu_h["gguf_q4_k_m"]["full"], _binom_se_pct(mmmu_h["gguf_q4_k_m"]["full"], 60)),
-            "q4_4k": (mmmu_h["gguf_q4_k_m"]["4k_bg_on"], _binom_se_pct(mmmu_h["gguf_q4_k_m"]["4k_bg_on"], 60)),
+            "q4_4k": (mmmu_h["gguf_q4_k_m"]["4k_bg_off"], _binom_se_pct(mmmu_h["gguf_q4_k_m"]["4k_bg_off"], 60)),
         },
         {
             "label": f"ScreenSpot-Pro\n(n=48, ±{_binom_se_pct(ss_h['bf16_full_attention'], 48):.1f}%)",
             "bf16": (ss_h["bf16_full_attention"], _binom_se_pct(ss_h["bf16_full_attention"], 48)),
             "nv_full": (ss_h["nvfp4"]["full"], _binom_se_pct(ss_h["nvfp4"]["full"], 48)),
-            "nv_4k": (ss_h["nvfp4"]["4k_bg_on"], _binom_se_pct(ss_h["nvfp4"]["4k_bg_on"], 48)),
+            "nv_4k": (ss_h["nvfp4"]["4k_bg_off"], _binom_se_pct(ss_h["nvfp4"]["4k_bg_off"], 48)),
             "q4_full": (ss_h["gguf_q4_k_m"]["full"], _binom_se_pct(ss_h["gguf_q4_k_m"]["full"], 48)),
-            "q4_4k": (ss_h["gguf_q4_k_m"]["4k_bg_on"], _binom_se_pct(ss_h["gguf_q4_k_m"]["4k_bg_on"], 48)),
+            "q4_4k": (ss_h["gguf_q4_k_m"]["4k_bg_off"], _binom_se_pct(ss_h["gguf_q4_k_m"]["4k_bg_off"], 48)),
         },
         {
             "label": "RULER 128k\n(n=13 subtasks)",
@@ -444,9 +449,9 @@ def render_quantized_hero_chart(
     bar_series_b = [
         ("bf16", "BF16 Full Attention (Ref ±1σ)", C_BF16),
         ("nv_full", "NVFP4 Full Attention", C_NV_FULL),
-        ("nv_4k", "NVFP4 + NoPE-Indexer 4k (Default)", C_NV_4K),
+        ("nv_4k", "NVFP4 + NoPE-Indexer 4k (Default, BG OFF)", C_NV_4K),
         ("q4_full", "GGUF Q4_K_M Full Attention", C_Q4_FULL),
-        ("q4_4k", "GGUF Q4_K_M + NoPE-Indexer 4k (Default)", C_Q4_4K),
+        ("q4_4k", "GGUF Q4_K_M + NoPE-Indexer 4k (Default, BG OFF)", C_Q4_4K),
     ]
     offs_b = (np.arange(len(bar_series_b)) - (len(bar_series_b) - 1) / 2.0) * bw_b
 
@@ -537,14 +542,14 @@ def render_quantized_hero_chart(
     r_horizons = ["16k", "32k", "64k", "128k"]
     hx_c1 = np.arange(len(r_horizons), dtype=float)
     ruler_series = [
-        (r_bf16["full_attention"], "full", "BF16 Full (Ref)", C_BF16, "o", "--", 2.0, -0.09),
-        (r_vars["nvfp4_phase3_cmp_on_nvfp4"], "4096", "NVFP4 4k (Default)", C_NV_4K, "s", "-", 2.3, -0.045),
-        (r_vars["gguf_q4_phase3_cmp_on_q4summary"], "4096", "GGUF Q4 4k (Default)", C_Q4_4K, "D", "-", 2.2, 0.0),
-        (r_vars["nvfp4_phase3_cmp_on_nvfp4"], "1024", "NVFP4 1k (Extreme)", C_NV_1K, "^", "-.", 1.9, 0.045),
-        (r_vars["gguf_q4_phase3_cmp_on_q4summary"], "1024", "GGUF Q4 1k (Extreme)", C_Q4_1K, "v", "-.", 1.9, 0.09),
+        ({h: r_bf16["full_attention"][h]["full"] for h in r_horizons}, "BF16 Full (Ref)", C_BF16, "o", "--", 2.0, -0.09),
+        (r_lossless["nvfp4_bf16idx_int4cache_4k"]["horizons"], "NVFP4 4k (Default)", C_NV_4K, "s", "-", 2.3, -0.045),
+        (r_lossless["gguf_q4_bf16idx_int4cache_4k"]["horizons"], "GGUF Q4 4k (Default)", C_Q4_4K, "D", "-", 2.2, 0.0),
+        (r_lossless["nvfp4_bf16idx_int4cache_1k"]["horizons"], "NVFP4 1k (Extreme)", C_NV_1K, "^", "-.", 1.9, 0.045),
+        (r_lossless["gguf_q4_bf16idx_int4cache_1k"]["horizons"], "GGUF Q4 1k (Extreme)", C_Q4_1K, "v", "-.", 1.9, 0.09),
     ]
-    for vmap, bkey, label, col, mk, ls, lw, dx in ruler_series:
-        ms, ses = zip(*(_ruler_cell_mean_sem(vmap[h][bkey]) for h in r_horizons))
+    for hmap, label, col, mk, ls, lw, dx in ruler_series:
+        ms, ses = zip(*(_ruler_cell_mean_sem(hmap[h]) for h in r_horizons))
         yerr, _ = _clipped_pct_yerr(list(ms), list(ses))
         ax_c1.errorbar(
             hx_c1 + dx,
@@ -562,13 +567,13 @@ def render_quantized_hero_chart(
             zorder=4,
         )
 
-    ax_c1.set_title("C1. RULER 16k→128k (n=13/pt, ±1σ) ↑", fontsize=9.9, pad=10)
+    ax_c1.set_title("C1. RULER 16k→128k (Lossless BF16 Idx + INT4, ±1σ) ↑", fontsize=9.5, pad=10)
     ax_c1.set_xticks(hx_c1)
     ax_c1.set_xticklabels(["16k", "32k", "64k", "128k"], fontsize=8.5)
-    ax_c1.set_xlabel("Context Horizon (n=13 Subtasks Each)", fontsize=8.3, labelpad=6)
+    ax_c1.set_xlabel("Context Horizon (n=13 Subtasks Each, Default BG OFF)", fontsize=8.1, labelpad=6)
     ax_c1.set_ylabel("RULER Accuracy (%) ± 1σ SEM ↑", fontsize=8.5)
-    ax_c1.set_ylim(72.0, 104.5)
-    ax_c1.set_yticks([75, 80, 85, 90, 95, 100])
+    ax_c1.set_ylim(78.0, 104.2)
+    ax_c1.set_yticks([80, 85, 90, 95, 100])
     ax_c1.legend(
         loc="lower left",
         fontsize=6.65,
@@ -681,10 +686,18 @@ def render_quantized_hero_chart(
     ax_d = fig.add_subplot(gs[1, 1])
     _style_ax(ax_d)
 
-    r4_nv_on_m, r4_nv_on_se = _ruler_4len_mean_sem(r_vars["nvfp4_phase3_cmp_on_nvfp4"], "1024")
-    r4_nv_off_m, r4_nv_off_se = _ruler_4len_mean_sem(r_vars["nvfp4_phase3_cmp_off_nvfp4"], "1024")
-    r4_q4_on_m, r4_q4_on_se = _ruler_4len_mean_sem(r_vars["gguf_q4_phase3_cmp_on_q4summary"], "1024")
-    r4_q4_off_m, r4_q4_off_se = _ruler_4len_mean_sem(r_vars["gguf_q4_phase3_cmp_off_q4summary"], "1024")
+    r128_nv_on_m, r128_nv_on_se = _ruler_cell_mean_sem(
+        r_lossless["nvfp4_bf16idx_int4cache_1k_bg_v2_0p125"]["horizons"]["128k"]
+    )
+    r128_nv_off_m, r128_nv_off_se = _ruler_cell_mean_sem(
+        r_lossless["nvfp4_bf16idx_int4cache_1k"]["horizons"]["128k"]
+    )
+    r128_q4_on_m, r128_q4_on_se = _ruler_cell_mean_sem(
+        r_lossless["gguf_q4_bf16idx_int4cache_1k_bg_v2_0p125"]["horizons"]["128k"]
+    )
+    r128_q4_off_m, r128_q4_off_se = _ruler_cell_mean_sem(
+        r_lossless["gguf_q4_bf16idx_int4cache_1k"]["horizons"]["128k"]
+    )
 
     suites_d = [
         {
@@ -709,11 +722,11 @@ def render_quantized_hero_chart(
             "q4_off": (mlcr_h["gguf_q4_k_m"]["1k_bg_off"], _binom_se_pct(mlcr_h["gguf_q4_k_m"]["1k_bg_off"], 28)),
         },
         {
-            "label": "RULER 4-Len\n(n=52 subtasks)",
-            "nv_on": (r4_nv_on_m, r4_nv_on_se),
-            "nv_off": (r4_nv_off_m, r4_nv_off_se),
-            "q4_on": (r4_q4_on_m, r4_q4_on_se),
-            "q4_off": (r4_q4_off_m, r4_q4_off_se),
+            "label": "RULER 128k\n(n=13 subtasks)",
+            "nv_on": (r128_nv_on_m, r128_nv_on_se),
+            "nv_off": (r128_nv_off_m, r128_nv_off_se),
+            "q4_on": (r128_q4_on_m, r128_q4_on_se),
+            "q4_off": (r128_q4_off_m, r128_q4_off_se),
         },
     ]
 
@@ -793,9 +806,9 @@ def render_quantized_hero_chart(
     ax_d.set_title("D. Extreme 1k (1,024 Budget): [Experimental] BG ON vs Default OFF (±1σ SE) ↑", pad=10)
     ax_d.set_xticks(xd)
     ax_d.set_xticklabels([s["label"] for s in suites_d], fontsize=8.5)
-    ax_d.set_xlabel("Same 68.38 MiB Checkpoint • Default MUSE_SPARSE_BACKGROUND_SUMMARY=0 (Opt-In =1 BG v2 +12.5%)", labelpad=6)
+    ax_d.set_xlabel("Default MUSE_SPARSE_BACKGROUND_SUMMARY=0 (Opt-In =1 BG +12.5%) • RULER 128k (No 4-Len Avg Masking)", labelpad=6)
     ax_d.set_ylabel("Accuracy (%) ± 1σ SE ↑")
-    ax_d.set_ylim(0.0, 146.0)
+    ax_d.set_ylim(0.0, 148.0)
     ax_d.set_yticks([0, 20, 40, 60, 80, 100])
     ax_d.legend(
         loc="upper left",

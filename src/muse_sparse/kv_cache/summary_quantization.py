@@ -147,6 +147,19 @@ def _can_use_flashinfer_nvfp4(tensor: torch.Tensor) -> bool:
         return False
 
 
+_UNIT_SCALE_TENSORS: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_device_unit_scale(device: torch.device) -> torch.Tensor:
+    """Return a cached device-resident scalar `1.0` tensor (0 H2D syncs, CUDAGraph-safe)."""
+    key = torch.device(device)
+    cached = _UNIT_SCALE_TENSORS.get(key)
+    if cached is None:
+        cached = torch.ones((), dtype=torch.float32, device=key)
+        _UNIT_SCALE_TENSORS[key] = cached
+    return cached
+
+
 def quantize_nvfp4_unit_scale(
     x: torch.Tensor,
     *,
@@ -178,7 +191,7 @@ def quantize_nvfp4_unit_scale(
         )
 
     if use_flashinfer and _can_use_flashinfer_nvfp4(x):
-        unit_scale = torch.tensor(1.0, dtype=torch.float32, device=x.device)
+        unit_scale = _get_device_unit_scale(x.device)
         x_2d = x.reshape(n_rows, dim).to(torch.bfloat16).contiguous()
         packed_2d, scale_u8_2d = flashinfer.nvfp4_kv_quantize(x_2d, unit_scale)
         return (
@@ -249,7 +262,7 @@ def dequantize_nvfp4_unit_scale(
     )
 
     if use_flashinfer and _can_use_flashinfer_nvfp4(packed_u8):
-        unit_scale = torch.tensor(1.0, dtype=torch.float32, device=packed_u8.device)
+        unit_scale = _get_device_unit_scale(packed_u8.device)
         deq_bf16 = flashinfer.nvfp4_kv_dequantize(
             packed_u8.reshape(n_rows, half_dim).contiguous(),
             sf_fp8.view(torch.uint8).reshape(n_rows, dim // NVFP4_GROUP_SIZE).contiguous(),

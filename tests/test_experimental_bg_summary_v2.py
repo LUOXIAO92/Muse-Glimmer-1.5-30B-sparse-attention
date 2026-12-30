@@ -542,6 +542,14 @@ class TestExperimentalBGSummaryV2(unittest.TestCase):
         dev = torch.device("cuda")
         h_q, h_kv, dim = 32, 2, 128
 
+        # Wake GPU out of idle P8 (300 MHz) power state into active P0 clock before micro-timing:
+        w_spin = torch.randn((2048, 2048), device=dev, dtype=torch.bfloat16)
+        for _ in range(120):
+            w_spin = torch.mm(w_spin, w_spin)
+        del w_spin
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+
         # 1. Zero-MLP block64 extraction vs v1 6x 128x128 FP32 MLP bottleneck at S=8192 (chunk size):
         seq_chunk = 8192
         k_c = _make_unit_rms(torch.randn(1, h_kv, seq_chunk, dim, device=dev, dtype=torch.bfloat16))

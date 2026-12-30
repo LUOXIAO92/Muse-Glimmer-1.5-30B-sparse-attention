@@ -804,7 +804,7 @@ def _run_backbone_ruler_sweep(
                             reasoning_effort="low",
                             direct_to_user=use_direct,
                         )
-                        max_toks = 96 if use_direct else 384
+                        max_toks = 96 if use_direct else 8192
                         raw_txt, n_gen, lat_ms, swa_tok, swa_mib = generate_bounded_swa_greedy(
                             model=model,
                             tokenizer=tokenizer,
