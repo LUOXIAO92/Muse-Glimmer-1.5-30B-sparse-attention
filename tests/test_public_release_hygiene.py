@@ -216,6 +216,7 @@ class TestPublicReleaseHygiene(unittest.TestCase):
         self.assertEqual(
             sorted(p.name for p in (REPO_ROOT / "assets").iterdir()),
             [
+                "gemini_collaborator.jpg",
                 "nope_indexer_architecture.png",
                 "nope_indexer_background_summary.svg",
                 "nope_indexer_e2e_speed_and_breakdown.png",

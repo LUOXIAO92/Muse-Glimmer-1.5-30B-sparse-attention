@@ -629,7 +629,7 @@ class TestMultilingualReadmes(unittest.TestCase):
             name: len([ln for ln in txt.splitlines() if ln.startswith("## ")])
             for name, txt in texts.items()
         }
-        self.assertEqual(h2_counts["README.md"], 7)
+        self.assertEqual(h2_counts["README.md"], 8)
         self.assertEqual(h2_counts["README_zh.md"], h2_counts["README.md"])
         self.assertEqual(h2_counts["README_ja.md"], h2_counts["README.md"])
 
@@ -666,6 +666,12 @@ class TestMultilingualReadmes(unittest.TestCase):
                 f"Invalid PNG header in {chart_rel}",
             )
 
+        jpg_path = REPO_ROOT / "assets" / "gemini_collaborator.jpg"
+        self.assertTrue(jpg_path.is_file(), "Missing Gemini collaborator avatar asset")
+        self.assertTrue(
+            jpg_path.read_bytes().startswith(b"\xff\xd8\xff"),
+            "Invalid JPEG header in assets/gemini_collaborator.jpg",
+        )
         svg_path = REPO_ROOT / REQUIRED_BACKGROUND_SUMMARY_SVG
         self.assertTrue(svg_path.is_file(), f"Missing SVG asset: {REQUIRED_BACKGROUND_SUMMARY_SVG}")
         svg_bytes = svg_path.read_bytes()
@@ -899,6 +905,11 @@ class TestMultilingualReadmes(unittest.TestCase):
             "scripts/export_merged_bf16_and_gguf.py",
             "inject-gguf",
             "assets/nope_indexer_background_summary.svg",
+            "assets/gemini_collaborator.jpg",
+            "ZipZipPipe",
+            "https://space.bilibili.com/4168597",
+            "https://x.com/798145343h/status/2117498752202133939",
+            "CC BY-NC-SA 4.0",
             "src/muse_sparse/runtime/q4_gguf_model.py",
             "llama.cpp",
         )

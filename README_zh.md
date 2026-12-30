@@ -23,7 +23,8 @@
   - [4.2 Experimental 自适应背景摘要与零重复计数 Online-LSE 融合](#42-experimental-自适应背景摘要与零重复计数-online-lse-融合)
   - [4.3 学术文献与理论溯源](#43-学术文献与理论溯源)
 - [5. 仓库结构与 HuggingFace 权重](#5-仓库结构与-huggingface-权重)
-- [6. 许可证](#6-许可证)
+- [6. 合作者](#6-合作者)
+- [7. 许可证](#7-许可证)
 
 ---
 
@@ -284,6 +285,19 @@ $$
 
 ---
 
-## 6. 许可证
+## 6. 合作者
 
-本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)** 许可协议（`LicenseRef-MITNC-1.0`；协议规范见 [LUOXIAO92/mitnc](https://github.com/LUOXIAO92/mitnc)），完整条款见 [`LICENSE`](LICENSE)。Meta 官方 `Muse-Glimmer-1.5-30B` 基础权重保持只读并遵循 Meta 上游模型许可证。
+<p>
+  <a href="https://x.com/798145343h/status/2117498752202133939">
+    <img src="assets/gemini_collaborator.jpg" alt="Gemini 合作者形象" width="108" align="left" />
+  </a>
+  <strong>Gemini</strong> —— 本项目核心 AI 研究与工程合作者，共同完成了稀疏注意力架构设计、融合 Triton 与 CUDA 算子优化、社区 GGUF 融合工具链及全量长上下文评测。<br/>
+  <sub>形象创作者：<a href="https://space.bilibili.com/4168597">ZipZipPipe</a> · <a href="https://x.com/798145343h/status/2117498752202133939">图片出处</a> · 形象立绘采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a> 协议授权（非商业使用，二创同协议授权）。</sub>
+</p>
+<br clear="left"/>
+
+---
+
+## 7. 许可证
+
+本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)** 许可协议（`LicenseRef-MITNC-1.0`；协议规范见 [LUOXIAO92/mitnc](https://github.com/LUOXIAO92/mitnc)），完整条款见 [`LICENSE`](LICENSE)。Meta 官方 `Muse-Glimmer-1.5-30B` 基础权重保持只读并遵循 Meta 上游模型许可证；Gemini 角色形象立绘（`assets/gemini_collaborator.jpg`，创作者 [ZipZipPipe](https://space.bilibili.com/4168597)）单独遵循 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) 协议。

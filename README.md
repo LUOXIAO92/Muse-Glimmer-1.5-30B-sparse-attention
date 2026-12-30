@@ -23,7 +23,8 @@
   - [4.2 Experimental Background Summary & Zero-Double-Counting Online-LSE Merge](#42-experimental-background-summary--zero-double-counting-online-lse-merge)
   - [4.3 Literature & Theoretical Provenance](#43-literature--theoretical-provenance)
 - [5. Repository Layout & HuggingFace Weights](#5-repository-layout--huggingface-weights)
-- [6. License](#6-license)
+- [6. Collaborators](#6-collaborators)
+- [7. License](#7-license)
 
 ---
 
@@ -284,6 +285,19 @@ $$
 
 ---
 
-## 6. License
+## 6. Collaborators
 
-Licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`; specification at [LUOXIAO92/mitnc](https://github.com/LUOXIAO92/mitnc)) — see [`LICENSE`](LICENSE). Meta's base `Muse-Glimmer-1.5-30B` checkpoints remain read-only under Meta's upstream model license.
+<p>
+  <a href="https://x.com/798145343h/status/2117498752202133939">
+    <img src="assets/gemini_collaborator.jpg" alt="Gemini Collaborator Avatar" width="108" align="left" />
+  </a>
+  <strong>Gemini</strong> — AI research &amp; engineering collaborator across sparse-attention architecture design, fused Triton &amp; CUDA kernel optimization, GGUF fusion tooling, and full-horizon benchmark evaluation.<br/>
+  <sub>Character design by <a href="https://space.bilibili.com/4168597">ZipZipPipe</a> · <a href="https://x.com/798145343h/status/2117498752202133939">Illustration source</a> · Character artwork licensed under <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a> (Non-Commercial, ShareAlike).</sub>
+</p>
+<br clear="left"/>
+
+---
+
+## 7. License
+
+Licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`; specification at [LUOXIAO92/mitnc](https://github.com/LUOXIAO92/mitnc)) — see [`LICENSE`](LICENSE). Meta's base `Muse-Glimmer-1.5-30B` checkpoints remain read-only under Meta's upstream model license, and the Gemini character artwork (`assets/gemini_collaborator.jpg` by [ZipZipPipe](https://space.bilibili.com/4168597)) is licensed separately under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).

@@ -1317,6 +1317,7 @@ class TestQuantizedGGUFInject(unittest.TestCase):
             expected_bf16_files = [
                 "LICENSE",
                 "README.md",
+                "assets/gemini_collaborator.jpg",
                 "assets/nope_indexer_e2e_speed_and_breakdown.png",
                 "assets/nope_indexer_quantized_hero.png",
                 "nope_indexer_bf16.safetensors",
@@ -1399,6 +1400,7 @@ class TestQuantizedGGUFInject(unittest.TestCase):
             expected_files = [
                 "LICENSE",
                 "README.md",
+                "assets/gemini_collaborator.jpg",
                 "assets/nope_indexer_e2e_speed_and_breakdown.png",
                 "assets/nope_indexer_quantized_hero.png",
                 "nope_indexer_f16.gguf",

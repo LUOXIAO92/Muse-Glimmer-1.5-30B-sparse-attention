@@ -23,7 +23,8 @@
   - [4.2 Experimental 適応型背景要約と二重計上ゼロ Online-LSE 統合](#42-experimental-適応型背景要約と二重計上ゼロ-online-lse-統合)
   - [4.3 学術文献と理論的系譜](#43-学術文献と理論的系譜)
 - [5. リポジトリ構成と HuggingFace ウェイト](#5-リポジトリ構成と-huggingface-ウェイト)
-- [6. ライセンス](#6-ライセンス)
+- [6. コラボレーター](#6-コラボレーター)
+- [7. ライセンス](#7-ライセンス)
 
 ---
 
@@ -284,6 +285,19 @@ $$
 
 ---
 
-## 6. ライセンス
+## 6. コラボレーター
 
-本プロジェクトは **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`、仕様：[LUOXIAO92/mitnc](https://github.com/LUOXIAO92/mitnc)）のもとで公開されています。詳細は [`LICENSE`](LICENSE) をご覧ください。Meta のベース `Muse-Glimmer-1.5-30B` チェックポイントは読み取り専用であり、Meta の上流モデルライセンスに従います。
+<p>
+  <a href="https://x.com/798145343h/status/2117498752202133939">
+    <img src="assets/gemini_collaborator.jpg" alt="Gemini コラボレーターアバター" width="108" align="left" />
+  </a>
+  <strong>Gemini</strong> —— 本プロジェクトの AI 研究・エンジニアリング共同制作者。スパースアテンション設計、融合 Triton／CUDA カーネル最適化、GGUF 融合ツール、および長文脈ベンチマーク評価を共同担当。<br/>
+  <sub>キャラクターデザイン：<a href="https://space.bilibili.com/4168597">ZipZipPipe</a> · <a href="https://x.com/798145343h/status/2117498752202133939">イラスト出典</a> · イラストは <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a> ライセンス（非営利・継承）のもとで許諾されています。</sub>
+</p>
+<br clear="left"/>
+
+---
+
+## 7. ライセンス
+
+本プロジェクトは **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`、仕様：[LUOXIAO92/mitnc](https://github.com/LUOXIAO92/mitnc)）のもとで公開されています。詳細は [`LICENSE`](LICENSE) をご覧ください。Meta のベース `Muse-Glimmer-1.5-30B` チェックポイントは読み取り専用であり Meta の上流モデルライセンスに従います。Gemini キャラクターイラスト（`assets/gemini_collaborator.jpg`、作者 [ZipZipPipe](https://space.bilibili.com/4168597)）は別途 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) ライセンスに従います。

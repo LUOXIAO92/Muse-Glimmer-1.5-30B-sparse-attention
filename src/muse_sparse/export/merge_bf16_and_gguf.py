@@ -2522,6 +2522,7 @@ DEFAULT_GITHUB_REPO_URL: str = (
 _HF_BUNDLE_CHART_ASSETS: tuple[str, ...] = (
     "assets/nope_indexer_quantized_hero.png",
     "assets/nope_indexer_e2e_speed_and_breakdown.png",
+    "assets/gemini_collaborator.jpg",
 )
 
 
@@ -2852,6 +2853,19 @@ python3 scripts/export_merged_bf16_and_gguf.py export-gguf \\
 - **Untruncated Quality Matching `BF16 Full Attention`**: At the default 4,096 (`4k`) budget (INT4 4-Bit Index Cache requiring just **58.5 MiB** at 128k alongside unmodified BF16 main KV), both `NVFP4` and `GGUF Q4_K_M` match **BF16 Full Attention** within ±1σ across `RULER` 16k / 32k / 64k / 128k (**100% / 100% / 100% / 99.2%** on `NVFP4`, **100% across all four lengths** on `GGUF Q4_K_M`, 100% needle retrieval everywhere), `MLCR` 94.4k (**75.0%** & **78.6%** vs. **78.6%**), `MMMU Pro` (**73.3%** & **81.7%** vs. **76.7%**), and `ScreenSpot-Pro` (**66.7%** & **68.8%** vs. **62.5%**). Opt-in `[Experimental]` `+12.5%` Background Summary further lifts extreme 1k `GGUF Q4_K_M` `RULER 128k` from 91.5% to **97.7%**.
 
 Full code, Docker config, `GGUF` tools, and benchmark reports: [{github_repo_url}]({github_repo_url}). Released under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LICENSE`).
+
+---
+
+## 3. Collaborators
+
+<p>
+  <a href="https://x.com/798145343h/status/2117498752202133939">
+    <img src="assets/gemini_collaborator.jpg" alt="Gemini Collaborator Avatar" width="96" align="left" />
+  </a>
+  <strong>Gemini</strong> — AI research &amp; engineering collaborator across sparse-attention architecture design, fused Triton &amp; CUDA kernel optimization, GGUF fusion tooling, and full-horizon benchmark evaluation.<br/>
+  <sub>Character design by <a href="https://space.bilibili.com/4168597">ZipZipPipe</a> · <a href="https://x.com/798145343h/status/2117498752202133939">Illustration source</a> · Character artwork licensed under <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a> (Non-Commercial, ShareAlike).</sub>
+</p>
+<br clear="left"/>
 """
 
 
